@@ -238,7 +238,9 @@ dsh-fatfishdream-memory/  插件本体：index.js / client.js / db-schema.mjs /
                           db-store.mjs / cordis.patch.yml / locale/*.json
 docs/  项目地图.md（动手前先读）/ 维护手册.md / 踩坑清单.md / DECISIONS.md
        TESTING.md / TODO.md / 审查判据.md（判「防线真的存在吗」，不是判「测试绿不绿」）
-_dbpreview/  回归脚本（**86 个**进全量清单）+ 校验/审计/一次性工具
+_dbpreview/  回归脚本 + 校验/审计/一次性工具
+             ⚠️ **清单只在 `run-all.mjs` 的 `SCRIPTS` 里**，本文件不写死条数
+             （2026-11-29 这里还写着「86 个」，实际已是 88 —— 同一天涨的）
 docs-dsh-api/ / types/ / _archive/ / back/（备份，不进 git）
 fatfishpic/  用户的私人照片（挡住上传，**不许删**）
 .dsh-handoff/          会话交接单（不进 git，只在用户要求时写 —— 硬约束 10）

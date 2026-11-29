@@ -209,8 +209,18 @@ const MUTATIONS = [
     desc: 'pointerPath 写死路径、忽略 homedir（多用户/换机时指针位置错）',
     // 2026-11-20 加。它错位的后果是静的：指针读不到 →
     // 每次启动回退盘符探测 → 用户自定义记忆根**静默丢失**。
-    from: "    return join(homedir(), '.dsh', 'memory-root.json')",
-    to: "    return join('C:/fixed', '.dsh', 'memory-root.json')",
+    //
+    // ⚠️ 2026-11-29 修锚点：2026-11-28 的待办 A5 把字面量
+    // `'memory-root.json'` 抽成了常量 `POINTER_BASENAME`（因为当时还有一个
+    // 值不一致的死常量 `POINTER_FILE='_root.json'`），于是原来那句
+    // `join(homedir(), '.dsh', 'memory-root.json')` 再也不会出现 ——
+    // 本变异静默变成 SKIP，而 **SKIP 不计入 KILLED**，等于这条防线消失了。
+    // 这正是 AGENTS.md「变异锚点必须唯一，新增代码会抢走老锚点」的同一族：
+    // **改代码会悄悄让锚点失配，而 run-all 对此一无所知**。
+    //
+    // 新锚点仍然守着同一件事：把 `homedir()` 换掉（指针位置不再随用户走）。
+    from: "    return join(homedir(), '.dsh', POINTER_BASENAME)",
+    to: "    return join('C:/fixed', '.dsh', POINTER_BASENAME)",
   },
   // ---- 下面三个用于验证 selfcheck-pure-utils.mjs 是否真的有效 ----
   {
@@ -535,8 +545,20 @@ const MUTATIONS = [
     id: 'scrubber-faststrip-disabled',
     file: 'dsh-fatfishdream-memory/client.js',
     desc: '退回第五代：完整标记也只排队等 400ms（切会话必闪）',
-    from: 'if (hasCompleteMarker(n)) fastStrip(n)',
-    to: 'if (false) fastStrip(n)',
+    // ⚠️ 2026-11-29 修锚点（本脚本自己抓出来的盲区）。
+    //
+    // 原锚点 `if (hasCompleteMarker(n)) fastStrip(n)` 在 client.js 里出现 **2 次**：
+    //   L2520  注释里引用了这句代码
+    //   L2720  真正的代码
+    // 而本文件执行变异用的是 `orig.replace(m.from, m.to)` —— **只替换第一处**。
+    // 于是它改的是**注释**，真正的代码一个字节没动 → 测试当然全绿 → SURVIVED。
+    //
+    // 这是 AGENTS.md 那条「变异锚点必须唯一 —— 新增代码会抢走老锚点」的
+    // 又一个变种：**抢走锚点的是注释**，而且它还长得跟代码一模一样。
+    // 判据：锚点必须带上前导换行 + 缩进，把它锚到代码行本身；
+    // 若要更保险，应当校验 `orig.split(from).length - 1 === 1`（唯一性）。
+    from: '\n              if (hasCompleteMarker(n)) fastStrip(n)',
+    to: '\n              if (false) fastStrip(n)',
   },
   {
     id: 'scrubber-faststrip-partial',
@@ -553,11 +575,18 @@ const MUTATIONS = [
     id: 'policy-sync-always-overwrites',
     file: 'dsh-fatfishdream-memory/index.js',
     desc: 'readState 丢掉 policySyncVersion（每次启动都覆盖 policy.md）',
+    // ⚠️ 2026-11-29 修锚点：2026-11-28 的待办 H/I 把 readState 的读-改-写
+    // 收进了 `serialize`（读也在锁内），于是整个 `return { ... }` 块的缩进
+    // 少了 2 格 —— 原锚点写的是 8/10 格，现在是 6/8 格，**静默失配**。
+    //
+    // 这条锚点守的是「用户明确授权仅一次覆盖」那道哨兵。它失配的后果是
+    // 连锁的：本变异 SKIP → 不计 KILLED → 看起来「没失败」，实际这条防线
+    // 已经不存在。所以缩进也必须跟着改，不能只改 from 的第一行。
     from:
-      'policySyncVersion: Number.isInteger(parsed.policySyncVersion)\n' +
-      '          ? parsed.policySyncVersion\n' +
-      '          : null,',
-    to: 'policySyncVersion: null,',
+      '      policySyncVersion: Number.isInteger(parsed.policySyncVersion)\n' +
+      '        ? parsed.policySyncVersion\n' +
+      '        : null,',
+    to: '      policySyncVersion: null,',
   },
   // ---- 2026-11-16：守「覆盖丢收尾语」的修复 ----
   //

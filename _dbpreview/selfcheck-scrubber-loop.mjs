@@ -23,6 +23,30 @@ const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const CLIENT = path.join(REPO, 'dsh-fatfishdream-memory/client.js')
 const SRC = fs.readFileSync(CLIENT, 'utf8')
 
+/**
+ * 去掉注释后的源码副本 —— **源码级断言必须用它，不能用 SRC**。
+ *
+ * ⚠️ 2026-11-29 修（本脚本自己抓出来的盲区，`meta-mutation-test` 报 SURVIVED）：
+ *
+ * 原来第 ③ 条断言判的是 `/if \(hasCompleteMarker\(n\)\) fastStrip\(n\)/.test(SRC)`。
+ * 但 client.js 里这句话出现 **2 次** —— 一次在 L2520 的**注释**里
+ * （那段注释正好在解释这个判据本身），一次在 L2720 的**代码**里。
+ *
+ * 后果有两层，都很静：
+ *   ① 变异的 `from` 只替换第一处 → 改的是注释，真代码没动 → 变异 SURVIVED；
+ *   ② **就算把代码改坏了，这条断言也照样绿** —— 注释里那句还在替它通过。
+ *
+ * 这就是 AGENTS.md「断言的对象，和你以为要守的对象，是不是同一个」的现场版。
+ * 修法：断言只读**去注释后**的文本。这样注释写什么都不影响判据。
+ */
+const SRC_NO_COMMENT = SRC
+  .split('\n')
+  .filter((l) => {
+    const t = l.trim()
+    return !(t.startsWith('//') || t.startsWith('*') || t.startsWith('/*'))
+  })
+  .join('\n')
+
 let pass = 0
 let fail = 0
 function check(name, ok, detail = '') {
@@ -109,22 +133,24 @@ console.log('\n=== 5. 第六代：完整标记同步快擦（切会话不闪）=
   // ③ 关键接线：addedNodes 里出现完整标记时必须调 fastStrip
   //    ⚠️ 只查「有 fastStrip」不够 —— 定义了不调用完全没有用。
   //    这正是「只查有没有、不查在哪用」的老坑（见 AGENTS.md）。
+  //    ⚠️ 2026-11-29：判据对象改成 SRC_NO_COMMENT —— 注释里也抄了这句代码，
+  //    用 SRC 判的话代码改坏了照样绿（实测本脚本对变异 SURVIVED）。
   check(
     'addedNodes 遇到完整标记会立刻 fastStrip（不是只 schedule）',
-    /if \(hasCompleteMarker\(n\)\) fastStrip\(n\)/.test(SRC),
+    /if \(hasCompleteMarker\(n\)\) fastStrip\(n\)/.test(SRC_NO_COMMENT),
   )
   // ④ 未闭合的必须仍走 schedule —— 否则第四代抖动会回来
   check(
     '未闭合的仍然走 400ms 延迟（needSchedule）',
-    /if \(hasMarker\(n\)\) needSchedule = true/.test(SRC),
+    /if \(hasMarker\(n\)\) needSchedule = true/.test(SRC_NO_COMMENT),
   )
   // ⑤ characterData 不许抢跑：流式改字只能走延迟
   check(
     'characterData 变化不抢跑快擦（流式仍走延迟）',
-    /characterData'\)[\s\S]{0,120}?hasMarker\(r\.target\)\) needSchedule = true/.test(SRC),
+    /characterData'\)[\s\S]{0,120}?hasMarker\(r\.target\)\) needSchedule = true/.test(SRC_NO_COMMENT),
   )
   // ⑥ 快擦失败要能退回老路，不能把擦除器搞死
-  check('快擦异常时退回 schedule（不会卡死）', /catch \{[\s\S]{0,120}?schedule\(\)/.test(SRC))
+  check('快擦异常时退回 schedule（不会卡死）', /catch \{[\s\S]{0,120}?schedule\(\)/.test(SRC_NO_COMMENT))
 
   // ⑦ 行为模型：模拟切会话（一次性挂载 34 条完整标记）
   //    期望：pass（400ms 那条）跑 0 次，因为全部由同步快擦处理掉了。

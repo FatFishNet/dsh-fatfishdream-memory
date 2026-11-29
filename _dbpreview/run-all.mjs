@@ -75,6 +75,20 @@ export const SCRIPTS = [
   // 放在第 2 位：它和行尾一样属于「前置条件」，跑贵脚本之前先确认基线没坏。
   'verify-agents-size',
   'verify-functions',
+  // ★ 2026-11-29 新增：`verify-functions` 箭头函数检测的回归 + 配套故障注入。
+  //
+  // 为什么现在才有：11-29 我给它补了两种箭头形态的识别（单参数无括号 /
+  // 参数跨行改为显式报出），当时是**手工**造样本验的 —— 按本项目判据，
+  // 那叫「只活在日志里的手工实测」，零覆盖。把那条正则顺手删掉，回归不会说话。
+  //
+  // 特殊性：它**不在真实源码里造变异**，而是把 4 个源文件复制进临时目录再注入。
+  // 这样从根上消除 `docs/踩坑清单.md` 记的那个风险（变异中途被 kill →
+  // 留下被改坏的源码 + `.mutbak`，`node --check` 照样通过）。
+  'selfcheck-arrow-detection',
+  // 配套故障注入：改坏检测器 / 改坏 selfcheck 自己，确认上面 17 条断言会红。
+  // ⚠️ 它会改真实 `verify-functions.mjs`（跑完 sha256 逐字节还原），
+  //    与其它 faultinject 一样：跑的时候不要并行改代码。
+  'faultinject-arrow-detection',
   'verify-map',
   'verify-map-content',
   // 2026-11-17 新增：补齐另外四种行号形态（表格列 / 行首 / 正文内联 / 行号在前）。

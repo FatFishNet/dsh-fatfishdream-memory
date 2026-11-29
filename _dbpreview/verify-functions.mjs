@@ -223,9 +223,12 @@ function isCommentLine(line) {
  * 从定义行的 `{` 开始做大括号配对，得到函数体范围 `[bodyStart, bodyEnd]`。
  * 落在范围内的引用 = 自引用，不算「有人调用」。
  *
- * ⚠️ 只对 `function` 声明做这个判断；`const x = () => {}` 的箭头函数体边界
- *    判起来要另一套逻辑（本项目目前没有死掉的箭头函数），先不覆盖 —— 
- *    但**不要**因此以为箭头函数已被检查，下面会单独打印一行说明。
+ * ⚠️ 只对 `function` 声明做这个判断。`const x = () => {}` 的箭头函数体边界
+ *    判起来要另一套逻辑（本项目目前没有死掉的箭头函数），**这一条仍未覆盖** ——
+ *    所以箭头函数体内的自调用会被算成 refs，可能漏报死代码。
+ *    这是当前**唯一**剩下的盲区，脚本末尾会把它显式打印出来
+ *    （旧版这里误写「箭头函数整个不在范围内」，与事实相反：discoverFunctions
+ *    一直在收箭头函数，只是不收「自递归」这一层）。
  */
 function usageOf(lines, name) {
   const defRe = new RegExp(`^\\s*(async\\s+)?(function|const|let)\\s+${name}\\b`)
@@ -298,9 +301,39 @@ function usageOf(lines, name) {
 // 刻意排除的两类（在下面过滤掉）：
 //   1) 导出的（export function / export const）：由宿主调用，本文件里没引用是正常的
 //   2) 大写常量（const LEXICON）：不是可调用实体
+// ## 三种箭头函数形态（2026-11-29 补，第二个盲区）
+//
+// 第一版只认「`const x = (`（括号形态，且**不要求同行出现 `=>`**）」——
+// 后者正是 ③ 被「假装识别」的根源，2026-11-29 已收紧，见文末 ⚠️。
+// 2026-11-29 实测这份源码里三种形态的分布：
+//
+//   ① `const x = (a, b) => {}`        33 处 —— 老正则能认出 ✅
+//   ② `const x = a => {}`             0 处  —— 老正则**认不出** ❌（本次补上）
+//   ③ `const x = (` 参数换行 `) => {`  0 处  —— **无法判断**，本次改为显式报出
+//
+// ② 是潜伏盲区不是当前故障（现有 0 处），但代码一写就漏：
+//    那时的表现是**这个函数永远不被检查**，而脚本照样打印「无新增死代码」。
+//
+// ③ 为什么是「报出来」而不是「认出来」：参数跨行时，`const x = (` 那一行
+//    拿不到参数，也就拿不到函数名；要认出来得做跨行拼接，而跨行拼接正是
+//    本项目禁止的做法（「按字符串索引切割拼接」改结构）。所以按
+//    「**认不出就显式计数**」的规矩处理 —— 让盲区可见，而不是让它静默存在。
+//    这正是 docs/审查判据.md §5 第四种形状（判据写得比语义窄）的应用。
+//
+// ⚠️ ① 的正则**已收紧**为要求同行出现 `) =>`（2026-11-29）。收紧之前它不要求，
+//    于是 ③ 会被 ① 算成「发现了」拿去除引用 —— 名字对，但函数体边界判不了，
+//    等于**假装判断过**。收紧之后 ③ 一律落进 unable 清单并让脚本变红。
+
+/**
+ * 扫描源码，返回可判断作用域的函数名 + 无法判断的条目。
+ *
+ * @returns {{found: string[], unable: Array<{line:number, text:string, reason:string}>}}
+ */
 function discoverFunctions(lines) {
   const found = []
-  for (const line of lines) {
+  const unable = []
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
     // 缩进超过 2 格 = 函数体内的嵌套函数，不纳入
     const indent = line.length - line.trimStart().length
     if (indent > 2) continue
@@ -310,21 +343,53 @@ function discoverFunctions(lines) {
     const m = line.match(/^\s*(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/)
     if (m) { found.push(m[1]); continue }
 
-    // const 箭头函数：只认小写开头的（大写是常量，不是可调用实体）
-    const a = line.match(/^\s*const\s+([a-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/)
-    if (a) found.push(a[1])
+    // 形态 ②：单参数无括号 `const x = a =>`（可带 async）
+    // 必须放在 ① 前面判：① 的正则认不出它，两者不会互相吞。
+    const bare = line.match(/^\s*const\s+([a-z_$][\w$]*)\s*=\s*(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/)
+    if (bare) { found.push(bare[1]); continue }
+
+    // 形态 ①/③：`const x = (` / `const x = async (`
+    // 只认小写开头的（大写是常量，不是可调用实体）
+    const paren = line.match(/^\s*const\s+([a-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/)
+    if (paren) {
+      // 同行有 `) =>` → 形态 ①，作用域可判；否则是 ③，名字能拿到但边界判不了
+      if (/\)\s*=>/.test(line)) found.push(paren[1])
+      else unable.push({
+        line: i + 1,
+        text: line.trim(),
+        reason: '`const ' + paren[1] + ' = (` 之后同行没有 `) =>` —— 参数可能跨行，作用域边界无法判断',
+      })
+      continue
+    }
   }
-  return found
+  return { found, unable }
 }
 
 const deadCodeCandidates = []
+const unableScopes = []
 for (const f of ['idx', 'store']) {
-  for (const name of discoverFunctions(files[f])) {
+  const { found, unable } = discoverFunctions(files[f])
+  for (const name of found) {
     deadCodeCandidates.push([f, name])
   }
+  for (const u of unable) unableScopes.push([f, u])
 }
 
 console.log('\n=== C. 死代码检测（定义还在、但已无人调用）===\n')
+
+// ── 无法判断作用域的条目：**显式报出，不假装检查过** ──
+// 这类条目名字能拿到、但函数体边界判不了，所以「有没有人调用」的数可能偏。
+// 按项目规矩：认不出就计数并打出来，而不是安静地当它不存在。
+if (unableScopes.length > 0) {
+  console.log(`  ⚠️ 有 ${unableScopes.length} 处函数定义**无法判断作用域**，请人工确认：`)
+  for (const [f, u] of unableScopes) {
+    console.log(`     ${f}:${u.line}  ${u.text}`)
+    console.log(`        原因：${u.reason}`)
+  }
+  console.log('     → 这些条目**没有被计入**死代码检测，不能当成「已检查」')
+} else {
+  console.log('  ✅ 作用域可判：没有发现参数跨行的箭头函数定义')
+}
 
 // 已知死代码白名单。
 //
@@ -387,16 +452,29 @@ if (deadNew === 0) {
   console.log(`  （${deadCodeCandidates.length} 个符号已检查，无新增死代码）`)
 }
 
-// ⚠️ 覆盖边界：本段**不检查** `const x = () => {}` 形式的箭头函数。
-// 原因见 usageOf 的注释（函数体边界要另一套逻辑）。
-// 把边界写出来，而不是让人以为「全查过了」—— 这是 AGENTS.md 里
-// 「校验脚本也有看不见的地方」那条要求的做法。
-console.log('  ℹ️ 覆盖边界：只检查 `function` 声明；`const x = () => {}` 形式不在本段范围内')
+// ⚠️ 覆盖边界（2026-11-29 更新，原话已不准确）：
+//
+// 旧版这里写的是「只检查 `function` 声明；`const x = () => {}` 形式不在本段范围内」
+// —— **那句话是错的**：`discoverFunctions` 早就把缩进 ≤2 的箭头函数收进来了
+// （`const a = (` 形态），实测 165 个符号里有相当一部分是箭头函数。
+// 写窄了的免责声明比没有免责声明更糟：它让人不敢依赖已经有效的检查。
+//
+// 现在的真实边界是**三条**：
+console.log('  ℹ️ 覆盖边界（三点）：')
+console.log('     ① 只扫缩进 ≤2 格的声明 —— 函数体内嵌套的箭头/函数不纳入')
+console.log('     ② 只认 `function` 声明与 `const` 小写名 —— `let`/`var`/大写常量不纳入')
+console.log('     ③ 箭头函数能判「有没有人调用」，但**判不了「自递归」**：')
+console.log('        usageOf 的大括号配对只对 `function` 生效（箭头函数体边界要另一套逻辑），')
+console.log('        所以箭头函数体内的自调用会被算成「有人调用」→ 可能漏报死代码。')
+console.log('        （已知实例：assertSupportedSchema 就是靠自递归躲过检测的，见 knownDead 注释）')
 
 console.log('\n源码规模:', Object.entries(totals).map(([k, v]) => `${k}=${v}`).join('  '))
+// 无法判断作用域 = **跳过**，按本项目规矩「跳过的必须算失败」，否则盲区会安静地长期存在
+const okAll = fail === 0 && missing === 0 && deadNew === 0 && unableScopes.length === 0
 console.log(
-  `${fail === 0 && missing === 0 && deadNew === 0 ? '✅ 全部对上' : '❌ 有问题'}：` +
+  `${okAll ? '✅ 全部对上' : '❌ 有问题'}：` +
     `${pass} 通过 / ${fail} 失败 / ${missing} 找不到` +
-    `${deadNew > 0 ? ` / ${deadNew} 处新增死代码` : ''}`,
+    `${deadNew > 0 ? ` / ${deadNew} 处新增死代码` : ''}` +
+    `${unableScopes.length > 0 ? ` / ${unableScopes.length} 处作用域无法判断` : ''}`,
 )
-process.exit(fail === 0 && missing === 0 && deadNew === 0 ? 0 : 1)
+process.exit(okAll ? 0 : 1)

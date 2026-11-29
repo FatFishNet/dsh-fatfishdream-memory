@@ -203,6 +203,48 @@ function stagedSize(git, path) {
   return null
 }
 
+/**
+ * 判断 `C:\Users\` 后面那一段是不是**占位符**（不是真实账号名）。
+ *
+ * ## 为什么单独抽成函数（2026-11-29）
+ *
+ * 第一版把「抠名字」和「判真假」塞进同一个正则，结果占位符 `<用户名>`
+ * 被当成真实用户名，**守卫拦住了修复动作本身**。
+ *
+ * 抽出来之后有第二个好处：这条判据可以**单独实测**（喂已知答案看它会红会绿），
+ * 而塞在正则里就没法验 —— 这正是 `docs/审查判据.md` 说的「探针判据也要先自测」。
+ *
+ * ## ⚠️ 第一版判据写宽了，被自证抓到
+ *
+ * 第一版用的是「全大写就放过」。自证喂了 11 个已知答案，**`ZC` 被判成占位符放行了**
+ * —— 而 `ZC` 恰恰是本机真实账号名。
+ *
+ * 教训：全大写**不等于**占位符。很多真实账号名就是全大写（缩写用户名、公司规范）。
+ * 所以改成**已知词表**，不用「形状」猜。词表之外一律当真实名 —— 方向是**多拦**，
+ * 多拦只是烦人，漏拦是泄露。
+ *
+ * | 形态 | 判定 | 理由 |
+ * |---|---|---|
+ * | `<用户名>` / `<user>` | 占位 | 尖括号在 Windows 文件名里非法 |
+ * | `%USERPROFILE%` / `%USER%` | 占位 | 百分号同理 |
+ * | `USER` / `USERNAME` / `PUBLIC` / `YOU` | 占位 | **词表内**惯例词 |
+ * | `ZC` / `duowan` / `Administrator` | **真名** | 形状像真名；不在词表 |
+ *
+ * ⚠️ `Administrator` 是**真实存在的默认账号名**，必须算真名 ——
+ *    别因为「看着像通用词」就放过，很多机器真的就叫这个。
+ *
+ * @param {string} name
+ * @returns {boolean} true = 占位符，放过
+ */
+function isPlaceholderName(name) {
+  // ① 尖括号 / 百分号包起来的一律放过（这两个字符在 Windows 文件名里非法）
+  if (/[<>%]/.test(name)) return true
+  // ② **词表**内的全大写惯例词（不要用「形状」判 —— 见上面的 ⚠️）
+  const KNOWN = new Set(['USER', 'USERNAME', 'USERS', 'PUBLIC', 'YOU', 'ME', 'USERDIR'])
+  if (KNOWN.has(name)) return true
+  return false
+}
+
 function main() {
   // `--allow` 是给「我确实要提交这个」的人用的逃生门。
   // **必须真的生效** —— 声明了不用（或反过来：只在注释里承诺）就是死变量，
@@ -281,17 +323,39 @@ function main() {
     }
 
     // ③ 本机用户名泄露（只查文本类，二进制跳过）
+    //
+    // ## 占位符必须放过（2026-11-29 修）
+    //
+    // 原正则 `\\Users\\([^\\/\s"']+)` 会**把占位符本身也当成真名**：
+    // 我把 `...\\Users\\<真名>\\...` 改成 `...\\Users\\<用户名>\\...` 之后，守卫报的是
+    // 「含本机用户目录 `...\Users\<用户名>`」——拦截了**修复动作本身**。
+    //
+    // 这是「判据写得比语义窄」的又一形态：真正要拦的是「真实账号名」，
+    // 而它拦的是「Users 后面有任何东西」。后果很具体：
+    // 被拦的人会以为占位符没用，于是要么放弃修复、要么 `--no-verify` 绕过 ——
+    // **两个结果都比原泄露更糟**。
+    //
+    // 判据改成：**含尖括号 / 百分号 / 全大写占位词**的一律放过。
+    // 这几类在 Windows 路径里不可能是真实账号名（账号名允许多数字符，
+    // 但 `<` `>` `%` 三个在文件名里非法，全大写的占位词如 USER/USERNAME 是惯例）。
+    //
+    // 实现上分两步：先抠出 `Users\` 后面那一段，再判它是不是占位符。
+    // **不要试图用一个正则同时完成两件事** —— 那正是上一版出问题的方式。
     const isText = /\.(js|mjs|json|md|yml|yaml|txt|ps1|svg|patch)$/i.test(lower)
     if (isText && existsSync(f)) {
       try {
         const text = readFileSync(f, 'utf8')
-        const m = /[A-Za-z]:\\Users\\([^\\/\s"'``]+)/.exec(text)
-        if (m) {
+        const segmentRe = /[A-Za-z]:\\Users\\([^\\/\s"'``]+)/g
+        let seg
+        while ((seg = segmentRe.exec(text)) !== null) {
+          const name = seg[1]
+          if (isPlaceholderName(name)) continue
           problems.push({
             file: f,
-            reason: `含本机用户目录 \`...\\Users\\${m[1]}\``,
+            reason: `含本机用户目录 \`...\\Users\\${name}\``,
             hint: '公开仓库不应出现真实用户名；改用 <%USERPROFILE%> 之类占位',
           })
+          break // 同一文件报一次就够，不必逐个列
         }
       } catch {
         /* 读不了就跳过，不因为守卫自身出错而拦截 */

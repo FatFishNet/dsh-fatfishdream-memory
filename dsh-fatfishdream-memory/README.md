@@ -6,7 +6,7 @@
 
 只依赖 DSH 客户端内置的 Node.js 原生 SQLite 模块，**零第三方运行时依赖**。
 
-> 版本 `1.4.1` · MIT 许可 · [npm](https://www.npmjs.com/package/dsh-fatfishdream-memory)
+> 版本 `1.4.2` · MIT 许可 · [npm](https://www.npmjs.com/package/dsh-fatfishdream-memory)
 
 ---
 
@@ -316,7 +316,27 @@ $env:DSH_WEB_URL/api/dsh-memory/archive?scope=<项目名>&q=<关键词>&limit=50
 
 ---
 
-## 1.4.1 更新了什么（2026-11-21 ~ 11-29）
+## 1.4.2 更新了什么（2026-12-03 ~ 12-04）
+
+**schema 仍是 v5，没有迁移，你升级不需要做任何操作** —— 装上新版照常用即可。
+
+这一版修了两个一直挂着的老问题：
+
+| 问题 | 以前 | 现在 |
+|---|---|---|
+| 点「迁移记忆目录」时，那几秒内恰好有会话在写 | 那些内容**不会出现在新位置**，而且**不报错** —— 迁移照常显示成功，直到某天翻记忆才发现少了一段。其中 `archive` 原文层**不可再生** | 窗口内的写照常落旧库、切库后**自动补进新库**；即使中途崩溃，数据也还在旧库 |
+| 插件注册的 HTTP 路由 | **任何网页都能调用**本机接口读写整个记忆库（实测伪造来源的请求返回 200） | 跨站网页与 DNS rebinding 请求一律 **403**；**写流水与查询完全不受影响** |
+
+> ⚠️ 关于第二条的边界，说清楚免得误以为「绝对安全」：
+> 它挡的是**浏览器里打开的网页**（`Origin` / `Sec-Fetch-Site` 由浏览器强制加，脚本改不了）。
+> **挡不住**本机上的其他程序直连（curl 之类本来就不带 `Origin`）—— 那已经越过信任边界了，
+> 要防得靠凭据，而凭据会把「模型写流水」这条主链路打断。
+
+与其相关：插件已被收录进 [awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin)。
+市场条目描述里那句「HTTP routes have no DSH access check」对应的正是第二个问题，
+本版已从代码侧解决，条目描述的更新另行提交。
+
+### 1.4.1 更新了什么（2026-11-21 ~ 11-29）
 
 **schema 仍是 v5，没有迁移，你升级不需要做任何操作** —— 装上新版照常用即可。
 
@@ -339,7 +359,7 @@ $env:DSH_WEB_URL/api/dsh-memory/archive?scope=<项目名>&q=<关键词>&limit=50
 [CHANGELOG](https://github.com/FatFishNet/dsh-fatfishdream-memory/blob/master/CHANGELOG.md) 1.4.1 一节
 （**注意：CHANGELOG 不在 npm 包里**，只能用这个外部链接）。
 
-> **仍有 1 项已知未解决**：迁移窗口内写进旧库（待办 **B**）。
+> **1.4.2 起，「迁移窗口内写进旧库」（待办 B）已修复**，不再是已知问题。
 > 另有 2 项经评估**结案不修**，理由在仓库的 `docs/TODO.md`。
 
 ---

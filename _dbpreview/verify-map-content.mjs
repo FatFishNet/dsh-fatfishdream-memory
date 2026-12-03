@@ -78,7 +78,9 @@ const ANCHORS = [
   ['index', /^\s*return injected\.commands\.register\(\{/, 'commands.register', '/memory 命令注册'],
   ['index', /ctx\.inject\(\['webServer'\]/, 'webServer', 'HTTP 路由注入'],
   ['index', /^\s*const routes = \[/, 'const routes', 'routes 数组'],
-  ['index', /webServer\.register\(route\)/, 'webServer.register', '路由注册'],
+  // ⚠️ 2026-12-04：同上 —— 注册点变成 `withSourceCheck(route)`。
+  //    不许松成 `webServer\.register\(`（那会让「绕过检查」也命中）。
+  ['index', /webServer\.register\((?:withSourceCheck\()?route\)/, 'webServer.register', '路由注册'],
   ['index', /const runHealthCheck = \(\) =>/, 'runHealthCheck', 'runHealthCheck 定义'],
   // ⚠️ 2026-11-28（待办 Y）：同上，锚点放宽可选 `const x = ` 前缀。
   // ⚠️ 2026-11-28（待办 H）：健康检查的定时器回调改成了闭包

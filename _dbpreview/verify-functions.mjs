@@ -62,7 +62,16 @@ const targets = [
   ['idx', /safeOn\('agent\/created'/, 'agent/created'],
   ['idx', /ctx\.inject\(\['commands'\]/, 'commands inject'],
   ['idx', /ctx\.inject\(\['webServer'\]/, 'webServer inject'],
-  ['idx', /webServer\.register\(route\)/, 'webServer.register'],
+  // ⚠️ 2026-12-04 改：原来是 `webServer\.register\(route\)`，只认「直接注册原始
+  //    route」。加了来源检查后注册点变成 `webServer.register(withSourceCheck(route))`，
+  //    旧断言立刻报「找不到」。
+  //
+  //    这里**不能**松成 `webServer\.register\(` —— 那样「绕过检查直接注册」
+  //    也会被当成命中，等于这条断言恰好失去了它最该守的东西。
+  //    改成同时接受两种形态，但必须**明确列出**是哪两种；
+  //    真正锁「没有任何路由绕过检查」的是 `selfcheck-route-guard.mjs` 第 6 段
+  //    （它专门断言 `webServer.register(` 后面跟的必须是 withSourceCheck）。
+  ['idx', /webServer\.register\((?:withSourceCheck\()?route\)/, 'webServer.register'],
   ['idx', /setTimeout\(runHealthCheck/, 'health 调度'],
   // store.ensureProject / ensureMonthlyLog 的调用已于 2026-11-13 移除
   // （agent/created 不再预建任何 .md），改为断言「已确认删除」。

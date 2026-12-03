@@ -282,6 +282,29 @@ export const SCRIPTS = [
   //      ① migrateRoot 体内不许出现 rm/unlink（源侧只读，全仓生产码零递归删除）；
   //      ② 失败后**目标不被清理**（刻意取舍，见 migrateRoot docstring）。
   'selfcheck-migrate-root',
+  // ★ 2026-12-03 新增：待办 B —— 迁移窗口内的写必须补进新库。
+  //
+  //   守的那个 bug：`/root/move` 里 `migrateRoot`（定格快照）与
+  //   `rebindDbStore`（切库）之间有一段窗口，期间 `dbStore` 仍闭着旧库，
+  //   写只落旧库；新库是旧快照 → 那几条**不在新库**。
+  //   `archive` 原文层不可再生，按硬约束 15 属数据丢失。
+  //
+  //   ⚠️ 它内置**反向验证**（第 4 段：关掉重放后主症断言必须变红）。
+  //      若哪天第 4 段变绿，说明前面的断言已经测不到东西了 —— 别改绿。
+  'selfcheck-migrate-window',
+  // ★ 2026-12-04 新增：HTTP 路由准入检查（对应市场安全提示）。
+  //
+  //   守的 bug：`webServer.register` 挂上去的路由**默认不过** Connection 的
+  //   来源校验，任何网页都能 fetch 本机接口读写整个记忆库。
+  //   实测（未修时）Origin: https://evil.example.com → HTTP 200。
+  //
+  //   ⚠️ 但**绝不能**直接接 `connection.admit` —— 它要求 Cookie，而模型写
+  //      流水用的是无 Cookie 的 `Invoke-RestMethod`，接了会全变 401。
+  //      本脚本第 6 段专门断言「没有调用 admit / requestRejection」。
+  //
+  //   ⚠️ 第 5 段是反向验证：把 cross-site 判断删掉后，恶意请求必须**被放行**，
+  //      证明第 2 段测的是真东西。它变绿说明整个脚本空转。
+  'selfcheck-route-guard',
   // ★ 2026-11-16 新增：§3.1 裸数字行号表的核对。
   //   verify-map 只认带 L 前缀的引用，§3.1 那张表写的是裸数字 →
   //   它**完全不受校验**。实测表里 15 行全部指错位置而 verify-map 报 0 处落空。

@@ -419,6 +419,169 @@ function setPointerLog(fn) {
   pointerLog = typeof fn === 'function' ? fn : () => {}
 }
 
+// ============================================================
+// 迁移窗口写入缓冲（待办 B，2026-12-03）
+// ============================================================
+//
+// ## 为什么是**模块级**而不是放在 `apply` 闭包里
+//
+// 这段逻辑有两个访问方：`/root/move` 路由（在 `apply` 里）和
+// `createStore` 暴露的测试钩子（在模块级导出）。放进 `apply` 闭包的话，
+// 测试**根本触发不到** —— 而本项目记过判据：「一项能力的证据如果只来自
+// 一次性手工实测，它就是零覆盖」。
+//
+// 所以照 `pointerLog` / `setPointerLog` 的既有手法：状态放模块级，
+// `apply` 启动时把 `diag` 装配进来。**不新增第二条日志通道**。
+//
+// ## 问题长什么样
+//
+// `/api/dsh-memory/root/move` 的真实顺序：
+//
+//     migrateRoot()      ← 内部用 VACUUM INTO 把旧库定格成新库快照
+//       … 期间 copyTree 各项目 / logs / 根级目录（本机实测 0.35 秒起）
+//     rebindDbStore()    ← 在**路由层**，migrateRoot 返回之后才执行
+//
+// 这两步之间 `dbStore` 仍闭着**旧库**路径（`createDbStore(dbPath)` 把路径
+// 闭在对象里）。期间任何写都只落旧库，而新库是切换前那一刻的快照 ——
+// 于是窗口内那几条在新库里**不存在**。
+//
+// 最要命的是 `archive` 原文层：**不可再生**（没有第二份副本，
+// `session/event` 也不会重放）。按硬约束 15 的判据，这是数据丢失。
+//
+// ## 为什么不是「窗口内拒绝写」
+//
+// docs/TODO.md 早期写的「返回 409 让调用方重试」是错的。`archive` 的两次
+// 写在 `session/event` 监听器里，是**先发生、后写库**的事件：拒了就永久没了。
+// 那是把「可救回的丢」升级成「救不回的丢」。所以只能**补写**，不能拒绝。
+//
+// ## 做法：写穿旧库 + 记重放账（不是纯内存缓冲）
+//
+// 窗口内的写**照常落旧库**（旧库此刻完全健康，且按设计迁移后保留不删），
+// 同时把**原始参数**记进 `pendingReplay`；切到新库后逐条重放进新库。
+//
+// 比「只进内存队列」多两层保险：
+//   ① 进程在窗口内崩溃 → 数据已经在旧库，不会凭空消失；
+//   ② 迁移失败 → 直接丢弃重放账即可，因为旧库仍是当前库、数据就在里面。
+//
+// ## 已知代价（写出来，别以为它完美）
+//
+//   · 重放后新库里的行是**新 id**。窗口内调用方拿到的旧库 id 在新库无意义。
+//     目前没有调用方跨迁移使用这个 id，但这是真实的口径差异。
+//   · 重放自身失败（新库打不开等）逐条记 `migrate-window-replay-FAILED`，
+//     残留数据仍在旧库，需要人处理 —— **绝不静默**。
+//   · 只覆盖经 `dbStore` 的这三类写（log / archive / emotion）。GUI 的删除、
+//     改分类等操作若在窗口内点下，仍走各自路由的旧行为，不在本缓冲覆盖范围内。
+
+/** 窗口内诊断 sink，由 apply 装配（同 pointerLog）。 */
+let migrateWindowLog = () => {}
+
+/** 是否正处于迁移窗口（同步标志，不是 Promise 状态）。 */
+let migratingWindow = false
+
+/** 窗口内已落旧库、还需补写进新库的写。 */
+const pendingReplay = []
+
+/** 清空重放账并复位标志（开窗 / 放弃 / 重放出错时共用）。 */
+function clearMigrateWindow() {
+  const n = pendingReplay.length
+  pendingReplay.length = 0
+  migratingWindow = false
+  return n
+}
+
+function beginMigrateWindow() {
+  pendingReplay.length = 0
+  migratingWindow = true
+  migrateWindowLog('migrate-window-open', { pending: 0 })
+}
+
+/**
+ * 记录一次窗口内的写，供切库后重放。
+ *
+ * @param {'log'|'archive'|'emotion'} kind - 要重放的行为
+ * @param {object} payload - **原样**的调用参数（不要传已加工过的值）
+ * @returns {boolean} true = 已记入重放账；false = 不在窗口内，无需重放
+ */
+function noteMigrateWindowWrite(kind, payload) {
+  if (migratingWindow !== true) return false
+  pendingReplay.push({ kind, payload })
+  migrateWindowLog('migrate-window-write-recorded', { kind, pending: pendingReplay.length })
+  return true
+}
+
+/**
+ * 关窗并处理重放账。
+ *
+ * @param {object} dbStore - 当前库句柄（切库后传入的应是**新库**）
+ * @param {boolean} success - 是否已成功切到新库
+ * @returns {{replayed:number, failed:number, discarded:number}}
+ */
+function endMigrateWindow(dbStore, success) {
+  if (migratingWindow !== true) {
+    // 没开过窗就关：说明调用方漏了 begin，或 catch 被走了两次。
+    // 不抛错（迁移失败路径上抛错会更乱），但必须留痕。
+    migrateWindowLog('migrate-window-close-without-open', {
+      success,
+      pending: pendingReplay.length,
+    })
+    return { replayed: 0, failed: 0, discarded: 0 }
+  }
+  migratingWindow = false
+
+  if (success !== true) {
+    // 迁移失败：root 与 dbStore 都没真正切换，旧库仍是当前库，
+    // 数据本来就在里面 —— 丢掉重放账是**正确**的，不是丢数据。
+    const discarded = clearMigrateWindow()
+    migrateWindowLog('migrate-window-abort', {
+      discarded,
+      note: '迁移未成功，数据已在旧库，无需重放',
+    })
+    return { replayed: 0, failed: 0, discarded }
+  }
+
+  const queued = pendingReplay.splice(0, pendingReplay.length)
+  if (queued.length === 0) {
+    migrateWindowLog('migrate-window-close', { replayed: 0, failed: 0 })
+    return { replayed: 0, failed: 0, discarded: 0 }
+  }
+  if (dbStore === undefined || dbStore === null) {
+    // 新库没起来（调用方已回退文件模式）：不能假装重放成功。
+    migrateWindowLog('migrate-window-replay-SKIPPED', {
+      pending: queued.length,
+      reason: 'dbStore 不可用（新库打不开？）',
+      note: '这些写仍在旧库，未丢，但新库里没有',
+    })
+    return { replayed: 0, failed: queued.length, discarded: 0 }
+  }
+
+  let replayed = 0
+  let failed = 0
+  for (const item of queued) {
+    try {
+      if (item.kind === 'archive') {
+        dbStore.appendArchive(item.payload)
+      } else if (item.kind === 'log') {
+        dbStore.appendLog(item.payload.scope, item.payload.text, item.payload.opts)
+      } else if (item.kind === 'emotion') {
+        dbStore.recordEmotion(item.payload)
+      } else {
+        throw new Error(`未知的重放类型：${item.kind}`)
+      }
+      replayed += 1
+    } catch (error) {
+      failed += 1
+      // 逐条留痕而不是只报总数：重放失败要能定位到是哪一条。
+      migrateWindowLog('migrate-window-replay-FAILED', {
+        kind: item.kind,
+        message: String(error?.message ?? error),
+        note: '该条仍在旧库，新库里没有',
+      })
+    }
+  }
+  migrateWindowLog('migrate-window-close', { replayed, failed, queued: queued.length })
+  return { replayed, failed, discarded: 0 }
+}
+
 /**
  * 原子写一个 UTF-8 文本文件（同步版）。
  *
@@ -3783,6 +3946,56 @@ export function createStore(config) {
     moveProject,
     isSystemDriveTarget,
     candidateDrives: () => listCandidateDrives().map((d) => ({ letter: d.letter, root: d.root, free: d.free })),
+    // ============================================================
+    // 迁移窗口缓冲的**测试钩子**（待办 B，2026-12-03）
+    // ============================================================
+    //
+    // ## 为什么要暴露它
+    //
+    // 这段逻辑是整个插件里唯一「在迁移中途改变写行为」的东西，而它跑在
+    // `/root/move` 路由的闭包里 —— 从外面**根本触发不到**（需要真的起 HTTP）。
+    // 本项目记过一条判据：「一项能力的证据如果只来自一次手工实测，它就是零覆盖」。
+    // 所以这里开一个最小的、只给测试用的口子，让 `selfcheck-migrate-window.mjs`
+    // 能真跑「开窗 → 写 → 关窗 → 查新库」这条链，而不是靠读源码断言。
+    //
+    // ## 边界（别把它当业务 API）
+    //
+    //   · 生产代码**没有任何地方**读这个字段；路由走的是闭包内直接调用。
+    //   · 它不改变任何行为，只是把内部函数原样递出去。
+    //   · 若将来删掉这段逻辑，这个钩子要一起删 —— 留一个指向不存在行为的钩子，
+    //     会让测试继续「通过」而生产早已不走那条路（那正是最难查的一类假绿）。
+    //
+    // ## 为什么每个写方法都要显式收一个 `db` 参数
+    //
+    // `dbStore` 是 `apply` 闭包里的变量，而本对象是 `createStore` 的返回值
+    // —— **两个不同的作用域**。第一版直接闭包引用 `dbStore` 会
+    // `ReferenceError: dbStore is not defined`（2026-12-03 实跑撞到）。
+    // 所以测试自己建一个库句柄传进来，这也更贴近真实：
+    // 真实路径里 `dbStore` 也在切库前后指向**不同**的对象。
+    __testWindow: {
+      begin: () => beginMigrateWindow(),
+      isOpen: () => migratingWindow === true,
+      pending: () => pendingReplay.length,
+      /** 直接 note，用于测「窗口外不该记账」这类边界 */
+      note: (kind, payload) => noteMigrateWindowWrite(kind, payload),
+      /** 窗口内的三类写，走**和真实路径一样**的 store 方法 */
+      writeLog: (db, scope, text, opts = {}) => {
+        db.appendLog(scope, text, opts)
+        noteMigrateWindowWrite('log', { scope, text, opts })
+      },
+      writeArchive: (db, p) => {
+        db.appendArchive(p)
+        noteMigrateWindowWrite('archive', p)
+      },
+      writeEmotion: (db, p) => {
+        db.recordEmotion(p)
+        noteMigrateWindowWrite('emotion', p)
+      },
+      /** 关窗并重放；`db` 必须是**切库后**的句柄，success=false 走失败路径 */
+      end: (db, success) => endMigrateWindow(db, success),
+      /** 只清账不重放 —— 用于**反向验证**「修复前是什么样」 */
+      discard: () => clearMigrateWindow(),
+    },
   }
 }
 
@@ -4142,6 +4355,10 @@ export function apply(ctx, rawConfig = {}) {
   /** 注入层与写入层共用的取值器（避免重复判空） */
   const getDbStore = () => dbStore
   const dbStoreExists = () => dbStore !== undefined
+
+  // 待办 B（2026-12-03）：把诊断 sink 装配进模块级的迁移窗口缓冲。
+  // 必须在这里装配而不是模块顶层 —— 那时 `diag` 还没定义完（同 setPointerLog）。
+  migrateWindowLog = (stage, detail) => diag(stage, detail)
 
   // 根目录确定，日志落点随之确定，并补写之前的缓冲
   logDir = join(config.root, 'logs')
@@ -5072,6 +5289,16 @@ export function apply(ctx, rawConfig = {}) {
             turn: payload.turn ?? null,
             step: payload.step ?? null,
           })
+          // 待办 B：窗口内这条已落**旧库**，记账等切库后补进新库。
+          // 必须在 appendArchive 之后记 —— 先记后写会在写失败时留下幽灵重放。
+          noteMigrateWindowWrite('archive', {
+            scope: projectKey || null,
+            role: 'assistant',
+            text: archiveText,
+            sessionId: session?.id === undefined ? null : String(session.id),
+            turn: payload.turn ?? null,
+            step: payload.step ?? null,
+          })
           // 剥掉了就记一条，否则「archive 里没打嗝」这件事无法归因
           if (toolStepStripped) {
             diag('c1-toolstep-heartbeat-stripped', {
@@ -5768,6 +5995,15 @@ export function apply(ctx, rawConfig = {}) {
             turn: message?.turn ?? null,
             step: message?.step ?? null,
           })
+          // 待办 B：同上，窗口内落旧库的要记重放账。
+          noteMigrateWindowWrite('archive', {
+            scope: projKey || null,
+            role: 'user',
+            text,
+            sessionId: session?.id === undefined ? null : String(session.id),
+            turn: message?.turn ?? null,
+            step: message?.step ?? null,
+          })
           if (archived.written) diag('archive-user', { project: projKey ?? null, bytes: Buffer.byteLength(text, 'utf8') })
         } catch (e) {
           diag('archive-write-failed', { role: 'user', message: String(e?.message ?? e) })
@@ -5850,6 +6086,15 @@ export function apply(ctx, rawConfig = {}) {
         if (dbStoreExists()) {
           try {
             const r = dbStore.recordEmotion({
+              kind: hit.cls,
+              evidence: hit.evidence,
+              text,
+              confidence,
+              score: hit.score,
+            })
+            // 待办 B：情绪虽可再生且不进检索，仍一并补写 —— 半护会留下
+            // 「有的写了有的没写」这种更难解释的状态。
+            noteMigrateWindowWrite('emotion', {
               kind: hit.cls,
               evidence: hit.evidence,
               text,
@@ -7282,6 +7527,175 @@ export function apply(ctx, rawConfig = {}) {
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify(payload))
     }
+
+    // ============================================================
+    // 路由准入检查（2026-12-04，对应市场维护者的安全提示）
+    // ============================================================
+    //
+    // ## 为什么需要它
+    //
+    // 市场维护者合并 PR 后往描述里加了一句：
+    //   「Its HTTP routes have no DSH access check, so a web page open in
+    //     your browser could call them.」
+    // 那句话是真的。`webServer.register` 挂上去的路由**默认不过** Connection
+    // 的来源校验 —— 任何网页都能 `fetch('http://127.0.0.1:<port>/api/dsh-memory/…')`
+    // 读写整个记忆库（含 `/root/move` 搬目录、`/purge` 批量删、读全部原文）。
+    //
+    // 2026-12-04 实测（未修时）：
+    //   Origin: https://evil.example.com + Sec-Fetch-Site: cross-site  → HTTP 200
+    //
+    // ## 为什么**不能**直接用 `connection.requestRejection` / `admit`
+    //
+    // 维护者建议接这两个，但照做会**把插件打死**。读本机内核源码
+    // （`connection.admit`）：
+    //
+    //     admit(request) {
+    //         if (!isTrusted(request)) return { rejection: 403 }
+    //         if (browserAuth.isAuthenticated(request, secure)) return { peer: browserPeer }
+    //         const id = browserAuth.authenticateApi(request, secure)
+    //         return id === void 0 ? { rejection: 401 } : ...
+    //     }
+    //
+    // 而 `authenticate()` 第一行：
+    //
+    //     const rawCookie = header(request.headers, 'cookie')
+    //     if (authority === void 0 || rawCookie === void 0) return void 0
+    //
+    // 于是「无 Cookie → 401」。而模型写流水用的是：
+    //
+    //     Invoke-RestMethod "$env:DSH_WEB_URL/api/dsh-memory/log" -Body ...
+    //
+    // **这条请求没有 Cookie**（2026-12-04 查过环境变量，TOKEN/COOKIE/AUTH 全空）。
+    // 接上 `admit` 的当天，写流水就全变 401 —— 按硬约束 15，那是数据丢失。
+    //
+    // ## 所以只做「来源校验」那一半
+    //
+    // `admit` = ① 来源校验（Host/Origin）+ ② 凭据校验（Cookie）。
+    // 我们只要 ①，② 会把模型挡在门外。判断逐条对标内核的
+    // `isTrustedApiRequest`，**语义保持一致**，只是不检查 Cookie：
+    //
+    //     host 缺失                              → 拒
+    //     host 不是 loopback / bind / trusted    → 拒
+    //     sec-fetch-site === 'cross-site'        → 拒
+    //     origin 存在且与 host 不同源            → 拒
+    //     origin 不存在                          → 放行（命令行工具/本机程序）
+    //
+    // ## 这条防线**挡得住什么、挡不住什么**（别夸大）
+    //
+    //   ✅ 挡住：浏览器里打开的任意网页。`Origin` 与 `Sec-Fetch-Site` 由浏览器
+    //      强制添加，网页脚本**改不了**、也删不掉。
+    //   ❌ 挡不住：本机上其他程序直连（curl / 别的脚本本来就没有 Origin）。
+    //      那已经越过信任边界了，靠插件自身防不住 —— 要防得靠凭据，而凭据
+    //      会打断写流水。
+    //
+    // 市场警告描述的场景是「浏览器里的网页」，所以这条正好对症。
+    const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
+
+    /** 从 `host` 头里取主机名（去掉端口）。取不到返回 null。 */
+    const hostnameOf = (hostHeader) => {
+      const raw = String(hostHeader ?? '').trim()
+      if (raw === '') return null
+      // `[::1]:3000` 这种 IPv6 带方括号，要先保住方括号再切端口
+      if (raw.startsWith('[')) {
+        const close = raw.indexOf(']')
+        return close === -1 ? null : raw.slice(0, close + 1).toLowerCase()
+      }
+      const colon = raw.lastIndexOf(':')
+      return (colon === -1 ? raw : raw.slice(0, colon)).toLowerCase()
+    }
+
+    /** 本机回环判断（与内核 isLoopbackHostname 同口径：localhost / 127.x / [::1]）。 */
+    const isLoopbackHostname = (hostname) => {
+      if (hostname === null) return false
+      if (hostname === 'localhost' || hostname === '[::1]' || hostname === '::1') return true
+      const parts = hostname.split('.')
+      return parts.length === 4 &&
+        parts[0] === '127' &&
+        parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255)
+    }
+
+    /**
+     * 判断这个 HTTP 请求是否来自「可以信任的来源」。
+     *
+     * @returns {{ok: true} | {ok: false, status: 403, reason: string}}
+     */
+    const checkRequestSource = (req) => {
+      const headers = req?.headers ?? {}
+      const hostHeader = headers.host ?? headers.Host
+      const hostname = hostnameOf(hostHeader)
+
+      // ① Host 缺失或不可解析 —— 正常浏览器一定会带，缺了就是异常
+      if (hostname === null) {
+        return { ok: false, status: 403, reason: 'no-host' }
+      }
+      // ② Host 必须是本机回环。这挡住 DNS rebinding 那一类：
+      //    恶意域名解析到 127.0.0.1 时，Host 头会是那个域名，不是 127.x
+      if (!isLoopbackHostname(hostname)) {
+        return { ok: false, status: 403, reason: 'host-not-loopback' }
+      }
+
+      // ③ 浏览器明确标记了跨站 —— 这是最强信号，网页伪造不了
+      const site = String(headers['sec-fetch-site'] ?? '').toLowerCase()
+      if (site === 'cross-site') {
+        return { ok: false, status: 403, reason: 'cross-site' }
+      }
+
+      // ④ 带了 Origin 就必须同源
+      //    ⚠️ 没有 Origin **不能**拒：命令行工具（模型的 Invoke-RestMethod）
+      //    本来就不带。内核 isTrustedApiRequest 也是这么处理的（origin 缺失 → true）。
+      const origin = headers.origin ?? headers.Origin
+      if (origin === undefined || origin === null || String(origin).trim() === '') {
+        return { ok: true }
+      }
+      let originHost = null
+      try {
+        originHost = new URL(String(origin)).host.toLowerCase()
+      } catch {
+        return { ok: false, status: 403, reason: 'bad-origin' }
+      }
+      // 用 Host 头做比对（不能用 req.headers.host 之外的来源：
+      // 同源判据是「Origin 的 host 是否等于本请求的 Host」）
+      const hostOnly = String(hostHeader ?? '').trim().toLowerCase()
+      if (originHost !== hostOnly) {
+        return { ok: false, status: 403, reason: 'origin-mismatch' }
+      }
+      return { ok: true }
+    }
+
+    /**
+     * 给路由处理函数套一层来源检查。
+     *
+     * 为什么包一层而不是在每个 handler 里各写一遍：22 条路由，漏一条就是
+     * 一个后门，而「漏了哪一条」在 review 时看不出来。包在注册点才是
+     * 结构上不可能漏。
+     */
+    const withSourceCheck = (route) => {
+      const original = route.handler
+      return {
+        ...route,
+        handler: async (req, res) => {
+          const verdict = checkRequestSource(req)
+          if (verdict.ok !== true) {
+            // 必须留痕：被拒的请求如果静默，排查时完全看不到
+            diag('route-rejected', {
+              path: route.path,
+              reason: verdict.reason,
+              host: String(req?.headers?.host ?? ''),
+              origin: String(req?.headers?.origin ?? ''),
+              site: String(req?.headers?.['sec-fetch-site'] ?? ''),
+            })
+            json(res, verdict.status, {
+              ok: false,
+              error: '请求来源不被信任（仅接受本机同源或命令行调用）',
+              reason: verdict.reason,
+            })
+            return
+          }
+          return original(req, res)
+        },
+      }
+    }
+
     const readBody = async (req) => {
       const chunks = []
       for await (const chunk of req) chunks.push(chunk)
@@ -7786,6 +8200,12 @@ export function apply(ctx, rawConfig = {}) {
             //    不是盯着缩进。
 
             const r = dbStore.appendLog(scope, text, { topic: topicFinal, summary, keywords })
+            // 待办 B：窗口内这条已落旧库，记账等切库后补进新库。
+            noteMigrateWindowWrite('log', {
+              scope,
+              text,
+              opts: { topic: topicFinal, summary, keywords },
+            })
             diag('mem-写流水', {
               project: r.project,
               topic: topicFinal,
@@ -8434,13 +8854,36 @@ export function apply(ctx, rawConfig = {}) {
             if (rawTarget === '' || !looksAbsolute) {
               return json(res, 400, { ok: false, error: '需要绝对路径（或用 ~ 开头的路径）' })
             }
-            // 传 retargetLogs：迁移一完成就把日志落点切到新目录，
-            // 之后的新日志直接写新位置，不用等重启。
-            const result = await store.migrateRoot(target, retargetLogs)
-            // ⚠️ 迁移只搬文件，不搬数据库连接。这里必须重新绑定，
-            // 否则插件继续读写旧库（用户会看到"迁移后记忆空了"）。
-            // 详见 rebindDbStore 的注释。
-            const dbOk = rebindDbStore(result.root)
+            // ⚠️ 待办 B（2026-12-03）：**开窗必须在这里，不能只罩 migrateRoot。**
+            //
+            // 真实窗口是「migrateRoot 定格快照 → rebindDbStore 完成」，
+            // 而 rebind 在**本路由**里、migrateRoot 跑完之后才执行。
+            // 只罩 migrateRoot 会漏掉「迁移已返回、尚未切库」那一段。
+            beginMigrateWindow()
+            let migrateResult
+            let dbOk = false
+            try {
+              // 传 retargetLogs：迁移一完成就把日志落点切到新目录，
+              // 之后的新日志直接写新位置，不用等重启。
+              migrateResult = await store.migrateRoot(target, retargetLogs)
+              // ⚠️ 迁移只搬文件，不搬数据库连接。这里必须重新绑定，
+              // 否则插件继续读写旧库（用户会看到"迁移后记忆空了"）。
+              // 详见 rebindDbStore 的注释。
+              dbOk = rebindDbStore(migrateResult.root)
+            } finally {
+              // ★ 关窗必须在 rebind **之后**：replay 只能往新库里写。
+              // 失败路径传 false —— 此时 root/dbStore 都没真正切换，
+              // 数据本来就在旧库，丢弃重放账是正确的（见 endMigrateWindow 注释）。
+              //
+              // ⚠️ 用 finally 而不是只在成功分支调：迁移中途抛错时若不关窗，
+              // `migratingWindow` 会永远为 true，此后**所有**写都只记账不重放，
+              // 而记账账本没人消费 —— 那就是把待办 B 换成了更糟的静默丢写。
+              const rep = endMigrateWindow(dbStore, dbOk === true)
+              if (rep.replayed > 0 || rep.failed > 0 || rep.discarded > 0) {
+                diag('root-migrated-window', rep)
+              }
+            }
+            const result = migrateResult
             diag('root-migrated', {
               to: result.root,
               moved: result.moved,
@@ -8741,7 +9184,15 @@ export function apply(ctx, rawConfig = {}) {
 
     const disposers = routes.map((route) => {
       try {
-        const disposer = webServer.register(route)
+        // ★ 2026-12-04：**准入检查包在注册点**，不在 handler 内部。
+        //
+        // 为什么必须包在这里：这里有 22 条路由，如果每条 handler 自己调一次
+        // 校验，漏掉哪一条在 review 时**看不出来** —— 而漏掉的那条就是后门。
+        // 包在注册点，结构上不可能漏：`routes.map` 是唯一的注册入口。
+        //
+        // ⚠️ 顺序：`withSourceCheck` 必须在 `webServer.register` **之前**。
+        //    注册之后再包，挂上去的仍是原始 handler（原始对象已被复制）。
+        const disposer = webServer.register(withSourceCheck(route))
         registeredRoutes.push(route.path)
         diag('route-registered', { path: route.path })
         return disposer
@@ -9741,3 +10192,4 @@ function classifyCloseResult(closed, closeThrew = false) {
   }
   return { kind: 'clean', stage: undefined, detail: {} }
 }
+

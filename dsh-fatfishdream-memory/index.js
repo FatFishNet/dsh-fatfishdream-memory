@@ -45,6 +45,10 @@ import { PERSONA_FORBIDDEN } from './db-store.mjs'
 // 表名白名单（2026-11-16 第 7 条）：table 会从 HTTP body 传进来并拼进 SQL，
 // 路由层提前校验一次，错误信息才能说清「哪个路由、收到什么值」。
 import { assertTable } from './db-store.mjs'
+// 记忆目录权限收窄（2026-12-04）：把默认继承的 `Users: Read` /
+// `Authenticated Users: Modify` 收到「只有当前用户」。
+// 失败一律降级不抛出 —— 它是加固，不是启动前提，详见该模块头注。
+import { securePathPerms } from './dir-perms.mjs'
 
 /**
  * 插件自身的版本号（显示在 GUI 标题旁）。
@@ -2861,6 +2865,19 @@ export function createStore(config) {
   // 所以这里用普通变量而非跟随 setRoot 更新。
   let rootReason = config.rootReason ?? null
 
+  /**
+   * 上一次 `ensureLayout` 的权限收窄结果（2026-12-04）。
+   *
+   * 为什么不混进 `ensureLayout` 的返回值：那个返回值有既有契约
+   *（「已同步且无需动作 → null」），`selfcheck-policy-sync` 直接断言它。
+   * 往里塞字段就是静默改契约 —— 本项目记过这个坑（2026-12-04 实测，
+   * 改成 `{...null}` 当场把两个场景测试拖红）。
+   *
+   * 空数组 = 一切正常；有元素 = 哪些目标没收到位、为什么。
+   * 只作诊断，**任何地方都不能据此失败**。
+   */
+  let lastPermsReport = []
+
   /** 所有依赖 root 的路径都从这一处派生，迁移后重新计算即可。 */
   const computePaths = () => ({
     policy: join(root, 'policy.md'),
@@ -3170,6 +3187,64 @@ export function createStore(config) {
     // state 写入排在后面 —— 等于给正常流量加了一个无关的长锁。
     // 判据：锁保护的是**共享可变状态**，不是「这个函数」。
     await mkdir(root, { recursive: true })
+
+    // ★ 2026-12-04 新增：收窄记忆目录权限（安全加固，见 dir-perms.mjs 头注）。
+    //
+    // ## 为什么放在这里
+    //
+    // `ensureLayout` 是「记忆目录第一次可用」的唯一必经点：新建时它建目录，
+    // **老用户升级后首次启动也会走到这里**。所以放在这里能同时覆盖
+    // 新装与升级两种情形 —— 只在「新建目录」时做的话，老用户永远是默认权限。
+    //
+    // ## 为什么整段包在 try 里、且只记日志不抛
+    //
+    // 这是**加固**，不是启动前提。权限改不动（无权限、盘不支持 ACL、
+    // icacls 不存在）时，插件照常工作，只是没加固。
+    // 判据抄自 `dsh-shiori` 的 `degradeOnMkdirFailure: true`：
+    // mkdir 失败不让 apply 失败。反过来做，等于用一个安全增强换了
+    // 「插件起不来」这个更大的可用性事故。
+    //
+    // ⚠️ 不要把它挪到 `mkdir` 之前 —— 目录还不存在时 icacls 会报找不到路径。
+    // ⚠️ 这里**不能调 diag/logger** —— 它们定义在 apply 闭包里，createStore
+    //    拿不到（会 ReferenceError）。把结果收集起来返回，由调用方记日志。
+    //    这条规矩有回归脚本守着：`selfcheck-pointer-corrupt.mjs` 会扫
+    //    createStore 函数体里的裸 `diag(`。
+    const permsReport = []
+    try {
+      const perms = await securePathPerms(root)
+      if (perms.status !== 'applied' && perms.status !== 'already') {
+        permsReport.push({ target: 'root', status: perms.status, reason: perms.reason ?? null })
+      }
+      // ★ 数据库文件单独收一次。
+      //   为什么目录收了还要收文件：目录收窄挡的是「新建文件时的继承」，
+      //   而 `memory.db` / `-wal` / `-shm` 是**早先已经建好的**，它们身上
+      //   已经带着旧的继承 ACE（2026-12-04 实测：目录收完后 memory.db 仍是
+      //   `inherit=True`）。不补这一刀，老库就还是个可读文件。
+      //   只在文件存在时才收 —— 首次启动时库还没建。
+      const dbFiles = ['memory.db', 'memory.db-wal', 'memory.db-shm']
+        .map((n) => join(root, n))
+        .filter((p) => {
+          try {
+            return statSync(p).isFile()
+          } catch {
+            return false
+          }
+        })
+      for (const f of dbFiles) {
+        try {
+          const r = await securePathPerms(f)
+          if (r.status !== 'applied' && r.status !== 'already') {
+            permsReport.push({ target: f, status: r.status, reason: r.reason ?? null })
+          }
+        } catch (error) {
+          permsReport.push({ target: f, status: 'degraded', reason: String(error?.message ?? error) })
+        }
+      }
+    } catch (error) {
+      // 兜底：securePathPerms 自己已经全吞了，这里是最后一道
+      permsReport.push({ target: 'root', status: 'crashed', reason: String(error?.message ?? error) })
+    }
+
     // 唯一需要预建的文件：policy.md（行为规则，不进数据库）
     if (!(await exists(paths.policy))) await atomicWrite(paths.policy, POLICY_TEMPLATE)
 
@@ -3215,6 +3290,12 @@ export function createStore(config) {
         policySync = { error: String(e?.message ?? e) }
       }
     }
+    // 返回值：`policySync` 的**语义必须原样保留** —— 调用方与回归脚本都依赖
+    // 「已同步且无需动作时为 null」这个判据（`selfcheck-policy-sync` 场景 2/3
+    // 直接断言它返回 null）。所以不能在 null 的情况下改成 `{}`：
+    // 那会让「无需动作」变成「有返回但没字段」，静默改变契约。
+    // 权限结果放模块级 `lastPermsReport`，由 apply 读走 —— 不混进这个返回值。
+    lastPermsReport = permsReport
     return policySync
   }
 
@@ -3718,6 +3799,10 @@ export function createStore(config) {
 
     const state = await readState()
     let moved = 0
+    // 新根目录的权限收窄结果：null 表示一切到位。
+    // 只记录**没达到预期**的那一项（同一个根下多个文件失败时留最后一条，
+    // 因为日志只要让人知道「这地方有问题」就够，不必逐文件罗列）。
+    let migratedPermsNote = null
     // ⚠️ 2026-11-28 删（待办 W）：这里原本有个 `let dbCopied = false`，
     // 全文只在 L3310 附近被赋过一次 true，**从未被读取**，也没进返回值。
     // 死变量留着最坏的不是浪费一行：它让人以为「调用方能知道库有没有搬过去」，
@@ -3834,6 +3919,45 @@ export function createStore(config) {
     const previousRoot = root
     setRoot(nextRoot)
 
+    // ★ 2026-12-04 交叉测试发现：**迁移到的新目录必须重新收窄权限。**
+    //
+    // `ensureLayout` 里那次收窄只覆盖「启动时的那个 root」。而任意目录被搬成
+    // 新 root 之后，它带的是**它自己原有的 ACL** —— 目标目录若是用户手建的、
+    // 或者从 D 盘根继承下来的，就又是
+    //   `Authenticated Users:(M)` + `BUILTIN\Users:(R)`
+    // 那一套。等于**迁移一次就把加固丢了**，而且没有任何报错。
+    //
+    // 判据（硬约束 15 同源）：这是「该保留的保护静默消失」的形态 ——
+    // 表面一切正常，只有去 `icacls` 才会发现。
+    //
+    // 放的位置有讲究：必须在 `setRoot(nextRoot)` **之后**（此时 root 才是新值），
+    // 且在 `writePointer` 之前 —— 指针一旦落盘，下次启动就会用这个新根，
+    // 所以最好在返回成功之前就把权限办好。
+    //
+    // ⚠️ 与 ensureLayout 里同样的纪律：**失败只记日志，绝不让迁移失败**。
+    //    权限是加固，不是迁移的前提；为了收权限把一次成功的迁移回滚掉，
+    //    那是拿数据可用性换一个次要属性。
+    try {
+      const perms = await securePathPerms(nextRoot)
+      if (perms.status !== 'applied' && perms.status !== 'already') {
+        migratedPermsNote = { target: 'root', status: perms.status, reason: perms.reason ?? null }
+      }
+      for (const f of ['memory.db', 'memory.db-wal', 'memory.db-shm']) {
+        const p = join(nextRoot, f)
+        try {
+          if (!statSync(p).isFile()) continue
+          const r = await securePathPerms(p)
+          if (r.status !== 'applied' && r.status !== 'already') {
+            migratedPermsNote = { target: f, status: r.status, reason: r.reason ?? null }
+          }
+        } catch {
+          // 文件不存在 / 读不了都跳过 —— 迁移后可能还没有库
+        }
+      }
+    } catch (error) {
+      migratedPermsNote = { target: 'root', status: 'crashed', reason: String(error?.message ?? error) }
+    }
+
     // 指针跟着迁，否则下次启动会回退到盘符探测。
     writePointer(nextRoot)
 
@@ -3850,6 +3974,9 @@ export function createStore(config) {
       // 这些条目没有被复制（junction / 符号链接 / 特殊文件）。
       // 调用方必须把它们说出来，否则用户会以为「全搬过去了」。
       skippedEntries,
+      // 新根目录的权限收窄结果（2026-12-04）。null = 一切正常。
+      // 调用方应把它记进日志 —— createStore 里没有 logger（见 apply 侧）。
+      permsNote: migratedPermsNote,
       warning: isSystemDriveTarget(nextRoot)
         ? `已迁到系统盘（${nextRoot}）。建议改用非系统盘：${PREFERRED_DRIVE}:\\${MEMORY_DIR_NAME}`
         : undefined,
@@ -3944,6 +4071,9 @@ export function createStore(config) {
     overview,
     migrateRoot,
     moveProject,
+    // 权限收窄的诊断出口（2026-12-04）：只读快照，供 apply 记日志与回归脚本核对。
+    // 空数组 = 全部到位。
+    permsReport: () => lastPermsReport.slice(),
     isSystemDriveTarget,
     candidateDrives: () => listCandidateDrives().map((d) => ({ letter: d.letter, root: d.root, free: d.free })),
     // ============================================================
@@ -4395,6 +4525,17 @@ export function apply(ctx, rawConfig = {}) {
       } else if (policySync?.error) {
         diag('policy-sync-failed', { message: policySync.error })
         logger.warn?.(`[dsh-memory] policy.md 同步失败（不影响启动）：${policySync.error}`)
+      }
+      // ★ 2026-12-04：权限收窄的结果在这里留痕（createStore 里不能直接记）。
+      //   只在**没达到预期**时记 —— 成功不刷屏，失败必须看得见。
+      //   ⚠️ 只记日志，**不影响启动**（权限是加固，不是前提）。
+      const permIssues = store.permsReport?.() ?? []
+      if (permIssues.length > 0) {
+        diag('dir-perms-degraded', { items: permIssues })
+        logger.warn?.(
+          `[dsh-memory] 记忆目录权限未能完全收窄（不影响使用）：` +
+            permIssues.map((x) => `${x.status}${x.reason ? '/' + x.reason : ''}`).join(', '),
+        )
       }
       return policySync
     })
@@ -7663,6 +7804,61 @@ export function apply(ctx, rawConfig = {}) {
     }
 
     /**
+     * 危险路由（不可逆或会改变记忆归属）的清单。
+     *
+     * ## 为什么要单独一档（2026-12-04）
+     *
+     * `checkRequestSource` 挡的是「请求来自哪」，但**挡不住同源页面**
+     * —— 用户随便打开的任何同源页面在浏览器看来都是「自己人」。
+     * 对一个**读**接口来说这最多算遗憾；对 `/purge`（物理删）和
+     * `/root/move`（搬记忆目录）来说，**一次误触就是不可逆的数据损失**。
+     *
+     * ## 为什么用「自定义请求头」而不是加 Cookie/令牌
+     *
+     * 判据来自同生态排名靠前的插件 `dsh-sticky-memory`（1.0.0）的实测做法：
+     * 它的导入接口要求 `x-memory-book: 1`，注释写的是「不依赖宿主 peer-auth API，
+     * 保证在我们跑的每个 DSH 版本上都生效」。
+     *
+     * 这个做法的有效性来自浏览器行为，不依赖我们的自觉：
+     * **跨站 `fetch` 带自定义头会触发 CORS 预检**，我们**不返回任何
+     * `Access-Control-Allow-*`**，于是预检失败 → 请求根本发不出去。
+     * 而同源的 GUI 请求不经预检，照常工作。
+     *
+     * ## 为什么只对这几条加，而不是全部
+     *
+     * `/log` 是模型经 pwsh 调用的主链路，**绝不能加**（硬约束 15：
+     * 影响写入 = 数据丢失）。`/search` `/archive` 是只读，加了只会让
+     * 正常查询变复杂。
+     */
+    const DANGER_ROUTES = new Set([
+      '/api/dsh-memory/purge', // 物理删除，不可逆
+      '/api/dsh-memory/root/move', // 搬记忆根目录
+      '/api/dsh-memory/project/move', // 搬项目目录
+      '/api/dsh-memory/scope/rename', // 重命名 scope（会改变记忆归属）
+      '/api/dsh-memory/entry/delete', // 删单条
+      '/api/dsh-memory/vacuum', // 重写整个库
+    ])
+
+    /** 危险路由必须带的请求头。值只用来区分「有意调用」，不是密钥。 */
+    const DANGER_HEADER = 'x-dsh-memory-intent'
+    const DANGER_HEADER_VALUE = '1'
+
+    /**
+     * 危险路由的额外闸门。
+     * @returns {{ok: true} | {ok: false, status: 403, reason: string}}
+     */
+    const checkDangerIntent = (req, path) => {
+      if (!DANGER_ROUTES.has(path)) return { ok: true }
+      const raw = req?.headers?.[DANGER_HEADER] ?? req?.headers?.['X-DSH-Memory-Intent']
+      // 允许数组（Node 对重复头会聚成数组）
+      const value = Array.isArray(raw) ? raw[0] : raw
+      if (String(value ?? '').trim() !== DANGER_HEADER_VALUE) {
+        return { ok: false, status: 403, reason: 'missing-intent-header' }
+      }
+      return { ok: true }
+    }
+
+    /**
      * 给路由处理函数套一层来源检查。
      *
      * 为什么包一层而不是在每个 handler 里各写一遍：22 条路由，漏一条就是
@@ -7688,6 +7884,20 @@ export function apply(ctx, rawConfig = {}) {
               ok: false,
               error: '请求来源不被信任（仅接受本机同源或命令行调用）',
               reason: verdict.reason,
+            })
+            return
+          }
+          // ② 危险路由额外要一道「有意调用」的证据（见 DANGER_ROUTES 注释）
+          const danger = checkDangerIntent(req, route.path)
+          if (danger.ok !== true) {
+            diag('route-rejected', {
+              path: route.path,
+              reason: danger.reason,
+            })
+            json(res, danger.status, {
+              ok: false,
+              error: `该操作不可逆，需要请求头 ${DANGER_HEADER}: ${DANGER_HEADER_VALUE}`,
+              reason: danger.reason,
             })
             return
           }
@@ -8561,10 +8771,38 @@ export function apply(ctx, rawConfig = {}) {
             if (id === null) return json(res, 400, { ok: false, error: '需要 id（正整数）' })
             const table = body.table ? assertTable(body.table) : findTableById(id)
             if (!table) return json(res, 400, { ok: false, error: `找不到 id=${id}` })
-            // 软删除：记忆是历史，误删难恢复
-            dbStore.softDelete(table, id)
-            diag('entry-deleted', { id, table })
-            json(res, 200, { ok: true, id, table })
+            // ★ 2026-12-04 改：删除语义按表区分（用户明确要求）。
+            //
+            // ## 为什么分成两种
+            //
+            // 用户点「删除」时的预期是**真删**。原来一律 `softDelete`
+            // （`status='deleted'`），结果「删除」与「停用」几乎没区别：
+            // 行还在库里、还占体积、`/search` 也还查得到。实测 `profile`
+            // 里 14 条有 10 条是 deleted，`emotion` 136 条里 16 条 deleted ——
+            // 用户删掉的东西其实一直躺着。
+            //
+            // 但 `logs`（记忆流水）不同：它是**历史记录**，软删有独立价值
+            //（可恢复、留痕）。所以只对画像 / 规则 / 情绪做真删。
+            //
+            // ## 真删必须同步 FTS
+            //
+            // 具体同步逻辑在 `hardDeleteOne` 里（取整行 → removeFts → DELETE → 事务），
+            // 见该函数的注释。这里只负责按表分流。
+            //
+            // ⚠️ **不要**把 `logs` 也改成真删：流水是历史，且
+            //    `purgeByStatus` 那套「清垃圾」的护栏（拒绝 active）与
+            //    「用户主动删这一条」是两回事，混在一起会让护栏失效。
+            const HARD_DELETE_TABLES = new Set(['profile', 'rules', 'emotion'])
+            let result
+            if (HARD_DELETE_TABLES.has(table)) {
+              result = dbStore.hardDeleteOne(table, id)
+              diag('entry-hard-deleted', { id, table, existed: result.existed, fromStatus: result.status })
+            } else {
+              // 软删除：记忆是历史，误删难恢复（流水仍然保留这个语义）
+              dbStore.softDelete(table, id)
+              diag('entry-deleted', { id, table })
+            }
+            json(res, 200, { ok: true, id, table, hard: HARD_DELETE_TABLES.has(table) })
           } catch (error) {
             json(res, 400, { ok: false, error: String(error?.message ?? error) })
           }
@@ -8897,6 +9135,17 @@ export function apply(ctx, rawConfig = {}) {
             // 静默跳过会让用户以为「都搬过去了」，回头找文件找不到。
             if ((result.skippedEntries?.length ?? 0) > 0) {
               diag('root-migrate-skipped', { count: result.skippedEntries.length, paths: result.skippedEntries })
+            }
+            // ★ 2026-12-04：新根目录的权限收窄结果留痕。
+            //   只在**没达到预期**时记 —— 迁移后加固丢了必须看得见，
+            //   但成功不必刷屏（每次迁移都报一条「已收窄」没有信息量）。
+            //   ⚠️ 只记日志，**不影响迁移结果**（权限是加固，不是前提）。
+            if (result.permsNote !== null && result.permsNote !== undefined) {
+              diag('root-migrate-perms-degraded', result.permsNote)
+              logger.warn?.(
+                `[dsh-memory] 迁移后的目录权限未能完全收窄（不影响使用）：` +
+                  `${result.permsNote.status}${result.permsNote.reason ? '/' + result.permsNote.reason : ''}`,
+              )
             }
             const editor = ctx.get?.('configEditor')
             const entry = ctx.fiber?.entry

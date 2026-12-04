@@ -111,3 +111,18 @@ fatfishpic/
 
 # ---- 打包产物（如果发布到 npm）----
 *.tgz
+
+# ---- 插件市场条目的本地草稿（★ 不进仓库）----
+# 这里放的是给 `awesome-dsh-plugin` 仓库提 PR 用的条目 YAML
+# （`data/plugins/FatFishNet__dsh-fatfishdream-memory.yml` 的副本）。
+#
+# 为什么不进仓库（2026-12-04）：
+#   ① **真实来源在市场仓库**，本地这份迟早对不上 —— 留着会让人以为
+#      「改这个文件就能改市场收录」，实际要提 PR；
+#   ② `package.json` 的 `files` 里从来没有它，说明我们从没打算分发；
+#   ③ 它和插件代码没有关系，放在仓库里只是噪音。
+#
+# ⚠️ 加这一行的同时已确认：GitHub 仓库根目录**本来就没有** `_market/`，
+#    所以不需要 `git rm --cached` —— 它只是还没被提交过。
+_market/
+

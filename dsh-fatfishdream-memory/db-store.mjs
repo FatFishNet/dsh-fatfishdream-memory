@@ -776,6 +776,67 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
   }
 
   /**
+   * **物理删除单条**（2026-12-04 新增）。
+   *
+   * ## 为什么要它
+   *
+   * 用户点「删除」时的预期是**真删**。而原来的 `/entry/delete` 走
+   * `softDelete`（`status='deleted'`），行还在库里、还占体积、`/search`
+   * 也还查得到 —— 与「停用」几乎无差别。用户实测后明确要求：
+   * **画像 / 规则 / 情绪三类必须真删**（流水 `logs` 保持软删，那是历史记录）。
+   *
+   * ## 三个必须做对的点（都是本项目踩过的坑）
+   *
+   * ① **FTS 必须同步**：只删主表会留下孤立索引行 —— 搜「已删内容」仍能命中，
+   *    点进去 404，而且是**静默的**。见 `removeFts` 的注释。
+   * ② **必须传完整整行给 `removeFts`**：contentless FTS5 的 `'delete'` 指令
+   *    要靠原值反查索引项，传空对象删不掉（`removeFts` 因此默认 row=null 并抛错）。
+   * ③ **必须包事务**：中途失败会留下「主表删了、FTS 没删」的半状态。
+   *
+   * ## 为什么不做成 `purgeByStatus` 的复用
+   *
+   * `purgeByStatus` 硬性只接受 `rules` / `logs`，且带「拒绝 active」的护栏 ——
+   * 那是「清垃圾」的语义。单条真删是「用户主动删这一条」，允许删 active，
+   * 两者的安全前提完全不同，混在一起会让护栏失效。**宁可重复那十行也不合并。**
+   *
+   * @param {string} table - 'profile' | 'rules' | 'emotion' | 'logs'
+   * @param {number} id
+   * @returns {{ok: true, table: string, id: number, existed: boolean, status: string|null}}
+   */
+  function hardDeleteOne(table, id) {
+    // 白名单：只允许**有 status 列且在 FTS_TABLE 里**的那几张。
+    // `archive` 结构不同（没有 status、按 role/turn/step 存），不在其中。
+    if (!Object.hasOwn(FTS_TABLE, table)) {
+      throw new Error(`不支持物理删除的表：${table}（仅 ${Object.keys(FTS_TABLE).join(' / ')}）`)
+    }
+    const d = open()
+    // ③ 的前置：整行取出来 —— ② 需要它做 FTS 反查
+    const row = d.prepare(`SELECT * FROM ${table} WHERE id=?`).get(id)
+    if (!row) {
+      // 不存在不算错误：重复点删除、或别人已经删过，都应当幂等
+      return { ok: true, table, id, existed: false, status: null }
+    }
+
+    const ftsTable = FTS_TABLE[table]
+    d.exec('BEGIN')
+    try {
+      if (ftsTable) removeFts(d, table, id, row)
+      d.prepare(`DELETE FROM ${table} WHERE id=?`).run(id)
+      d.exec('COMMIT')
+    } catch (error) {
+      try {
+        d.exec('ROLLBACK')
+      } catch {
+        /* 回滚失败就让它抛出去，别掩盖原始错误 */
+      }
+      throw error
+    }
+    // 主表删完立刻让缓存失效，否则 stats-breakdown 还会返回旧数字
+    invalidateBreakdown()
+    return { ok: true, table, id, existed: true, status: row.status ?? null }
+  }
+
+  /**
    * 只改 topic，不动正文。
    *
    * 为什么单独一个方法：2026-11-13 补历史遗留的空 topic 时，
@@ -1786,6 +1847,8 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     appendLog, appendFact, appendProjectNote, recordEmotion, createEntry, appendArchive,
     // 维护
     setReview, softDelete, setStatus, updateText, upgradeToGlobal, removeGlobalByRegex, setTopic,
+    // 物理删除单条（2026-12-04）：画像 / 规则 / 情绪 的「删除」走它，不是软删
+    hardDeleteOne,
     // 物理清理（2026-11-16）：软删除只是标记，这个才真删行 + 同步 FTS + 事务保护
     purgeByStatus,
     // 删完必须 VACUUM 才真省空间（DELETE 只把页标为空闲）

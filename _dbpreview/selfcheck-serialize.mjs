@@ -282,9 +282,23 @@ try {
     const elAt = idx.indexOf('async function ensureLayout()')
     check('能定位到 ensureLayout（否则下面几条无意义）', elAt > 0)
     if (elAt > 0) {
-      const seg = idx.slice(elAt, elAt + 3000)
-      // 函数体到下一个顶层 async function 为止
-      const body = seg.split(/\n  async function readState\(\)/)[0]
+      // ⚠️ 2026-12-04 修：原来用 `slice(elAt, elAt + 3000)` 截函数体，
+      //    再用 `/^\s{2}async function readState\(\)/` 切尾部。
+      //    那次给 ensureLayout 加了权限收窄逻辑（约 +40 行），函数体超过 3000 字符，
+      //    于是**函数尾部的 serialize / SERIALIZE_REENTRY 被切出了窗口**，
+      //    三条断言同时误报为「没进锁」—— 代码是对的，是取景框太小。
+      //    教训与本项目记过的「从源码截一段来断言，必须覆盖完整语法单元」同源。
+      //
+      //    现在的判据：从 ensureLayout 起，**到下一个顶层 `async function <名字>()` 为止**，
+      //    不再依赖固定字符数。`readState` 只是其中一种可能的下一个函数，不能写死。
+      const seg = idx.slice(elAt)
+      const nextTopLevel = seg.slice(1).search(/\n {2}async function [A-Za-z_$][\w$]*\(\)/)
+      const body = nextTopLevel === -1 ? seg : seg.slice(0, nextTopLevel + 1)
+      check(
+        'H · 能切出完整的 ensureLayout 函数体（不是被字符数截断的半截）',
+        /SERIALIZE_REENTRY/.test(body) || nextTopLevel === -1,
+        '函数体被截断时下面的断言会全部误报 —— 先确认取景框够大',
+      )
       check(
         'H · ensureLayout 的读-改-写进了 serialize',
         /await serialize\(async \(\) => \{/.test(body),

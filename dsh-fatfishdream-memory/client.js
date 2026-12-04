@@ -349,7 +349,17 @@ window.__ModuleLoader__.load({
     async function post(url, body) {
       const response = await fetch(url, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          // ★ 2026-12-04：危险路由（purge / root-move / scope-rename / entry-delete /
+          //   vacuum / project-move）要求这个头，见 index.js 的 DANGER_ROUTES。
+          //
+          //   为什么统一在 post() 里加、而不是逐处判断：这个函数就是 GUI 所有
+          //   写操作的**唯一入口**（实测：entry/delete、root/move、scope/rename
+          //   都走它）。加在这里，新增的危险路由不会漏。
+          //   多加这一个头对非危险路由无副作用 —— 服务端只对清单内的 path 校验。
+          'x-dsh-memory-intent': '1',
+        },
         body: JSON.stringify(body),
       })
       return await response.json()
@@ -371,6 +381,14 @@ window.__ModuleLoader__.load({
       // 三层记忆（2026-11-14）：流水列表默认只显示 summary（短，一屏能看更多），
       // 点开才显示全文。其他表没有摘要，行为不变。
       const [expanded, setExpanded] = React.useState(false)
+      // ★ 2026-12-04：删除的二次确认态（见删除按钮处的注释）。
+      //   用 ref 存定时器，避免每次 setState 都重建 —— 且不需要触发重渲染。
+      const [confirmingDelete, setConfirmingDelete] = React.useState(false)
+      const deleteTimer = React.useRef(null)
+      // 组件卸载 / 换条目时清掉挂起的定时器，否则它会在已卸载的组件上 setState
+      React.useEffect(() => () => {
+        if (deleteTimer.current) clearTimeout(deleteTimer.current)
+      }, [])
       const hasSummary = table === 'logs'
         && typeof item.summary === 'string' && item.summary.trim() !== ''
 
@@ -401,7 +419,17 @@ window.__ModuleLoader__.load({
         try {
           const r = await post(API_DELETE, { id: item.id, table })
           if (r.ok) {
-            onMessage({ kind: 'ok', text: `#${item.id} 已删除（软删除，可恢复）` })
+            // ★ 2026-12-04：按服务端返回的 `hard` 区分文案。
+            //
+            //   画像 / 规则 / 情绪 是真删（不可恢复），流水是软删（可恢复）。
+            //   原来一律提示「软删除，可恢复」—— 用户会以为删错了还能捞回来，
+            //   实际那三类已经是物理删除了，**说错话比不提示更糟**。
+            onMessage({
+              kind: 'ok',
+              text: r.hard
+                ? `#${item.id} 已彻底删除（不可恢复）`
+                : `#${item.id} 已删除（可恢复）`,
+            })
             onChanged()
           } else {
             onMessage({ kind: 'err', text: r.error ?? '删除失败' })
@@ -524,8 +552,38 @@ window.__ModuleLoader__.load({
           canUpgrade
             ? h('button', { style: { ...S.btn, ...S.primary }, onClick: upgrade, disabled: busy }, '升级为全局规则')
             : null,
-          // 删除放在最右且弱化 —— 它不是常规操作，软删除可恢复，不需要红色警示
-          h('button', { style: { ...S.btn, ...S.danger }, onClick: remove, disabled: busy }, '删除'),
+          // 删除放在最右且弱化。
+          //
+          // ★ 2026-12-04：**画像 / 规则 / 情绪 现在是真的物理删除，不可恢复**，
+          //   所以不能再像以前那样「点一下就没」。改成两步：
+          //   第一次点变成「确认删除？」，再点才真删。
+          //
+          //   为什么不用 window.confirm：同 L1345 那条 —— Electron 下原生弹窗
+          //   会阻塞渲染进程，样式也和主题不一致。这里用「按钮自身二次态」，
+          //   比整块确认卡片轻，也不打断列表的阅读。
+          //
+          //   流水（`logs`）仍是软删，但也走同一个二次确认 —— 统一交互，
+          //   简单且不会有人因为「这条能恢复」而误点另一条。
+          h(
+            'button',
+            {
+              style: { ...S.btn, ...S.danger },
+              onClick: () => {
+                if (!confirmingDelete) {
+                  setConfirmingDelete(true)
+                  // 5 秒内没再点就自动收回，避免「一直亮着等人误点」
+                  if (deleteTimer.current) clearTimeout(deleteTimer.current)
+                  deleteTimer.current = setTimeout(() => setConfirmingDelete(false), 5000)
+                  return
+                }
+                if (deleteTimer.current) clearTimeout(deleteTimer.current)
+                setConfirmingDelete(false)
+                void remove()
+              },
+              disabled: busy,
+            },
+            confirmingDelete ? '确认删除？' : '删除',
+          ),
         ),
       )
     }

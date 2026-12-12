@@ -135,7 +135,9 @@ if (zhPair) {
 
 // 6) 注入与状态一致
 const st = await get('/api/dsh-memory/state')
-check('schema=v5', st.json?.db?.schemaVersion === 5, String(st.json?.db?.schemaVersion))
+// ⚠️ 2026-12-13：原来写死 `=== 5`，升 v6 就红。改读常量。
+const { SCHEMA_VERSION: CUR_SCHEMA } = await import('../dsh-fatfishdream-memory/db-schema.mjs')
+check(`schema=v${CUR_SCHEMA}`, st.json?.db?.schemaVersion === CUR_SCHEMA, String(st.json?.db?.schemaVersion))
 check('健康自检 9 项全过', st.json?.health?.ok === true && st.json?.health?.total === 9)
 
 console.log('\n────────────────\n' + `${pass} 通过 / ${fail} 失败`)

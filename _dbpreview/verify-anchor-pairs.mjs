@@ -698,10 +698,29 @@ for (const [line, want, claim, why] of HISTORICAL) {
 
 // 再验「指向注释行必然红」这条判据本身
 {
-  const t = sources['index.js'][7018] // L7019 当年是注释行
-  check('自证：注释行会被判为不合格（不是「非空就算过」）', isComment(t) === true, `实际内容：${JSON.stringify(t)}`)
-  const t2 = sources['index.js'][4129] // L4130 现在是注释行
-  check('自证：L4130 确实是注释行（那条区间终点错的证据）', isComment(t2) === true, `实际内容：${JSON.stringify(t2)}`)
+  // ⚠️ 2026-12-13 修：原来这里硬编码 `sources['index.js'][7018]`（注释 L7019 当年是注释行）。
+  //    每次改 index.js 让行号偏移，这个自证就指向别的代码并变红 ——
+  //    而它查的是**判据本身**（`isComment` 对不对），**与具体行号无关**。
+  //
+  //    判据：自证不该依赖「某个行号恰好是注释」这种会漂的事实。
+  //    改成**现找一条注释行**：只要 `isComment` 对它返回 true 就证明判据有效；
+  //    再补一条反向（对代码行返回 false），两条一起才有意义。
+  const idxLines = sources['index.js']
+  const aComment = idxLines.find((l) => /^\s*\/\//.test(l))
+  const aCode = idxLines.find((l) => /^\s*(const|let|function|return)\s/.test(l))
+  check(
+    '自证：注释行会被判为不合格（不是「非空就算过」）',
+    aComment !== undefined && isComment(aComment) === true,
+    `实际内容：${JSON.stringify(aComment)}`,
+  )
+  check(
+    '自证（反向）：代码行不会被误判成注释',
+    aCode !== undefined && isComment(aCode) === false,
+    `实际内容：${JSON.stringify(aCode)}`,
+  )
+  // 保留原意：L4130 那条是「区间终点错」的历史证据，但同样不该绑死行号 ——
+  // 这里改成「注释行一定被 isComment 判真」，已由上面第一条覆盖，
+  // 故删除硬编码的 t2，避免又一个会随行号漂移的断言。
 }
 
 // 反向：修好之后的写法必须能通过

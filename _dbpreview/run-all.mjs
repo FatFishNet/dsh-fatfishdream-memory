@@ -827,6 +827,15 @@ export const SCRIPTS = [
   //    每个都必须让 selfcheck 变红。
   'selfcheck-restore-scope',
   'faultinject-restore-scope',
+  // ★ 2026-12-13 批 4：硬约束 #1–#5 从散文升级成可执行静态校验（方案 §4.2）。
+  //   在此之前这 5 条只有 AGENTS.md 一句话，违反了没有任何脚本会红。
+  //   ⚠️ AGENTS.md 里 #1–#5 的条文仍保留（编号被引用 168 处），本脚本只是第二道防线。
+  'verify-hard-constraints',
+  //   配套故障注入：临时目录拷贝注入（不碰真实 index.js），5 个注入各证明对应判据会红。
+  'faultinject-hard-constraints',
+  // ★ 2026-12-13 批 5：脚本索引生成物新鲜度检查。生成 docs/TESTING-INDEX.md；
+  //   SCRIPTS 或脚本首行注释变了却没 `--write`，这里就会红（生成物只能由生成器产出）。
+  'scripts-list',
 ]
 
 // ---- 参数 ----

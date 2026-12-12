@@ -39,8 +39,8 @@ for (const suffix of ['', '-wal', '-shm']) {
 // ---------------------------------------------------------------- ① schema
 console.log('=== ① schema：archive 表与 FTS ===\n')
 const db = openMemoryDb(DatabaseSync, DB)
-check('SCHEMA_VERSION = 5 起必须同步改本脚本', SCHEMA_VERSION === 5, String(SCHEMA_VERSION))
-check('user_version = 5', db.prepare('PRAGMA user_version').get().user_version === 5)
+check('SCHEMA_VERSION 至少 5（archive 是 v4 引入、v5 归一化的）', SCHEMA_VERSION >= 5, String(SCHEMA_VERSION))
+check(`user_version = v${SCHEMA_VERSION}`, db.prepare('PRAGMA user_version').get().user_version === SCHEMA_VERSION)
 
 const cols = db.prepare('PRAGMA table_info(archive)').all().map((c) => c.name)
 check('archive 列齐全',
@@ -239,7 +239,7 @@ if (skipHttp) {
   check('q 走 FTS 不报错', q.status === 200 && q.body?.ok === true, `status=${q.status}`)
 
   const st2 = await get('/api/dsh-memory/state')
-  check('state.db.schemaVersion = 5', st2.body?.db?.schemaVersion === 5,
+  check(`state.db.schemaVersion = v${SCHEMA_VERSION}`, st2.body?.db?.schemaVersion === SCHEMA_VERSION,
     String(st2.body?.db?.schemaVersion))
   check('state 里 archive 计数可见', typeof st2.body?.db?.archive === 'number',
     String(st2.body?.db?.archive))

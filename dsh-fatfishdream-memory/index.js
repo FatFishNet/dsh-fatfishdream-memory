@@ -4252,6 +4252,27 @@ export function apply(ctx, rawConfig = {}) {
    */
   let logDir = undefined
   const buffered = []
+  /**
+   * 已确认存在的日志目录（2026-12-13 批 2 新增）。
+   *
+   * ## 为什么需要它
+   *
+   * 原来 `appendDiag` **每写一行都 mkdirSync(logDir, {recursive:true})**。
+   * 实测（hotpath-bench，300 次中位）：目录已存在时 `mkdirSync` 仍要 **31.3 µs**
+   * —— 它每次都去问一次文件系统「这目录在吗」。每条消息会写 1~3 条日志，
+   * 所以这是 31~93 µs 的纯浪费，而目录**一天只可能新建一次**。
+   *
+   * ## 为什么存「目录字符串」而不是布尔
+   *
+   * `logDir` 会**变** —— `migrateRoot` 复制完成后通过 `onRootMoved` 把它切到新位置
+   * （见上方注释第 2 点）。若只用一个 `let dirEnsured = false`，迁移之后
+   * 它会一直是 true，于是**新目录永远不会被创建**，而 `appendFileSync` 失败会被
+   * 外层 `catch` 静默吞掉 —— 表现为「迁移后日志没了，且没有任何报错」。
+   *
+   * 存「上一次成功创建的是哪个目录」就自然正确：目录一变，判定为 false，
+   * 重新建一次。这是幂等的，且不依赖任何迁移时序假设。
+   */
+  let ensuredLogDir = undefined
 
   const appendDiag = (line) => {
     if (logDir === undefined) {
@@ -4259,10 +4280,40 @@ export function apply(ctx, rawConfig = {}) {
       return
     }
     try {
-      mkdirSync(logDir, { recursive: true })
+      // 只在目录**变了**或**从未建过**时 mkdir；其余情况信任上一次的结果。
+      //
+      // ⚠️ 缓存只在 **append 成功之后** 才置位，不是 mkdir 之后。
+      //    否则「mkdir 成了、append 失败」会让缓存记下一个不可用的目录，
+      //    而失败被 catch 吞掉 —— 之后每一行都会跳过 mkdir 直接 append，全部静默丢失。
+      //    判据：**缓存必须描述「我确定这条链路是通的」，不是「我试过半截」。**
+      if (ensuredLogDir !== logDir) {
+        mkdirSync(logDir, { recursive: true })
+      }
       appendFileSync(join(logDir, `${localDay()}.log`), `${line}\n`)
+      ensuredLogDir = logDir
     } catch {
       /* 落盘失败不影响插件运行 */
+      //
+      // ⚠️⚠️ 2026-12-13 补（子代理 batch2-verify 实测抓到的真 bug，我第一版漏了）：
+      //
+      // 失败时**必须让缓存失效**，否则有一个「静默且不自愈」的口子：
+      //
+      //   ① 某次 append 成功 → `ensuredLogDir = logDir` 置位；
+      //   ② 目录被**外部**删掉（用户清理 logs / 杀软 / 磁盘清理工具）；
+      //   ③ 之后每一行都跳过 mkdir 直接 append → 全部 ENOENT；
+      //   ④ 失败被这个 catch 吞掉，**连「日志写不进去」这件事本身都记不下来**；
+      //   ⑤ 而且永远不会再 mkdir —— 直到进程重启。
+      //
+      // 旧版（每次都 mkdirSync）在同样场景下能**自愈**：下一次调用会把目录重建出来。
+      // 也就是说我为了省 31 µs，把一个能自愈的路径改成了不可自愈的 —— 这是倒退。
+      //
+      // 实测对照（复刻两版逻辑，删目录后连写 5 行）：
+      //   旧版 ["ok","ok","ok","ok","ok"] 自愈=true
+      //   新版 ["FAIL:ENOENT"×5]          自愈=false   ← 补上本行后恢复自愈
+      //
+      // 判据：**缓存失效的代价必须小于它省下的开销**。省 31 µs，代价是永久丢日志 ——
+      // 这笔账永远不划算，所以宁可在失败时多付一次 mkdir。
+      ensuredLogDir = undefined
     }
   }
 
@@ -5492,7 +5543,21 @@ export function apply(ctx, rawConfig = {}) {
           // ⚠️ `hbCount` 数的是**出现次数**，不是布尔值。
           // 因为「一条消息里出现 2 次收尾语」也是要抓的形态（用户形容像「打嗝」），
           // 只记布尔的 true 会把 2 次和 1 次混成一样。
-          const hbText = readHeartbeat()
+          //
+          // ⚠️ 2026-12-13 批 2：这里原来**又调了一次** `readHeartbeat()`。
+          //    实测（hotpath-bench，300 次中位）：单次 216 µs，其中 181 µs 是
+          //    `readFileSync` 整份 policy.md —— 同一条消息、同一份文件、同一个值，
+          //    读了两遍（`hbForArchive` 在 L5480，这里原本又读一次）。已省 216 µs/条消息。
+          //
+          //    **为什么可以安全复用**：两处之间是纯同步代码（无 await），
+          //    `readHeartbeat()` 读的是**文件**而不是 `text`，与消息内容无关；
+          //    policy.md 在这段同步执行流里不可能被外部改动。
+          //    判据同 L5479 那段注释：**看引用点是否在同一个同步执行流里**。
+          //
+          //    ⚠️ 若将来把两处之间的代码改成异步，这个复用就不安全了 ——
+          //    那时必须重新读一次，或改成显式的「本轮快照」变量。
+          //    这条注释就是给那一天的自己留的。
+          const hbText = hbForArchive
           const hbCount = countHeartbeat(text, hbText)
           if (archived.written) {
             diag('archive-assistant', {

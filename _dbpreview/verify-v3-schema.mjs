@@ -83,9 +83,9 @@ if (src === null) {
 
   const db = openMemoryDb(DatabaseSync, migrated)
 
-  check('SCHEMA_VERSION = 5', SCHEMA_VERSION === 5, String(SCHEMA_VERSION))
-  check('user_version 已升到 5',
-    db.prepare('PRAGMA user_version').get().user_version === 5,
+  check(`SCHEMA_VERSION 至少 5（v3 之后的基线，当前 ${SCHEMA_VERSION}）`, SCHEMA_VERSION >= 5, String(SCHEMA_VERSION))
+  check(`user_version 已升到 ${SCHEMA_VERSION}`,
+    db.prepare('PRAGMA user_version').get().user_version === SCHEMA_VERSION,
     String(db.prepare('PRAGMA user_version').get().user_version))
 
   const logCols = db.prepare('PRAGMA table_info(logs)').all().map((c) => c.name)
@@ -187,7 +187,7 @@ for (const suffix of ['', '-wal', '-shm']) {
   try { fs.unlinkSync(fresh + suffix) } catch {}
 }
 const nd = openMemoryDb(DatabaseSync, fresh)
-check('空库 user_version = 5', nd.prepare('PRAGMA user_version').get().user_version === 5)
+check(`空库 user_version = ${SCHEMA_VERSION}`, nd.prepare('PRAGMA user_version').get().user_version === SCHEMA_VERSION)
 check('空库 archive_fts 也是 2 列',
   ftsCols(nd, 'archive').join(',') === 'text,seg', ftsCols(nd, 'archive').join(','))
 check('空库 logs_fts 也是 5 列',

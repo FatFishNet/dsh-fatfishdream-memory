@@ -160,6 +160,38 @@ console.log('\n=== 8. 生产者真的用上了这两个函数（防「函数在�
   check('归档分支调用了 isHeartbeatLast', /isHeartbeatLast\(text,\s*hbText\)/.test(archiveBlock))
   check('diag 里带上 heartbeat 字段', /heartbeat:\s*hbCount/.test(archiveBlock))
   check('diag 里带上 heartbeatLast 字段', /heartbeatLast:\s*isHeartbeatLast/.test(archiveBlock))
+
+  // ⚠️ 2026-12-13 补（子代理 batch2-verify 实测抓到的**测试盲区**）：
+  //
+  // 上面四条只断言「调用了 countHeartbeat/isHeartbeatLast」，**没断言 hbText 从哪来**。
+  // 子代理在副本上做过变异实测：
+  //     `const hbText = hbForArchive` → `const hbText = ''`
+  // 结果 **breakpoint 19/19 绿、log-heartbeat-in-text 21/21 绿、parse-replace 35/35 绿**。
+  // 而 `countHeartbeat(text, '')` 第一行就 return 0、`isHeartbeatLast` 同理 ——
+  // 也就是说这两个字段会**永远记 0 / false**，而三个脚本一个都不响。
+  //
+  // 这与本文件开头记的 reportBudget 教训是同一个病：
+  // **「函数在、调用点在」不等于「喂进去的是真值」**。
+  //
+  // 判据：hbText 必须**要么来自 readHeartbeat()，要么来自已经调过 readHeartbeat() 的变量**，
+  // 不许是字面量/空串。接受两种写法，是因为批 2 之后它改成了复用 `hbForArchive`。
+  //
+  // ⚠️ 2026-12-13 第二次修：第一版我用 `/const hbText = (hbForArchive|readHeartbeat\(\))/.test(SRC)`
+  //    对整个 SRC 做全文匹配 —— **变异成 `''` 之后仍然全绿**。
+  //    原因：源码里还有**第二处** `const hbText = readHeartbeat()`（不在归档分支里，
+  //    在另一条路径上），全文匹配被它满足了。
+  //
+  //    这就是「判据比语义宽」：我要守的是**归档分支里那个 hbText**，
+  //    而判据守的是「文件里任何地方有一个合法赋值」。删掉正主、留下替身，判据照样绿。
+  //
+  //    修法：只在 `archiveBlock`（归档分支那个切片）里找，不全文找。
+  //    这正是本文件开头 reportBudget 那条教训的同型再现 —— 断言的位置必须和被测的位置一致。
+  const hbTextAssign = /const hbText = (hbForArchive|readHeartbeat\(\))/.test(archiveBlock)
+  check(
+    '归档分支里的 hbText 取自 readHeartbeat()（或已取过它的变量），不是字面量',
+    hbTextAssign,
+    hbTextAssign ? '' : '若改成字面量/空串，countHeartbeat 会恒返回 0，heartbeat 字段永远记 0 —— 而"调用了"四条断言照样绿',
+  )
 }
 
 console.log('\n────────────────────────────────')

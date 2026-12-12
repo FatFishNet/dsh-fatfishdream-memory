@@ -63,7 +63,7 @@
 ## 3. `memory.db` 的结构
 
 - **单文件 SQLite**，WAL 模式（并发读写更好，代价是多两个 `-wal` / `-shm` 临时文件）
-- 版本用 `PRAGMA user_version` 管理，当前 **schema v5**
+- 版本用 `PRAGMA user_version` 管理，当前 **schema v6**
 - **零第三方依赖**：用 Node 内置的 `node:sqlite`（SQLite 3.53.x）
 - 五张表（四张业务表 + 一张原文层）+ 五个 FTS5 虚拟表
 
@@ -128,6 +128,7 @@ bm25(logs_fts, 2.0, 3.0, 1.0, 1.0, 1.0)
 | v3 | `logs` 加 `summary` / `keywords`，`logs_fts` 重建为 5 列 |
 | v4 | 新增 `archive`（原文层）+ `archive_fts` |
 | v5 | `confidence` 归一化为 `high` / `low` / `legacy`；emotion 退出检索；删 `entries` |
+| v6 | logs 加覆盖索引 (scope, status, topic) —— outeTable 免回表，实测 −27% |
 
 **降级不安全**：如果库的版本比插件**新**，插件会拒绝打开并报
 「记忆库版本比插件支持的更新，请升级插件」，而不是尝试读它。

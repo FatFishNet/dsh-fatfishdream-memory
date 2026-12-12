@@ -34,8 +34,18 @@
  *   ② emotion 退出检索池（它是「个人兴趣记录」，模板句会挤占结论层结果位，
  *      见 db-store.mjs 的 search() 注释）；
  *   ③ 删除 v1 的 entries 冷存档（用户在清空过历史后确认不再需要）。
+ * v6（2026-12-13）：给 `logs` 加覆盖索引 `(scope, status, topic)`。
+ *   背景：`routeTable` 的 logs 分支只用到 `scope/status/topic` 三列，
+ *   而现有 `idx_logs_scope(scope,status)` 不含 `topic` → 每行都要**回表**取
+ *   `topic`。实测（2026-12-13，真库副本）：`routeTable` 431.9µs → 314.1µs（−27%），
+ *   EXPLAIN 从 `SEARCH logs USING INDEX idx_logs_scope` 变为
+ *   `SEARCH logs USING **COVERING INDEX** idx_logs_scope_status_topic`。
+ *   代价：索引约 192 KB；每次 `appendLog` 多付 ≈7~10µs（约占其 6.5%~9%）。
+ *   ⚠️ **不要顺手跑 `ANALYZE`** —— 实测只 ANALYZE 会让 `rules` 段从 SEARCH
+ *   翻成 SCAN（计划漂移），收益却来自覆盖索引本身，与统计信息无关。
+ *   ⚠️ 不改上方 `CREATE_LOGS`（v2 建表语句是不可变历史），只在此加 v6。
  */
-export const SCHEMA_VERSION = 5
+export const SCHEMA_VERSION = 6
 
 /** CJK 分词：按字拆，供 FTS 索引与查询使用 */
 export function segmentCjk(text) {
@@ -317,6 +327,25 @@ export const MIGRATIONS = [
         db.exec(`DROP TABLE IF EXISTS "entries_fts${suffix}"`)
       }
       db.exec('DROP TABLE IF EXISTS entries')
+    },
+  },
+  {
+    version: 6,
+    describe: 'v6：logs 加覆盖索引 (scope, status, topic)，routeTable 免回表',
+    // 只加索引、不删表 → **不带 drops**（带了会白跑一次 VACUUM）
+    up(db) {
+      // 幂等：`IF NOT EXISTS`，重复跑不报错。
+      //
+      // 为什么三列都要在索引里：`routeTable` 的 logs 分支是
+      //   SELECT topic, scope FROM logs WHERE (scope=? OR scope=?)
+      //          AND status='active' AND topic IS NOT NULL GROUP BY topic
+      // 现有 `idx_logs_scope(scope,status)` 能定位行，但 `topic` 不在索引里，
+      // 所以每行都要回表；把 topic 并进去就成了覆盖索引。
+      //
+      // ⚠️ 别在这之后跑 `ANALYZE`：实测会让 rules 段退化成 SCAN。
+      db.exec(
+        'CREATE INDEX IF NOT EXISTS idx_logs_scope_status_topic ON logs(scope, status, topic)',
+      )
     },
   },
 ]

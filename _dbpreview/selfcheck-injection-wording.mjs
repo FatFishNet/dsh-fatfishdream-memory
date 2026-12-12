@@ -176,9 +176,13 @@ check('没有「正面推荐 grep」的注入行', badAdvice.length === 0,
 console.log('\n=== 8. 全仓扫描：docs 里还有没有 grep 记忆库 ===\n')
 const docs = ['dsh-fatfishdream-memory/README.md', 'dsh-fatfishdream-memory/STORAGE.md', 'README.md', 'AGENTS.md', 'docs/TESTING.md']
 let stale = 0
+// 2026-12-13 批 0：原来 `if (!fs.existsSync(p)) continue` —— 文件没了就跳过，
+// 于是「搬走 5 份文档」会让这一节**什么都没查却仍然通过**。
+// 与 verify-doc-links / verify-l-ranges 同一个病：缺被测物 ≠ 通过。
+const absent = []
 for (const d of docs) {
   const p = path.join(REPO, d)
-  if (!fs.existsSync(p)) continue
+  if (!fs.existsSync(p)) { absent.push(d); continue }
   const t = fs.readFileSync(p, 'utf8')
   if (t.includes('或直接 grep 记忆库') || t.includes('grep 记忆库')) {
     stale++
@@ -186,6 +190,12 @@ for (const d of docs) {
   }
 }
 check('文档无残留', stale === 0)
+// 覆盖范围必须完整：清单里的 5 份都要真的被读过
+check(
+  `扫描覆盖全部 ${docs.length} 份文档`,
+  absent.length === 0,
+  absent.length ? `未读到：${absent.join(', ')}` : '',
+)
 
 console.log(`\n────────────────\n${pass} 通过 / ${fail} 失败`)
 process.exit(fail === 0 ? 0 : 1)

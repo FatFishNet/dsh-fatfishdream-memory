@@ -111,9 +111,25 @@ function locateUnique(sym) {
 }
 
 const ranges = []
+/**
+ * 缺失的文档（2026-12-13 批 0 新增）。
+ *
+ * 原来这里是 `if (!fs.existsSync(p)) continue` —— 文件没了就**安静地少查几处**。
+ * 实测：搬走 `docs/TODO.md` 的 L675-1130 后，通过数 76 → 70，**失败数仍然是 0**。
+ *
+ * 「通过数下降」不会触发任何报警，因为本脚本只按 `fail` 决定 exit code。
+ * 于是**删文档 = 让校验器看起来仍然全绿，只是查得少一点**。
+ *
+ * 判据同 `verify-doc-links.mjs`：清单里的文档必须存在，少一份就是事故。
+ */
+const absentDocs = []
 for (const doc of DOCS) {
   const p = path.join(ROOT, doc)
-  if (!fs.existsSync(p)) continue
+  if (!fs.existsSync(p)) {
+    console.log(`❌ 文档本身不存在: ${doc}`)
+    absentDocs.push(doc)
+    continue
+  }
   const lines = fs.readFileSync(p, 'utf8').split('\n')
 
   // ★ 2026-11-28：`项目地图.md` 按章节**隐含**了目标文件 ——
@@ -269,6 +285,21 @@ console.log(`    （判定了 ${judged} 处，跳过 ${skipped} 处 —— 跳�
 
 // 防空转：区间本来就该有若干处；一处都没有说明解析坏了
 check('至少解析出 10 处区间引用（防止解析失效后静默零覆盖）', ranges.length >= 10, `实际 ${ranges.length}`)
+
+// 2026-12-13 批 0：文档本体缺失必须红（原先是 continue，通过数下降但 fail 不变）
+for (const d of absentDocs) check(`文档存在：${d}`, false, '文件不存在，本脚本的覆盖范围少了这一份')
+
+// 2026-12-13 批 0：判定数下限（防「文件都在但一处都判不出」）
+//
+// ⚠️ 别把这个数字和「76 通过」搞混：`judged` 数的是**区间处数**，
+//    一处区间可能产生多条 check（多个候选符号各一条），所以 5 处 → 76 条断言。
+//
+// 2026-12-13 实测：`ranges` 解析出 ≥10 处，其中只有 **5 处**能唯一定位到符号
+// （其余因「区间旁没有可唯一定位的符号」被跳过 —— 这是设计好的保守行为，不是缺陷）。
+//
+// 下限取 **4**：比实测 5 只低 1 —— 它不是「体检指标」，是**跌破就说明解析或
+// 文档结构出了大事**的兜底。设 30 那种「看起来更严谨」的数字只会制造假红。
+check('判定数不低于 4 处（防止覆盖范围无声萎缩）', judged >= 4, `实际 ${judged}`)
 
 console.log(`\n────────────────\n${pass} 通过 / ${fail} 失败`)
 if (fail > 0) {

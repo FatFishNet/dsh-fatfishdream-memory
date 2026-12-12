@@ -176,6 +176,29 @@ const SELF_NAMES = new Set([
   //                    只在 apply 尾部的健康自检里读，不跨轮。
   'logDir',
   'injectedPrompt',
+  // ⚠️ 2026-12-13 新增（批 2 热路径优化时加进 index.js）。
+  //
+  //    `ensuredLogDir` 记的是「上一次已确认可以 append 的日志目录」，
+  //    用于省掉 `appendDiag` 里每行一次的 `mkdirSync`（实测 31 µs/次，
+  //    每条消息 1~3 次）。
+  //
+  //    **为什么它和 `logDir` 同类、不该按 sessionId 分键**：
+  //    它描述的是「这个目录建好了没有」—— 目录是**进程级单值**，
+  //    不随会话变化。多会话共享它反而是对的：A 会话建好目录，
+  //    B 会话就不必再建。按 sessionId 分键会让每个会话都重试一次 mkdir，
+  //    既慢又会出现「同一目录被反复 mkdir」。
+  //
+  //    反过来说：如果它**错误地**让 B 会话跳过 mkdir 而目录其实不存在，
+  //    那是「缓存没失效」的问题，**不是「没按会话分键」的问题** ——
+  //    按 sessionId 分键也救不了它（每个会话各自缓存一个已删目录，照样 ENOENT）。
+  //
+  //    ⚠️ 2026-12-13 更正（子代理 batch2-verify 指出我第一版注释写错了）：
+  //    第一版我在这里写「两种情况都已被设计覆盖」，**那句是错的**。
+  //    「目录事后被外部删掉」这种情况，第一版代码**并没有**覆盖 ——
+  //    catch 里不重置缓存，导致此后永久 ENOENT 且不自愈。
+  //    真正的修法在 `appendDiag` 自己的 catch 里（`ensuredLogDir = undefined`），
+  //    **不是**靠这个白名单。白名单只负责「这不是跨会话状态」这一个判断。
+  'ensuredLogDir',
 ])
 const suspicious = []
 for (let i = applyStart; i < applyEnd; i++) {

@@ -83,11 +83,30 @@ function shouldCheck(ref) {
 
 let checked = 0
 let missing = []
+/**
+ * 缺失的文档本体（2026-12-13 批 0 新增）。
+ *
+ * ## 原来这个变量不存在，于是最坏的情况报的是绿
+ *
+ * 原逻辑：`if (!fs.existsSync(docPath)) { console.log('⚠️ 文档本身不存在'); continue }`
+ * 于是**把 5 份文档全移走**，脚本输出的是：
+ *
+ *     共核对 0 处引用
+ *     ✅ 全部存在，无断链          ← exit 0
+ *
+ * 「0 处」和「全部存在」放在一起，读者只会看到后半句。
+ * 这是本项目记过的「一份不覆盖被测物的绿，比红更危险」的最纯粹形态。
+ *
+ * 判据：**文档在清单里 = 它必须存在**。清单是我们自己维护的，不是发现出来的 ——
+ * 少一份就说明有人搬走/改名却没同步清单，那本身就是一次需要报警的事故。
+ */
+const absentDocs = []
 
 for (const doc of DOCS) {
   const docPath = path.join(ROOT, doc)
   if (!fs.existsSync(docPath)) {
-    console.log(`⚠️  文档本身不存在: ${doc}`)
+    console.log(`❌ 文档本身不存在: ${doc}`)
+    absentDocs.push(doc)
     continue
   }
   const text = fs.readFileSync(docPath, 'utf8')
@@ -113,4 +132,11 @@ if (missing.length === 0) {
   for (const m of missing) console.log(`  ${m.doc}  →  ${m.ref}`)
 }
 
-process.exit(missing.length === 0 ? 0 : 1)
+// 2026-12-13 批 0：文档本体缺失必须红（原先是 ⚠️ + continue → 全缺时报绿）
+if (absentDocs.length > 0) {
+  console.log(`\n❌ ${absentDocs.length} 份文档本体缺失，共核对 ${checked} 处引用不是「全部存在」：`)
+  for (const d of absentDocs) console.log(`  - ${d}`)
+  console.log('  处置：文档被搬走 → 同步更新本脚本的 DOCS 清单；否则把它放回来。')
+}
+
+process.exit(missing.length === 0 && absentDocs.length === 0 ? 0 : 1)

@@ -6,6 +6,8 @@
 
 > **不写死脚本数** —— 它随时会变。跑完看最后一行 `TOTAL=N`，那就是当时的真实数量。
 > 唯一真相是 `run-all.mjs` 的 `SCRIPTS` 数组。
+> **完整脚本索引（每个脚本的「种类 + 首行说明」）见 [`TESTING-INDEX.md`](TESTING-INDEX.md)** ——
+> 它由 `_dbpreview/scripts-list.mjs` 从 `SCRIPTS` 自动生成，`run-all` 会检查它是否过期（生成物只能由生成器产出）。
 
 改完代码先跑这个，全绿再往下走。
 

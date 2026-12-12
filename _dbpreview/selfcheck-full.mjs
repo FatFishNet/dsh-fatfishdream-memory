@@ -86,7 +86,10 @@ check('overview 返回 statsSource=db', /statsSource: 'db'/.test(indexSrc))
 //   · 归档必须在情绪闸门**之前**（被拦下的提示词形态也要留档）
 //   · 情绪不能再按阈值丢弃（否则又变回「取舍」）
 const storeSrcSchema = fs.readFileSync('dsh-fatfishdream-memory/db-schema.mjs', 'utf8')
-check('SCHEMA_VERSION = 5', /export const SCHEMA_VERSION = 5/.test(storeSrcSchema))
+// ⚠️ 2026-12-13：原来断言字面量 `= 5`，升 v6 就红。
+// 判据改成「它是个数字字面量」——**具体版本号由下面的 `uv === SCHEMA_VERSION` 守真实库**，
+// 这里只管「源码里没有写成表达式/引用」这一件事。
+check('SCHEMA_VERSION 是数字字面量', /export const SCHEMA_VERSION = \d+/.test(storeSrcSchema))
 check('FTS_COLUMNS 含 archive（2 列）',
   /archive: \['text', 'seg'\]/.test(storeSrcSchema))
 check('index.js 两处写 archive（user + assistant）',
@@ -141,7 +144,10 @@ console.log('\n=== B. 数据完整性 ===')
 const d = new DatabaseSync(`${MEM_ROOT}/memory.db`, { readOnly: true })
 check('integrity_check', d.prepare('PRAGMA integrity_check').get().integrity_check === 'ok')
 const uv = d.prepare('PRAGMA user_version').get().user_version
-check('schema v5', uv === 5, `v${uv}`)
+// ⚠️ 2026-12-13：原来写死 `uv === 5`，升 v6 就红。
+// 改读常量 —— 真实库的版本必须与当前代码的 SCHEMA_VERSION 一致，这才是真正要守的。
+const { SCHEMA_VERSION: CUR_SCHEMA } = await import('../dsh-fatfishdream-memory/db-schema.mjs')
+check(`schema v${CUR_SCHEMA}`, uv === CUR_SCHEMA, `v${uv}`)
 const counts = {}
 for (const t of ['profile', 'rules', 'emotion', 'logs']) {
   counts[t] = d.prepare(`SELECT COUNT(*) c FROM ${t} WHERE status='active'`).get().c

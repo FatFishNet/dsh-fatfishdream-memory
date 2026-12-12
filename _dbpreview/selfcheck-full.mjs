@@ -224,13 +224,15 @@ check('有 state.json', rootFiles.includes('state.json'))
 // 旧写法是「除 logs 外任何目录都算失败」，比本意苛刻）。
 // 白名单里**只放会长期存在的目录**：
 //   - `logs/`  插件自己的诊断日志
+//   - `_scope-delete-backups/`  工作区清理的全量备份（2026-12-12 新增；
+//     **永不自动删**，由用户自己管理，所以是长期目录，不是一次性垃圾）
 //
 // ⚠️ `assets/` 曾被登记过，2026-11-17 02:40 用户把该目录拿走后退掉了。
 //   **不要为了「让当前这棵目录树变绿」去加白名单** —— 那次误报的根因是
 //   用户放了真实资产，登记是合理的；但目录取走后继续留着，就成了一条
 //   永远不会命中的例外，反而让「这里允许放什么」变得含混。
 //   新增目录时先问：它是长期目录，还是一次性的东西？
-const ALLOWED_ROOT_DIRS = ['logs']
+const ALLOWED_ROOT_DIRS = ['logs', '_scope-delete-backups']
 const rootDirs = rootFiles.filter((f) => fs.statSync(`${MEM_ROOT}/${f}`).isDirectory())
 const unexpectedDirs = rootDirs.filter((d) => !ALLOWED_ROOT_DIRS.includes(d))
 check(

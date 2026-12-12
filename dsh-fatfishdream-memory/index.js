@@ -45,6 +45,18 @@ import { PERSONA_FORBIDDEN } from './db-store.mjs'
 // 表名白名单（2026-11-16 第 7 条）：table 会从 HTTP body 传进来并拼进 SQL，
 // 路由层提前校验一次，错误信息才能说清「哪个路由、收到什么值」。
 import { assertTable } from './db-store.mjs'
+// 工作区清理（2026-12-12）的纯逻辑：env 门 / 禁止 scope / 指纹 / 校验 / 令牌 / 目录归集
+import {
+  isScopeDeleteEnabled,
+  isForbiddenScope,
+  fingerprintScopeCounts,
+  validateDeleteInput,
+  createTokenStore,
+  createUnlockGate,
+  collectProjectsForScope,
+  avoidReservedScope,
+  SCOPE_DELETE_UNLOCK_TTL_MS,
+} from './scope-delete.mjs'
 // 记忆目录权限收窄（2026-12-04）：把默认继承的 `Users: Read` /
 // `Authenticated Users: Modify` 收到「只有当前用户」。
 // 失败一律降级不抛出 —— 它是加固，不是启动前提，详见该模块头注。
@@ -549,7 +561,7 @@ function endMigrateWindow(dbStore, success) {
     return { replayed: 0, failed: 0, discarded: 0 }
   }
   if (dbStore === undefined || dbStore === null) {
-    // 新库没起来（调用方已回退文件模式）：不能假装重放成功。
+    // 新库没起来（记忆库不可用）：不能假装重放成功。
     migrateWindowLog('migrate-window-replay-SKIPPED', {
       pending: queued.length,
       reason: 'dbStore 不可用（新库打不开？）',
@@ -3416,8 +3428,11 @@ export function createStore(config) {
         ? `${base}-${shortHash(cwd)}`
         : base
     const entry = state?.projects?.[key]
-    // 记录项目时用的是目录名，记忆挂在 scope 名下；两者不同名时以 scope 为准
-    const scope = typeof entry?.scope === 'string' && entry.scope !== '' ? entry.scope : key
+    // 记录项目时用的是目录名，记忆挂在 scope 名下；两者不同名时以 scope 为准。
+    // ⚠️ 目录名恰好 `__global__` 时，scope 要避开保留值（锁成 __GLOBAL__），
+    //    否则它的规则/流水会和全局规则混在同一个 scope 里，且无法单独管理。
+    const rawScope = typeof entry?.scope === 'string' && entry.scope !== '' ? entry.scope : key
+    const scope = avoidReservedScope(rawScope)
     return { key, name, scope, dir: projectDir(key, state) }
   }
 
@@ -3437,12 +3452,16 @@ export function createStore(config) {
       const resolved = resolveProjectKey(cwd, state)
       if (resolved === undefined) return undefined
       if (state.projects[resolved.key] === undefined) {
-        state.projects[resolved.key] = {
+        const entry = {
           name: resolved.name,
           dir: resolved.dir,
           cwd: resolve(cwd),
           createdAt: new Date().toISOString(),
         }
+        // 记忆名与目录名不同名时必须落盘（含目录名 __global__ → scope __GLOBAL__），
+        // 否则下次会话又按目录名算回保留值、数据找不到。
+        if (resolved.scope !== resolved.key) entry.scope = resolved.scope
+        state.projects[resolved.key] = entry
         await writeState(state)
       }
       return resolved
@@ -4403,7 +4422,7 @@ export function apply(ctx, rawConfig = {}) {
    * db-store.mjs 的 close() 已经做了 wal_checkpoint(TRUNCATE)，
    * 关闭前会把 WAL 落盘，不会丢数据。
    *
-   * @returns {boolean} 是否成功连上数据库（false = 回退文件模式）
+   * @returns {boolean} 是否成功连上数据库（false = 记忆库不可用）
    */
   function initDbStore() {
     dbPath = join(config.root, 'memory.db')
@@ -4425,7 +4444,7 @@ export function apply(ctx, rawConfig = {}) {
     } catch (error) {
       dbStoreError = String(error?.message ?? error)
       dbStore = undefined
-      logger.warn?.(`[dsh-memory] 记忆库不可用，回退到文件存储：${dbStoreError}`)
+      logger.warn?.(`[dsh-memory] 记忆库不可用（文件式记忆已移除，不会回退）：${dbStoreError}`)
       diag('db-FAILED', { path: dbPath, message: dbStoreError })
       return false
     }
@@ -5142,7 +5161,7 @@ export function apply(ctx, rawConfig = {}) {
    * `-->`，正则的 `[^\n]+` 一路吃到行尾，把 `-->` 并进了 topic，
    * 结果 10 条流水的 topic 变成 `开发日志 -->` / `数据清理 -->`。
    *
-   * 危害：这些畸形 topic 不在 13 个白名单里，**每条都在注入的
+   * 危害：这些畸形 topic 不在 14 个白名单里，**每条都在注入的
    * 「记忆索引」里占一行**，既浪费预算又让模型看到假分类。
    *
    * 修法两层：
@@ -5172,9 +5191,9 @@ export function apply(ctx, rawConfig = {}) {
    * 为什么需要第二道防线（2026-11-13）：
    * 正则已经能防住 `-->` 被并入，但历史数据里已经有 10 条脏的，
    * 而且将来可能还有新的畸形写法。与其信任「标记一定写得对」，
-   * 不如在入库前就问一句「这是不是 13 个分类之一」。
+   * 不如在入库前就问一句「这是不是 14 个分类之一」。
    *
-   * 13 个分类是封闭集合（见 usageLines 的说明），不在其中的 topic
+   * 14 个分类是封闭集合（见 usageLines 的说明），不在其中的 topic
    * 对检索没有帮助 —— 留在库里只会污染「记忆索引」。
    *
    * @param {string|undefined} raw - 标记里提取到的 topic 原文
@@ -7560,7 +7579,7 @@ export function apply(ctx, rawConfig = {}) {
               if (action === 'show') {
                 const id = Number(words[0])
                 if (!Number.isInteger(id)) return { kind: 'error', text: '用法：/memory show <id>' }
-                if (!dbStoreExists()) return { kind: 'error', text: '当前是文件模式，无 id 概念' }
+                if (!dbStoreExists()) return { kind: 'error', text: '记忆库不可用，无 id 概念' }
                 const table = findTableById(id)
                 if (!table) return { kind: 'error', text: `找不到 id=${id}` }
                 const one = dbStore.getById(table, id)
@@ -7609,7 +7628,7 @@ export function apply(ctx, rawConfig = {}) {
                 }
               }
               if (action === 'review') {
-                if (!dbStoreExists()) return { kind: 'error', text: '当前是文件模式' }
+                if (!dbStoreExists()) return { kind: 'error', text: '记忆库不可用' }
                 const id = Number(words[0])
                 const what = words[1]
                 if (!Number.isInteger(id) || !['retract', 'delete', 'restore'].includes(what)) {
@@ -7837,6 +7856,12 @@ export function apply(ctx, rawConfig = {}) {
       '/api/dsh-memory/scope/rename', // 重命名 scope（会改变记忆归属）
       '/api/dsh-memory/entry/delete', // 删单条
       '/api/dsh-memory/vacuum', // 重写整个库
+      // ★ 2026-12-12：工作区清理四件套。删除不可逆，四条都要求意图头；
+      //   解锁接口本身也在这里（否则任何人都能直接点开）。
+      '/api/dsh-memory/scope/delete/status',
+      '/api/dsh-memory/scope/delete/unlock',
+      '/api/dsh-memory/scope/delete/arm',
+      '/api/dsh-memory/scope/delete/delete',
     ])
 
     /** 危险路由必须带的请求头。值只用来区分「有意调用」，不是密钥。 */
@@ -7907,16 +7932,278 @@ export function apply(ctx, rawConfig = {}) {
     }
 
     const readBody = async (req) => {
-      const chunks = []
-      for await (const chunk of req) chunks.push(chunk)
-      // ⚠️ 必须走 parseJson，不能裸 JSON.parse（硬约束 4）：
-      // Windows 上记事本 / PowerShell 保存的 JSON 常带 UTF-8 BOM，
-      // 裸解析会抛错，而调用方的 catch 把它吞成 400 或「无数据」——
-      // 表现为「接口莫名失败」，比直接报错更难查。
-      //   2026-11-16 实测：body 前置 EF BB BF 时旧写法抛
-      //   `Unexpected token`，带 BOM 的请求全被拒。
-      return parseJson(Buffer.concat(chunks).toString('utf8') || '{}')
+      const chunks = []; let total = 0
+      for await (const c of req) { total += c.length; if (total > MAX_REQUEST_BODY_BYTES) throw new Error('请求体过大（上限 8MB）'); chunks.push(c) }
+      // 2026-12-11：解析/校验逻辑抽到顶层纯函数 `interpretRequestBody`（便于单测 + 故障注入）。
+      // 这里仍保留**流式早停**：超上限立刻抛，不把超大 body 全读进内存。
+      //
+      // 纯函数负责：体积兜底校验 → parseJson（含 BOM）→ 必须是 JSON 对象。
+      // 注意 Buffer 可能是空（无 body）→ '{}'，返回空对象。
+      // 见 _dbpreview/selfcheck-request-body.mjs 与 faultinject-request-body.mjs。
+      return interpretRequestBody(Buffer.concat(chunks))
     }
+
+    // ============================================================
+    // 工作区清理（scope 物理删除，2026-12-12）
+    // ============================================================
+    //
+    // ## 为什么默认「锁定」而不是不注册（2026-12-12 改）
+    //
+    // 原设计靠 `DSH_MEMORY_ALLOW_SCOPE_DELETE=1` 才注册路由。用户反馈「改环境变量
+    // 再重启太绕」，要求页签里点按钮开启。现在改为：路由**始终注册**，默认锁定，
+    // GUI 点【开启删除功能】解锁 **10 分钟**，超时自动锁定。
+    //
+    // ## 四层防护
+    //   1. 锁定态：status 只回 `{locked:true}`，arm/delete 一律 403
+    //   2. 危险路由：必须有 `x-dsh-memory-intent: 1`（见 DANGER_ROUTES）
+    //   3. 双确认 + 行数指纹 + 一次性令牌（见 scope-delete.mjs）
+    //   4. 解锁 10 分钟自动过期（见 createUnlockGate）
+    //
+    // ⚠️ 解锁接口与 `/purge` 同级：**挡不住本机任意进程**，只防同源页面误触。
+    //    这是用户知情后的取舍（便利优先），不要再「优化」回「平时攻击面为零」的说法。
+    const scopeDeleteGate = createUnlockGate({ initial: isScopeDeleteEnabled(process.env) })
+    // 每个插件实例一份令牌库（进程内，重启即失效 —— 这是对的）
+    const scopeDeleteTokens = createTokenStore({})
+    // 并发锁：同一时刻只允许一个删除任务
+    let scopeDeleteBusy = false
+
+    /** 把当前库状态整理成 /status 的返回体 */
+    const buildScopeDeleteStatus = async () => {
+      if (!scopeDeleteGate.isUnlocked()) {
+        return { ok: true, locked: true, unlockTtlMs: SCOPE_DELETE_UNLOCK_TTL_MS }
+      }
+      const unlockedInfo = {
+        ok: true,
+        locked: false,
+        expiresAt: scopeDeleteGate.expiresAt(),
+        remainingMs: scopeDeleteGate.remainingMs(),
+        unlockTtlMs: SCOPE_DELETE_UNLOCK_TTL_MS,
+      }
+      if (!dbStoreExists()) return { ...unlockedInfo, scopes: [] }
+      const scopes = dbStore.listScopesWithData() // 不列 __global__（全局规则另有「规则与偏好」页管理）
+      const st = await store.readState()
+      const projects = st.projects ?? {}
+      const out = scopes.map((sc) => {
+        const proj = collectProjectsForScope(projects, sc.scope)
+        return {
+          scope: sc.scope,
+          tables: sc.tables,
+          total: sc.total,
+          dirs: proj.dirs,
+          keys: proj.keys,
+          shared: proj.shared,
+          forbidden: isForbiddenScope(sc.scope).forbidden,
+          fingerprint: fingerprintScopeCounts({
+            scope: sc.scope,
+            rules: sc.tables.rules,
+            logs: sc.tables.logs,
+            archive: sc.tables.archive,
+            ranges: sc.tables,
+          }),
+        }
+      })
+      return { ...unlockedInfo, scopes: out }
+    }
+
+    const scopeDeleteRoutes = [
+      {
+        kind: 'exact',
+        path: '/api/dsh-memory/scope/delete/unlock',
+        handler: async (req, res) => {
+          try {
+            if (req.method !== 'POST') {
+              return json(res, 405, { ok: false, error: '只接受 POST（解锁删除功能）' })
+            }
+            const body = await readBody(req)
+            // 2026-12-12 修（审计 L-1）：原来是 `body.lock === true` 才算关闭，于是
+            // `{"lock":"true"}` / `{"lock":1}` 会落进【开启】分支 —— 本想关却开了。
+            // 现在把「表示锁定」放宽成一组等价写法；**其余一律当开启**，
+            // 这样既保持既有契约（GUI 发 `{}` = 开启、发 `{lock:true}` = 关闭）不变，
+            // 又让含糊的字符串/数字形态不再反向解锁。
+            const LOCK_TRUTHY = new Set([true, 1, 'true', '1', 'yes', 'on'])
+            const wantsLock = LOCK_TRUTHY.has(body.lock) || body.action === 'lock'
+            if (wantsLock) {
+              scopeDeleteGate.lock()
+              // 2026-12-12 修（审计 L-3）：关锁时必须一并作废已签发的令牌，
+              // 否则「关闭 → 再开启」后旧令牌不用重新武装就能用。
+              scopeDeleteTokens.clear()
+              diag('scope-delete-locked', { manual: true, tokensCleared: true })
+              return json(res, 200, { ok: true, locked: true })
+            }
+            const expiresAt = scopeDeleteGate.unlock()
+            diag('scope-delete-unlocked', { expiresAt, ttlMs: SCOPE_DELETE_UNLOCK_TTL_MS })
+            json(res, 200, {
+              ok: true,
+              locked: false,
+              expiresAt,
+              remainingMs: scopeDeleteGate.remainingMs(),
+              ttlMs: SCOPE_DELETE_UNLOCK_TTL_MS,
+            })
+          } catch (error) {
+            json(res, 400, { ok: false, error: String(error?.message ?? error) })
+          }
+        },
+      },
+      {
+        kind: 'exact',
+        path: '/api/dsh-memory/scope/delete/status',
+        handler: async (_req, res) => {
+          try {
+            json(res, 200, await buildScopeDeleteStatus())
+          } catch (error) {
+            json(res, 500, { ok: false, error: String(error?.message ?? error) })
+          }
+        },
+      },
+      {
+        kind: 'exact',
+        path: '/api/dsh-memory/scope/delete/arm',
+        handler: async (req, res) => {
+          try {
+            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '记忆库不可用' })
+            if (req.method !== 'POST') {
+              return json(res, 405, { ok: false, error: '只接受 POST（武装删除）' })
+            }
+            if (!scopeDeleteGate.isUnlocked()) {
+              return json(res, 403, { ok: false, error: '删除功能未开启，请先在页签点【开启删除功能】', reason: 'locked' })
+            }
+            const body = await readBody(req)
+            const scope = typeof body.scope === 'string' ? body.scope.trim() : ''
+            const before = dbStore.snapshotScope(scope)
+            const archive = before.tables.archive.all
+            const verdict = validateDeleteInput({
+              scope,
+              confirmName: body.confirmName,
+              confirmCount: body.confirmCount,
+              actualTotalCount: before.total.all,
+            })
+            if (!verdict.ok) return json(res, 400, { ok: false, error: verdict.reason })
+            if (before.total.all === 0) {
+              return json(res, 400, { ok: false, error: '该 scope 没有任何数据，无需删除' })
+            }
+            const fingerprint = fingerprintScopeCounts({
+              scope,
+              rules: before.tables.rules.all,
+              logs: before.tables.logs.all,
+              archive,
+              // 审计 M-2：把行集合范围也纳入指纹，「删一行加一行」不再同指纹
+              ranges: before.tables,
+            })
+            const armed = scopeDeleteTokens.arm(fingerprint)
+            diag('scope-delete-armed', { scope, fingerprint: fingerprint.slice(0, 12), total: before.total.all })
+            json(res, 200, {
+              ok: true,
+              scope,
+              fingerprint,
+              token: armed.token,
+              expiresAt: armed.expiresAt,
+              ttlMs: armed.ttlMs,
+              counts: {
+                rules: before.tables.rules.all,
+                logs: before.tables.logs.all,
+                archive,
+              },
+            })
+          } catch (error) {
+            json(res, 400, { ok: false, error: String(error?.message ?? error) })
+          }
+        },
+      },
+      {
+        kind: 'exact',
+        path: '/api/dsh-memory/scope/delete/delete',
+        handler: async (req, res) => {
+          try {
+            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '记忆库不可用' })
+            if (req.method !== 'POST') {
+              return json(res, 405, { ok: false, error: '只接受 POST（物理删除）' })
+            }
+            if (!scopeDeleteGate.isUnlocked()) {
+              return json(res, 403, { ok: false, error: '删除功能未开启，请先在页签点【开启删除功能】', reason: 'locked' })
+            }
+            if (scopeDeleteBusy) {
+              return json(res, 409, { ok: false, error: '已有删除任务在进行，请稍后再试', reason: 'busy' })
+            }
+            // ⚠️ 2026-12-12 修（审计 M-1）：占位必须**早于任何 await**。
+            // 原来置位在 `await readBody` 之后，两个请求可以同时越过上面的检查
+            // （实测并发峰值 2、两个 deleteScope 真的重叠）；而且 readBody 抛错时
+            // `finally` 在内层 try 里，busy 不会复位 → 删除功能永久卡住。
+            // 现在：同步占位 → 外层 finally 保证复位。
+            scopeDeleteBusy = true
+            const body = await readBody(req)
+            const scope = typeof body.scope === 'string' ? body.scope.trim() : ''
+            const before = dbStore.snapshotScope(scope)
+            const archive = before.tables.archive.all
+            const verdict = validateDeleteInput({
+              scope,
+              confirmName: body.confirmName,
+              confirmCount: body.confirmCount,
+              actualTotalCount: before.total.all,
+            })
+            if (!verdict.ok) return json(res, 400, { ok: false, error: verdict.reason })
+            if (before.total.all === 0) {
+              return json(res, 400, { ok: false, error: '该 scope 没有任何数据，无需删除' })
+            }
+            // 行数指纹：arm 时算过、现在重算 —— 不等说明期间库被改过（TOCTOU）
+            const fingerprint = fingerprintScopeCounts({
+              scope,
+              rules: before.tables.rules.all,
+              logs: before.tables.logs.all,
+              archive,
+              ranges: before.tables,
+            })
+            const tok = scopeDeleteTokens.consume(body.token, fingerprint)
+            if (!tok.ok) {
+              const map = {
+                'no-token': '令牌无效或已使用，请重新武装',
+                expired: '武装令牌已过期，请重新武装',
+                'fingerprint-mismatch': '数据在武装后发生变化（行数指纹不一致），请重新武装',
+              }
+              return json(res, tok.reason === 'fingerprint-mismatch' ? 409 : 400, {
+                ok: false,
+                error: map[tok.reason] ?? '令牌校验失败',
+                reason: tok.reason,
+              })
+            }
+
+            const result = await dbStore.deleteScope(scope, {
+              backupDir: join(store.root, '_scope-delete-backups'),
+              onAfterDelete: async () => {
+                // 注销 state.json 里「有效 scope === X」的项目登记（读-改-写走同一把锁）
+                await store.serialize(async () => {
+                  const st = await store.readState()
+                  const projects = st.projects ?? {}
+                  const keys = new Set(collectProjectsForScope(projects, scope).keys)
+                  let removed = 0
+                  for (const key of Object.keys(projects)) {
+                    if (keys.has(key)) {
+                      delete projects[key]
+                      removed += 1
+                    }
+                  }
+                  if (removed > 0) await store.writeState(st)
+                  return removed
+                })
+              },
+            })
+            diag('scope-deleted', {
+              scope: result.scope,
+              deleted: result.deleted,
+              total: result.total,
+              backup: result.backupPath,
+              vacuum: result.vacuum?.ok,
+              hookError: result.hookError,
+            })
+            json(res, 200, result)
+          } catch (error) {
+            json(res, 400, { ok: false, error: String(error?.message ?? error) })
+          } finally {
+            // 无论成功 / 校验失败 / readBody 抛错，都必须复位，否则删除功能永久卡在 409。
+            scopeDeleteBusy = false
+          }
+        },
+      },
+    ]
 
     const routes = [
       {
@@ -7968,7 +8255,7 @@ export function apply(ctx, rawConfig = {}) {
               statsMode: dbStoreExists() ? 'db' : 'files',
               statsHint: dbStoreExists()
                 ? 'info.projects 的统计是文件口径（已停用），真实条数看 db.byTable / db.byScope'
-                : '当前为文件模式，info.projects 的统计即真实数据',
+                : '记忆库不可用（文件式记忆已移除），info.projects 只是历史遗留统计',
               // 收尾语（心跳）：存在 policy.md，不在数据库
               heartbeat: readHeartbeat(),
               rootReason: store.rootReason,
@@ -7993,7 +8280,7 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/entries',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '当前为文件模式，无条目接口' })
+            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '记忆库不可用，无条目接口' })
             const url = new URL(req.url, 'http://localhost')
             const q = url.searchParams
             // v2 拆表后必须知道查哪张表。
@@ -8069,7 +8356,7 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/entry',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '当前为文件模式' })
+            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '记忆库不可用' })
             const url = new URL(req.url, 'http://localhost')
             const table = url.searchParams.get('table')
             const rawId = url.searchParams.get('id')
@@ -8105,7 +8392,7 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/archive',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '当前为文件模式' })
+            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '记忆库不可用' })
             const url = new URL(req.url, 'http://localhost')
             const scope = url.searchParams.get('scope') || undefined
             const role = url.searchParams.get('role') || undefined
@@ -8143,7 +8430,7 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/stats-breakdown',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '当前为文件模式' })
+            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '记忆库不可用' })
             const url = new URL(req.url, 'http://localhost')
             const fresh = url.searchParams.get('fresh') === '1'
             const b = dbStore.statsBreakdown(fresh ? { maxAgeMs: 0 } : undefined)
@@ -8158,7 +8445,7 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/entry/update',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '当前为文件模式' })
+            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '记忆库不可用' })
             // 方法白名单（同 /heartbeat）：readBody 对空 body 返回 {}，
             // 空 body 会被下文当成「把字段写成空值」。
             if (req.method !== 'POST') {
@@ -8188,7 +8475,7 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/entry/create',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '当前为文件模式' })
+            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '记忆库不可用' })
             // 方法白名单：create 会新增一条记忆，被误触发就是脏数据
             if (req.method !== 'POST') {
               return json(res, 405, { ok: false, error: '只接受 POST（新增条目有副作用）' })
@@ -8245,7 +8532,7 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/log',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '当前为文件模式' })
+            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '记忆库不可用' })
             if (req.method !== 'POST') {
               return json(res, 405, { ok: false, error: '只接受 POST（写流水有副作用，别用 GET）' })
             }
@@ -8265,7 +8552,7 @@ export function apply(ctx, rawConfig = {}) {
             //   这类条目既不进 topic 索引，摘要检索也命中不了，等于对模型隐形。
             //
             // 判据：
-            //   · topic 传了但不在 13 类 → 400（是调用方写错，必须让它知道）
+            //   · topic 传了但不在 14 类 → 400（是调用方写错，必须让它知道）
             //   · summary 缺失          → 400（硬性要求，见注入里的「topic 与 summary 必填」）
             //   · topic 完全没传        → 放行（标记通道允许，保持两通道一致）
             if (topicRaw !== '' && topic === null) {
@@ -8646,7 +8933,7 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/purge',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '当前为文件模式' })
+            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '记忆库不可用' })
             if (req.method !== 'POST') {
               return json(res, 405, { ok: false, error: '只接受 POST（物理删除不可逆）' })
             }
@@ -8684,7 +8971,7 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/vacuum',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '当前为文件模式' })
+            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '记忆库不可用' })
             if (req.method !== 'POST') {
               return json(res, 405, { ok: false, error: '只接受 POST（VACUUM 会重写整个库）' })
             }
@@ -8761,7 +9048,7 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/entry/delete',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '当前为文件模式' })
+            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '记忆库不可用' })
             // ⚠️ 这条最危险：误发的 DELETE / HEAD 会真的软删一条记忆。
             if (req.method !== 'POST') {
               return json(res, 405, { ok: false, error: '只接受 POST（删除有副作用）' })
@@ -8820,7 +9107,7 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/entry/topic',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '当前为文件模式' })
+            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '记忆库不可用' })
             // 方法白名单：改 topic 会连带改 FTS 索引
             if (req.method !== 'POST') {
               return json(res, 405, { ok: false, error: '只接受 POST（改 topic 有副作用）' })
@@ -8868,7 +9155,7 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/entry/status',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '当前为文件模式' })
+            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '记忆库不可用' })
             // 方法白名单：改 status 等于停用/恢复一条记忆
             if (req.method !== 'POST') {
               return json(res, 405, { ok: false, error: '只接受 POST（改状态有副作用）' })
@@ -8895,7 +9182,7 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/entry/upgrade-global',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '当前为文件模式' })
+            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '记忆库不可用' })
             // 方法白名单：升级为全局规则会影响所有项目的注入
             if (req.method !== 'POST') {
               return json(res, 405, { ok: false, error: '只接受 POST（升级为全局有副作用）' })
@@ -8919,7 +9206,7 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/persona-check',
         handler: async (_req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '当前为文件模式' })
+            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '记忆库不可用' })
             const issues = dbStore.scanPersona()
             json(res, 200, {
               ok: true,
@@ -8983,7 +9270,7 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/search',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '当前为文件模式' })
+            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '记忆库不可用' })
             const url = new URL(req.url, 'http://localhost')
             const q = (url.searchParams.get('q') || '').trim()
             if (!q) return json(res, 400, { ok: false, error: '需要 q 参数' })
@@ -9182,7 +9469,7 @@ export function apply(ctx, rawConfig = {}) {
               logDir: join(result.root, 'logs'),
               warning: dbOk
                 ? '迁移完成。建议重启 DSH 以确保所有缓存都指向新位置。'
-                : '文件已迁移，但新位置的数据库打不开，已回退文件模式。请重启 DSH 或检查目录权限。',
+                : '文件已迁移，但新位置的数据库打不开（记忆库不可用）。请重启 DSH 或检查目录权限。',
             })
           } catch (error) {
             // ⚠️ 2026-11-28（待办 C）：**失败提示必须回答「我的记忆还在吗」。**
@@ -9250,7 +9537,7 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/scope/rename',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '当前为文件模式' })
+            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '记忆库不可用' })
             // ⚠️ 空 body 会让 from/to 都变成空串；改名涉及三表事务，
             // 误触发代价很高 —— 必须显式拒绝非 POST。
             if (req.method !== 'POST') {
@@ -9430,6 +9717,10 @@ export function apply(ctx, rawConfig = {}) {
         },
       },
     ]
+
+    // ★ 2026-12-12：工作区清理四条路由**始终注册**，默认锁定。
+    // 解锁靠页签按钮（10 分钟），不再依赖环境变量；env 仍可作「启动即解锁」。
+    routes.push(...scopeDeleteRoutes)
 
     const disposers = routes.map((route) => {
       try {
@@ -10440,5 +10731,29 @@ function classifyCloseResult(closed, closeThrew = false) {
     return { kind: 'already-closed', stage: undefined, detail: {} }
   }
   return { kind: 'clean', stage: undefined, detail: {} }
+}
+
+/**
+ * 解析请求体：体积上限 + JSON 解析 + 必须是对象。**纯函数**，从 `readBody` 抽出（2026-12-11）。
+ *
+ * 为什么抽出来：`readBody` 在 `apply` 闭包里，没法直接测；而这是「外部输入进插件」的
+ * 唯一闸门（超大 body / 坏 JSON）。抽走后 `selfcheck-request-body` 能直接喂 Buffer，
+ * `faultinject-request-body` 能改坏它验证「改坏必红」。
+ *
+ * @param {Buffer} buffer
+ * @param {number} [maxBytes]
+ * @returns {object}
+ */
+export const MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024
+export function interpretRequestBody(buffer, maxBytes = MAX_REQUEST_BODY_BYTES) {
+  if (buffer.length > maxBytes) throw new Error('请求体过大（上限 8MB）')
+  let parsed
+  try {
+    parsed = parseJson(buffer.toString('utf8') || '{}')
+  } catch (e) {
+    throw new Error(`请求体不是合法 JSON：${String(e?.message ?? e)}`)
+  }
+  if (parsed === null || typeof parsed !== 'object') throw new Error('请求体必须是 JSON 对象')
+  return parsed
 }
 

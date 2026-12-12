@@ -67,7 +67,19 @@ try {
     check('search 的三条 SQL 都加了 review 过滤', occ >= 3, `实际 ${occ} 处`)
 
     // 关键：logs 表没有 review 列，绝不能加
-    const logsHasReview = /CREATE TABLE IF NOT EXISTS logs \([\s\S]*?review/.test(SCHEMA_SRC)
+    //
+    // ⚠️ 2026-12-11 修（检测器盲区）：原写法是
+    //   `/CREATE TABLE IF NOT EXISTS logs \([\s\S]*?review/.test(SCHEMA_SRC)`
+    // `[\s\S]*?` 只保证「非贪婪」，**没有限定在表定义内**——它会一路扫到
+    // 文件任意处第一个 "review"。实测被 db-schema.mjs 注释里的 `_dbpreview`
+    // 误触发（"preview" 含子串 "review"），断言无故变红，而 logs 表完全正常。
+    // 改为先精确截出 logs 表定义（到第一个 `);`），再在里面找 review。
+    const logsDef = SCHEMA_SRC.match(/CREATE TABLE IF NOT EXISTS logs \([\s\S]*?\);/)?.[0] ?? ''
+    check(
+      '能定位到 logs 表定义（否则下一条断言是空转）',
+      logsDef.includes('CREATE TABLE IF NOT EXISTS logs'),
+    )
+    const logsHasReview = /review/i.test(logsDef)
     check('logs 表确实没有 review 列（所以 logs 那条不能加这个条件）', logsHasReview === false)
 
     // 行为验证：造一条 retracted 的规则，确认搜不到

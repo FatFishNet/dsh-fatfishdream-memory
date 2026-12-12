@@ -1,6 +1,6 @@
 {
   "name": "dsh-fatfishdream-memory",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "type": "module",
   "description": "DeepSeek Harness 记忆插件（大肥鱼的梦）：零工具长期记忆，结论注入 + HTTP 写入 + 原文归档。",
   "engines": {
@@ -18,12 +18,14 @@
     "client.js",
     "db-schema.mjs",
     "db-store.mjs",
+    "scope-delete.mjs",
     "dir-perms.mjs",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
     "README.md",
     "STORAGE.md",
+    "RESTORE.md",
     "LICENSE",
     "NOTICE"
   ],

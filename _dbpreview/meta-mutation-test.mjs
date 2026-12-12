@@ -29,8 +29,28 @@
  * ⚠️ 破坏性工具：只能在 `git status` 干净时跑。见 HANDOFF ⑦ / ⑩ §三.⑦。
  */
 import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { runCaptured } from './lib-spawn-capture.mjs'
+
+// ⚠️ 2026-12-12 修（C 盘污染事故）：变异体里**不许出现盘符绝对路径**。
+//
+// 现场：`pointer-path-ignores-homedir` 的 `to` 原先写的是
+// `join('C:/fixed', '.dsh', POINTER_BASENAME)`。变异生效后跑全量回归时，
+// `selfcheck-migrate-root` / `selfcheck-migrate-window` 会**真调**
+// `migrateRoot()` → `writePointer()`，而指针路径由 `pointerPath()` **现算** ——
+// 于是每一次真跑都在 `C:\fixed\.dsh\memory-root.json` 落一个文件，
+// 内容还指向当时那个临时目录（实测 2026-11-29T12:43:03Z 那轮留下的 root 是
+// `...\Temp\dsh-migroot-mfUnHE\ok-dst`）—— 两个临时目录早被删了，指针成了孤儿。
+//
+// 为什么不能换成「不存在的盘符」：`writePointer` 里是
+// `mkdirSync(dirname(path), { recursive: true })`，它会**把目录建出来**。
+// 也不能换成相对路径：那会落进工作区。**只能用系统临时目录**，且跑完清掉。
+//
+// 判据归位：变异要证明的是「不听 homedir」，与落在哪个盘无关 ——
+// 用临时目录**同样能让 `selfcheck-schema-assert-pointer` 的 B① 变红**（已验证）。
+const MUT_SANDBOX = path.join(os.tmpdir(), `dsh-mut-pointer-${process.pid}`)
 
 // ⚠️ 不要用 'node' 字面量。
 //
@@ -219,8 +239,12 @@ const MUTATIONS = [
     // **改代码会悄悄让锚点失配，而 run-all 对此一无所知**。
     //
     // 新锚点仍然守着同一件事：把 `homedir()` 换掉（指针位置不再随用户走）。
+    //
+    // ⚠️ 2026-12-12 修（C 盘污染事故）：`to` 原来是写死的 `'C:/fixed'`，
+    // 每跑一次就往 `C:\fixed\.dsh\` 落一个指针文件。原因见文件头的
+    // `MUT_SANDBOX` 注释 —— 现在改用系统临时目录，跑完由 `cleanupMutSandbox` 删掉。
     from: "    return join(homedir(), '.dsh', POINTER_BASENAME)",
-    to: "    return join('C:/fixed', '.dsh', POINTER_BASENAME)",
+    to: `    return join('${MUT_SANDBOX.replace(/\\/g, '/')}', '.dsh', POINTER_BASENAME)`,
   },
   // ---- 下面三个用于验证 selfcheck-pure-utils.mjs 是否真的有效 ----
   {
@@ -708,6 +732,35 @@ if (process.argv.includes('--dry-run')) {
 }
 
 const results = []
+
+/**
+ * 清掉变异沙箱（2026-12-12 加，C 盘污染事故的配套）。
+ *
+ * 为什么必须有：变异体把 `pointerPath()` 指到 `MUT_SANDBOX`，
+ * 而回归里的 `selfcheck-migrate-root` / `selfcheck-migrate-window` 会**真调**
+ * `migrateRoot()` → `writePointer()` → `mkdirSync(dirname(...))`。
+ * 也就是说**光靠变异体「不写真实路径」不够** —— 它会真的在沙箱里建出目录和文件。
+ * 不清就是「换了个地方继续留垃圾」。
+ *
+ * 放在 `process.on('exit')` 而不是 `finally`：`finally` 只管单个变异，
+ * 而这里要保证**整个进程**无论正常结束、抛错、还是被 Ctrl+C 都清。
+ * （`exit` 事件在 `process.exit()` 与自然结束前都会触发；被 SIGKILL 时不触发，
+ *  那时残留的只是临时目录，系统会自己清，不会污染用户盘。）
+ */
+function cleanupMutSandbox() {
+  try {
+    fs.rmSync(MUT_SANDBOX, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+  } catch {
+    console.log(`  ⚠️ 变异沙箱没删干净，可手动删：${MUT_SANDBOX}`)
+  }
+}
+process.on('exit', cleanupMutSandbox)
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    cleanupMutSandbox()
+    process.exit(130)
+  })
+}
 
 function backupAndRun(m) {
   const orig = fs.readFileSync(m.file, 'utf8')

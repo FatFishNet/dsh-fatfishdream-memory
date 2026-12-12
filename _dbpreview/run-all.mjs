@@ -95,6 +95,41 @@ export const SCRIPTS = [
   // 为什么必须加：上面两个脚本只覆盖 108 处里的 26 处，其余 82 处
   // 「该行非空就算过」—— 实测抽查 45 处全部错位，而它们自报 0 落空。
   'verify-map-forms',
+  // ★ 2026-12-12 新增（C 盘污染事故的守卫）：变异体的 `to:` 值里
+  //   不许出现写死的盘符绝对路径。
+  //
+  //   现场：`meta-mutation-test` 有个变异把 `pointerPath()` 换成
+  //   `join('C:/fixed', ...)`。变异期间跑全量回归，而 `selfcheck-migrate-root` /
+  //   `selfcheck-migrate-window` 会**真调** `migrateRoot()` → `writePointer()`，
+  //   指针路径由 `pointerPath()` **现算** → 每跑一次就往 `C:\fixed\.dsh\` 落一个文件。
+  //
+  //   为什么必须进 SCRIPTS 而不是只靠人工想起：污染的是**测试自己的副作用**，
+  //   `run-all` 全绿、`meta-mutation-test` 全 KILLED，两个都不会红。
+  //   而 `meta-mutation-test` 本身不在 SCRIPTS 里（见文件头注释），
+  //   真跑又要几十分钟 —— 所以只能用静态守卫兜住「下次谁再写一个 C:/xxx」。
+  'verify-mutation-no-drive-path',
+  //   配套故障注入：确认上面那道守卫真的会红（含「豁免腐烂」「伪造豁免」两类）。
+  //   ⚠️ 与其它 faultinject 一样：跑的时候不要并行改代码。
+  'faultinject-mutation-no-drive-path',
+  // ★ 2026-12-12 新增（行号引用加固 · 方案 A 的第 2 层）：
+  //   形态 K —— 散文里的「`符号`（L####）」。
+  //
+  //   为什么必须新增：实测把地图里 **7 个真实错误**注入回去，
+  //   当时 5 个校验器（verify-map / -content / -forms / -symbol-lines / -l-ranges）
+  //   **全部 exit=0，一个都没抓到**。那 7 个错误在地图里存活过，没人发现。
+  //
+  //   覆盖四种之前全盲的写法：
+  //     · `\`foo\`（L1–L2）` 的**区间上界**（花括号配平）
+  //     · **裸符号**（无反引号）紧贴行号：`MEM_MARKER_RE（L5167`
+  //     · 符号与行号之间**夹中文**：`\`logScope\` 状态（L795）`
+  //     · `文件.js` **L1 / L2 / L3** 并列，与 `文件.mjs:起-止`
+  //
+  //   还带一条**基线门禁**：未加固的裸数字只许降不许升（当前 97 → 实测 80）。
+  'verify-anchor-pairs',
+  //   配套故障注入：把 7 个真实错误逐个注回去，每个都必须让上面变红。
+  //   ⚠️ 它会临时改 `docs/项目地图.md`（跑完 sha256 逐字节还原），
+  //      与其它 faultinject 一样：跑的时候不要并行改代码。
+  'faultinject-anchor-pairs',
   'selfcheck-full',
   'selfcheck-cap',
   'selfcheck-isolation',
@@ -329,6 +364,23 @@ export const SCRIPTS = [
   //      ① 失败必须降级，绝不抛出 —— 它是加固，不是启动前提；
   //      ② 改完必须仍可读 —— 改错权限会让插件自己都打不开库。
   'selfcheck-dir-perms',
+  // ★ 2026-12-11 新增：WAL 文件大小上限（`journal_size_limit`）。
+  //
+  //   守的缺口：SQLite 的 autocheckpoint 是 PASSIVE，把数据写回主库但**不缩文件**；
+  //   而本插件从不在退出时 close（只有 rebindDbStore 会），所以「最后一个连接关闭
+  //   时删 WAL」那条永远不执行 —— 文件永久停在历史峰值。2026-12-11 实测真实库：
+  //   37.95 MB 的 WAL 里只有 686 帧有效（2.68 MB），其余 33.50 MB 是废弃帧。
+  //
+  //   ⚠️ 这个缺陷**从数据上看不出来**（条数、检索、体积统计全正常），只有磁盘不对。
+  //   ⚠️ 第 ③ 段是反向验证：把 limit 改回 -1 后 WAL 必须停在 > 10 MB，
+  //      证明第 ② 段测的是真东西。它变绿说明整个脚本空转。
+  //   ⚠️ 用大事务撑峰值才测得出差异（小事务下 autocheckpoint 自己就稳在 4 MB）。
+  'selfcheck-wal-size-limit',
+  // ★ 2026-12-11 新增：请求体闸门 `interpretRequestBody`（8MB 上限 + 坏 JSON→4xx）。
+  //   从 apply 闭包里的 readBody 抽出成顶层纯函数后可直接喂 Buffer。
+  //   守卫 selfcheck-request-body，配套 faultinject-request-body（改坏必红）。
+  'selfcheck-request-body',
+  'faultinject-request-body',
   // ★ 2026-11-16 新增：§3.1 裸数字行号表的核对。
   //   verify-map 只认带 L 前缀的引用，§3.1 那张表写的是裸数字 →
   //   它**完全不受校验**。实测表里 15 行全部指错位置而 verify-map 报 0 处落空。
@@ -738,6 +790,43 @@ export const SCRIPTS = [
   //    顺序对、failure 不污染返回值）。**只测纯函数的话，把调用删掉照样绿。**
   //    变异 6 个全 KILLED，其中 M1 = 完整退回旧实现。
   'selfcheck-db-rebind-close',
+  // ★ 2026-12-12 新增：工作区清理（scope 物理删除）的回归 + 配套故障注入。
+  //
+  // 守的缺口：这是全系统**唯一能物理删除 archive 原文**的入口，不可逆。
+  // 它的正确性几乎全靠一批纯判断（禁止空/__global__/all、双确认、行数指纹、
+  // 一次性令牌、共用 scope 识别）加一条危险的 DB 流程（备份→备份校验→
+  // 逐行 removeFts 删除→事务→VACUUM→manifest）。
+  //
+  // ⚠️ 第 2 段用**真实临时库**（不碰用户库）：断言「备份可打开且行数吻合」、
+  //    「删后 FTS 无孤立索引（直接数 archive_fts 里 rowid 不在主表的行 ——
+  //    只验 listArchive 会漏，因为主表删了 JOIN 回来也是 0）」、
+  //    「profile / emotion 一行未动」、「全局规则仍可检索」。
+  // ⚠️ faultinject 5 个变异，每个都必须让 selfcheck 变红，跑完 sha256 逐字节还原。
+  'selfcheck-scope-delete',
+  'faultinject-scope-delete',
+  // ★ 2026-12-12 新增：H1/H2 修复守卫的故障注入（审计后补）。
+  //
+  // 为什么单独一个：数据安全审计实测过，把「备份校验整段」删掉、VACUUM 换成
+  // SELECT 1、不调 onAfterDelete 这三条真防线后，selfcheck 仍 **62/62 全绿**。
+  // 本次补了第 3 段（H1 窗口取消 / H2 脏行 / hookError / vacuum 字段），
+  // 本脚本负责证明**新补的断言也会红**，别再出现「补了但测不到」。
+  //
+  // ⚠️ 它改真实 `db-store.mjs`（跑完 sha256 逐字节还原）。跑时不要并行改代码。
+  'faultinject-scope-delete-guards',
+  // ★ 2026-12-12 新增：**从备份恢复单个工作区**的回归 + 故障注入。
+  //
+  // 为什么必须有：数据安全审计指出「备份文件生成了」这件事看起来像退路，
+  // 但全仓**没有一处**写过「怎么把某个 scope 捞回来」、也没有脚本执行过恢复逻辑。
+  // 按本项目判据，那叫零覆盖 —— 退路从未被验证过。
+  //
+  // ⚠️ 它跑的是**真实子进程**（`tool-restore-scope.mjs` 末尾有 process.exit，
+  //    import 会终止测试进程），参数与用户手敲的完全一致。
+  // ⚠️ 依赖仓库里的备份样本 `_scope-delete-backups\...desktop...db`；
+  //    找不到会**明确判失败**（不是跳过 —— 跳过等于 0 断言 0 失败，是假绿）。
+  // ⚠️ 配套 faultinject 拆 4 处（syncFts / 真写 / 幂等两层 / 同文件保护），
+  //    每个都必须让 selfcheck 变红。
+  'selfcheck-restore-scope',
+  'faultinject-restore-scope',
 ]
 
 // ---- 参数 ----

@@ -17,6 +17,7 @@
 ├── memory.db-shm            ← WAL 共享内存（同上）
 ├── policy.md                ← 行为规则（每轮注入；**唯一会在运行时读写的 .md**）
 ├── state.json               ← 项目登记表 + 上次整理日期 + 待判队列
+├── _scope-delete-backups/   ← 删工作区时自动留的全量快照 + manifest.jsonl 台账（见 §6）
 └── logs/
     └── YYYY-MM-DD.log       ← 插件诊断日志（不是记忆，可随时删）
 ```
@@ -98,12 +99,17 @@
 逐字拆开后 2 字词能命中，代价是单字命中噪音略大。
 
 **`logs_fts` 是 5 列**：`summary, keywords, text, topic, seg`。
-列顺序**同时是 bm25 权重顺序**：
+列顺序**同时是 bm25 权重顺序**（按列序逐个对应：summary → keywords → text → topic → seg）：
 
 ```
-bm25(logs_fts, 3.0, 2.0, 1.0, 1.0, 1.0)
-               ↑keywords 最精确，↑summary 次之
+bm25(logs_fts, 2.0, 3.0, 1.0, 1.0, 1.0)
+//  依次对应： summary=2  keywords=3  text=1  topic=1  seg=1
 ```
+
+即 **keywords 权重最高（人工挑的词最精确）**，summary 次之；这不是「谁重要谁写前面」，
+而是**严格按列声明顺序**填参。2026-12-11 修正过一次：原先写 `3.0, 2.0` 被误当成
+「keywords 3 / summary 2」，但按列位第 1 个落在 summary，实际是 summary 3 / keywords 2，
+与设计意图相反。
 
 `seg` 列给 1 而不是 0 是必须的 —— 中文查询是**逐字**命中 `seg` 的，
 权重给 0 会让所有中文命中同分，排序退化成入库顺序。
@@ -183,8 +189,25 @@ node backup.mjs "D:/dsh-fatfishdream-memory/memory.db" "D:/backup/memory-2026111
 本机没有 `node` 在 PATH 时，用 DSH 自带的运行时：
 `$env:ELECTRON_RUN_AS_NODE = 1`，再把命令换成 `& $env:DSH_NODE_EXECUTABLE backup.mjs ...`。
 
-**恢复**：关 DSH → 用备份文件覆盖 `<记忆根目录>/memory.db`（同时删掉
+**恢复 —— 先分清是「整库回退」还是「只恢复一个工作区」。**
+
+删工作区（GUI「工作区清理」页）时插件会自动留一份 `VACUUM INTO` 全量快照，
+放在 `<记忆根目录>/_scope-delete-backups/`，旁边有 `manifest.jsonl` 台账
+（记着每次删的是哪个 scope、删了多少行、对应哪个备份文件）。
+
+- **只恢复一个工作区** → 用 `_dbpreview/tool-restore-scope.mjs`，
+  它**只把那个 scope 的行搬回去**，默认 dry-run、`--apply` 才写、整体事务、
+  自动重建 FTS、幂等。**详细步骤与三条限制见 [RESTORE.md](RESTORE.md)。**
+- **整库回退**（连别的项目一起退回那一刻）→ 才是下面这条：
+
+**整库回退**：关 DSH → 用备份文件覆盖 `<记忆根目录>/memory.db`（同时删掉
 `memory.db-wal` / `memory.db-shm`）→ 开 DSH。
+
+> ⚠️ **这是最后手段，代价必须先想清楚**：备份是**备份那一刻的整库快照**，
+> 覆盖回去会把**备份之后所有工作区**的新写入（别的项目的流水、规则、原文归档）
+> 一起退回。只想救一个工作区却走了这条路，等于顺手抹掉其他项目最近的工作。
+> **做之前先用上面的 `VACUUM INTO` 把当前库再备份一份**，留后悔的机会。
+
 
 ---
 

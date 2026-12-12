@@ -7,7 +7,8 @@
  * ⚠️ 每一条的 note 必须能回答「为什么不修」或「什么时候修」。
  *    答不出来的，说明该去修代码，而不是往这里塞。
  *
- * ## 当前基线：29 条，全部来自 2026-11-16 第 7 轮审查
+ * ## 当前基线：30 条。29 条来自 2026-11-16 第 7 轮审查，
+ * ## 1 条为 2026-12-12 发版前自检登记的 table-sql-no-whitelist 误报。
  *
  * 分三类处置：
  *   【待修】 确认是缺陷，排进第一批 / 第二批
@@ -77,6 +78,12 @@ export const KNOWN = [
     ruleId: 'empty-catch-swallow',
     file: 'dsh-fatfishdream-memory/db-store.mjs',
     note: '【设计】db-store.mjs:1324 stats 里取库文件大小，同 1181',
+  },
+  {
+    hash: '1e8b0804227d',
+    ruleId: 'table-sql-no-whitelist',
+    file: 'dsh-fatfishdream-memory/db-store.mjs',
+    note: '【误报】hardDeleteOne 的 `SELECT * FROM ${table}` —— table 有**两道**白名单守卫：① index.js:9082 只有 table ∈ HARD_DELETE_TABLES（new Set([profile, rules, emotion])，硬编码）才调 hardDeleteOne；② 函数内 db-store.mjs:812 又 `Object.hasOwn(FTS_TABLE, table)` 校验，FTS_TABLE 是固定映射。table 永远是内部常量、**不接用户输入**，SQL 注入不成立。静态规则看不到守卫 → 误报。（2026-12-12 发版前自检登记；根治应改进规则识别「上一行有 Object.hasOwn 白名单」）',
   },
 ]
 

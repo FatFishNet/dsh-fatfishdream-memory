@@ -86,6 +86,13 @@ window.__ModuleLoader__.load({
     // v5：库体积分层。**不在 /state 里** —— 它要扫全库页，100MB 库约 160ms，
     // 放在每次切页签都拉的 /state 里会卡主线程。存储设置页按需拉一次。
     const API_STATS_BREAKDOWN = '/api/dsh-memory/stats-breakdown'
+    // ---- 工作区清理（第八页签，2026-12-12）----
+    // 三条都要求 `x-dsh-memory-intent: 1`（见 index.js 的 DANGER_ROUTES）。
+    // 未启用 `DSH_MEMORY_ALLOW_SCOPE_DELETE=1` 时后端不注册，访问 404。
+    const API_SCOPE_DELETE_STATUS = '/api/dsh-memory/scope/delete/status'
+    const API_SCOPE_DELETE_UNLOCK = '/api/dsh-memory/scope/delete/unlock'
+    const API_SCOPE_DELETE_ARM = '/api/dsh-memory/scope/delete/arm'
+    const API_SCOPE_DELETE_DO = '/api/dsh-memory/scope/delete/delete'
 
     /** 只用主题语义 token，不写死颜色，随明暗主题自适应。 */
     const S = {
@@ -336,12 +343,11 @@ window.__ModuleLoader__.load({
       const v = String(next ?? '').trim()
       if (v === '') return '新名字不能为空'
       if (v === current) return '新名字与当前工作区相同'
-      // __global__ 是保留值：改了会破坏「全局规则跨项目」的语义
+      // __global__ 是保留值：改了会破坏「全局规则跨项目」的语义（精确匹配，区分大小写）
       if (v === '__global__') return '__global__ 是保留值，不能作为工作区名'
-      // 字符集：只允许字母/数字/中文/-/_，避免各种奇怪字符导致 slug 行为不可预期
-      if (!/^[A-Za-z0-9\u4e00-\u9fa5_-]+$/.test(v)) {
-        return '只能用字母、数字、中文、下划线或连字符'
-      }
+      // 字符集：工作区名可以是任意国家的文字或合法标点（2026-12-12 用户明确）。
+      // 这里只拦控制字符；路径非法字符在写目录时由 slugify 处理，备份文件名会转义。
+      if (/[\u0000-\u001f\u007f]/.test(v)) return '不能包含控制字符'
       if (v.length > 60) return '名字太长了（上限 60 字符）'
       return ''
     }
@@ -838,6 +844,24 @@ window.__ModuleLoader__.load({
       // 后者只数 active 的 rules+logs，会漏掉「全部停用」或「只有 archive」的工作区。
       const [wsScopes, setWsScopes] = React.useState([])
 
+      // ---- 工作区清理（第八页签，2026-12-12）----
+      //
+      // 与「工作区改名」相反：那个是把记忆换个名字，这个是把记忆**彻底抹掉**。
+      // 流程：选 scope → 手输 scope 名 + archive 行数 → 武装（签发 5 分钟令牌）
+      // → 二次确认 → 删除。后端还有行数指纹与备份，前端只是第一道。
+      const [cleanupData, setCleanupData] = React.useState(null) // {ok, locked, scopes}
+      const [cleanupDisabled, setCleanupDisabled] = React.useState(false) // 仅接口不可用时
+      // 解锁剩余秒数（页签内【开启删除功能】后 10 分钟倒计时）
+      const [cleanupUnlockRemain, setCleanupUnlockRemain] = React.useState(0)
+      const [cleanupScope, setCleanupScope] = React.useState('')
+      const [cleanupName, setCleanupName] = React.useState('')
+      const [cleanupCount, setCleanupCount] = React.useState('')
+      const [cleanupArmed, setCleanupArmed] = React.useState(null) // {token, expiresAt}
+      const [cleanupRemain, setCleanupRemain] = React.useState(0)
+      const [cleanupConfirming, setCleanupConfirming] = React.useState(false)
+      const [cleanupResult, setCleanupResult] = React.useState(null)
+      const [cleanupBusy, setCleanupBusy] = React.useState(false)
+
       const load = React.useCallback(async () => {
         setBusy(true)
         try {
@@ -976,6 +1000,73 @@ window.__ModuleLoader__.load({
         })()
         return () => { alive = false }
       }, [tab])
+
+      // 工作区清理（第八页签）：只在切到该页签时拉一次状态。
+      // 后端默认「锁定」，页签里点【开启删除功能】解锁 10 分钟。
+      React.useEffect(() => {
+        if (tab !== 'cleanup') return undefined
+        let alive = true
+        void (async () => {
+          try {
+            const r = await fetch(API_SCOPE_DELETE_STATUS, {
+              headers: { 'x-dsh-memory-intent': '1' },
+            })
+            if (!r.ok) {
+              if (alive) setCleanupDisabled(true)
+              return
+            }
+            const p = await r.json()
+            if (alive && p.ok) {
+              setCleanupData(p)
+              setCleanupDisabled(false)
+            }
+          } catch {
+            /* 网络错误：当作不可用，不弹错 */
+          }
+        })()
+        return () => { alive = false }
+      }, [tab])
+
+      // 武装倒计时：每秒刷新剩余秒数，到点自动清掉令牌（与后端 TTL 对齐）。
+      React.useEffect(() => {
+        if (!cleanupArmed) {
+          setCleanupRemain(0)
+          return undefined
+        }
+        const tick = () => {
+          const left = Math.max(0, Math.ceil((cleanupArmed.expiresAt - Date.now()) / 1000))
+          setCleanupRemain(left)
+          if (left <= 0) setCleanupArmed(null)
+        }
+        tick()
+        const timer = setInterval(tick, 1000)
+        return () => clearInterval(timer)
+      }, [cleanupArmed])
+
+      // 解锁倒计时：解锁后每秒刷新剩余，到点自动重新取状态（后端此时已重新锁定）。
+      React.useEffect(() => {
+        if (!cleanupData || cleanupData.locked) {
+          setCleanupUnlockRemain(0)
+          return undefined
+        }
+        const expiresAt = cleanupData.expiresAt
+        if (!Number.isFinite(expiresAt)) {
+          setCleanupUnlockRemain(0)
+          return undefined
+        }
+        const tick = () => {
+          const left = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000))
+          setCleanupUnlockRemain(left)
+          if (left <= 0) {
+            setCleanupArmed(null)
+            setCleanupConfirming(false)
+            void refreshCleanup()
+          }
+        }
+        tick()
+        const timer = setInterval(tick, 1000)
+        return () => clearInterval(timer)
+      }, [cleanupData])
 
       // 所有已知工作区：**只在 规则页 / 新增规则表单 需要时拉一次**。
       // 与 wsScopes（工作区改名页）分开存：那一个要求「改名时确实会动的」，
@@ -1173,6 +1264,411 @@ window.__ModuleLoader__.load({
         } finally {
           setWsBusy(false)
         }
+      }
+
+      // ---- 工作区清理：武装（签发一次性令牌）----
+      const armCleanup = async () => {
+        const sc = (cleanupData?.scopes ?? []).find((x) => x.scope === cleanupScope)
+        if (!sc) { setMessage({ kind: 'err', text: '请先选择要清理的工作区' }); return }
+        if (cleanupName.trim() !== cleanupScope) {
+          setMessage({ kind: 'err', text: '请输入完整的 scope 名（必须与所选一致）' })
+          return
+        }
+        if (String(cleanupCount).trim() !== String(sc.total)) {
+          setMessage({ kind: 'err', text: `请输入当前合计行数（${sc.total}）` })
+          return
+        }
+        setCleanupBusy(true)
+        setCleanupResult(null)
+        try {
+          const r = await post(API_SCOPE_DELETE_ARM, {
+            scope: cleanupScope,
+            confirmName: cleanupName.trim(),
+            confirmCount: Number(String(cleanupCount).trim()),
+          })
+          if (r.ok) {
+            setCleanupArmed({ token: r.token, expiresAt: r.expiresAt })
+            setMessage({ kind: 'ok', text: `已武装：${Math.round((r.ttlMs ?? 0) / 60000)} 分钟内可删除「${cleanupScope}」。令牌一次性，用过即废。` })
+          } else {
+            setCleanupArmed(null)
+            setMessage({ kind: 'err', text: r.error ?? '武装失败' })
+          }
+        } catch (e) {
+          setMessage({ kind: 'err', text: String(e?.message ?? e) })
+        } finally {
+          setCleanupBusy(false)
+        }
+      }
+
+      const refreshCleanup = async () => {
+        try {
+          const r = await fetch(API_SCOPE_DELETE_STATUS, {
+            headers: { 'x-dsh-memory-intent': '1' },
+          })
+          if (!r.ok) { setCleanupDisabled(true); return }
+          const p = await r.json()
+          if (p.ok) { setCleanupData(p); setCleanupDisabled(false) }
+        } catch {
+          /* 刷新失败就保留旧列表 */
+        }
+      }
+
+      // ---- 工作区清理：开启 / 关闭（页签按钮，2026-12-12）----
+      const unlockCleanup = async () => {
+        setCleanupBusy(true)
+        try {
+          const r = await post(API_SCOPE_DELETE_UNLOCK, {})
+          if (r.ok) {
+            setMessage({ kind: 'ok', text: `删除功能已开启，${Math.round((r.ttlMs ?? 0) / 60000)} 分钟内有效（超时自动关闭）。` })
+            await refreshCleanup()
+          } else {
+            setMessage({ kind: 'err', text: r.error ?? '开启失败' })
+          }
+        } catch (e) {
+          setMessage({ kind: 'err', text: String(e?.message ?? e) })
+        } finally {
+          setCleanupBusy(false)
+        }
+      }
+
+      const lockCleanup = async () => {
+        setCleanupBusy(true)
+        try {
+          const r = await post(API_SCOPE_DELETE_UNLOCK, { lock: true })
+          if (r.ok) {
+            setCleanupArmed(null)
+            setCleanupConfirming(false)
+            setMessage({ kind: 'ok', text: '删除功能已关闭。' })
+            await refreshCleanup()
+          } else {
+            setMessage({ kind: 'err', text: r.error ?? '关闭失败' })
+          }
+        } catch (e) {
+          setMessage({ kind: 'err', text: String(e?.message ?? e) })
+        } finally {
+          setCleanupBusy(false)
+        }
+      }
+
+      // ---- 工作区清理：真删除 ----
+      const doCleanup = async () => {
+        setCleanupBusy(true)
+        setCleanupConfirming(false)
+        try {
+          const r = await post(API_SCOPE_DELETE_DO, {
+            scope: cleanupScope,
+            token: cleanupArmed?.token,
+            confirmName: cleanupName.trim(),
+            confirmCount: Number(String(cleanupCount).trim()),
+          })
+          if (r.ok) {
+            setCleanupResult(r)
+            setMessage({ kind: 'ok', text: `已删除「${r.scope}」，合计 ${r.total} 行。备份：${r.backupPath}` })
+            setCleanupArmed(null)
+            setCleanupScope('')
+            setCleanupName('')
+            setCleanupCount('')
+            await refreshCleanup()
+          } else {
+            setMessage({ kind: 'err', text: r.error ?? '删除失败' })
+          }
+        } catch (e) {
+          setMessage({ kind: 'err', text: String(e?.message ?? e) })
+        } finally {
+          setCleanupBusy(false)
+        }
+      }
+
+      /**
+       * 工作区清理页签（第八个，2026-12-12）。
+       *
+       * 与「工作区改名」相反：那个只是换名字，这个是把记忆**彻底抹掉**。
+       * 设计上刻意加了三道「防手滑」：
+       *   ① 按 scope 列（不是项目名），共用同一 scope 的目录必须标红
+       *   ② 手输完整 scope 名 + 当前 archive 行数，两项都对才能武装
+       *   ③ 武装后 5 分钟倒计时，删除再弹一次确认
+       */
+      function renderCleanup() {
+        const rows = [
+          h('div', { key: 'head', style: S.title }, '工作区清理'),
+          h(
+            'div',
+            { key: 'desc', style: S.sub },
+            '把某个工作区的全部记忆**彻底物理删除**（规则、流水、原文归档）。' +
+              '用户画像与情绪记录不分工作区，不受影响。',
+          ),
+          h(
+            'div',
+            { key: 'warn', style: { ...S.sub, color: 'var(--dsw-alias-state-error-primary)' } },
+            '⚠️ 删除不可逆。删前会自动做一次全量备份，目录：' +
+              `${(info?.db?.path || '记忆根目录').replace(/[\\/][^\\/]+$/, '')}${(info?.db?.path || '').includes('\\') ? '\\' : '/'}_scope-delete-backups；备份永不自动清理，需要你自行管理。`,
+          ),
+          h(
+            'div',
+            {
+              key: 'warn-busy',
+              style: { ...S.sub, color: 'var(--dsw-alias-state-error-primary)', fontWeight: 600 },
+            },
+            '⚠️ 删除前请确认该工作区没有会话正在跑工作流程（多开标签页 / 另一个会话在写记忆也算）。' +
+              '删除过程中若有新记忆写入，本次会整体取消、一行不删，需等写入停下后重试。',
+          ),
+        ]
+
+        if (cleanupDisabled) {
+          rows.push(
+            h(
+              'div',
+              { key: 'disabled', style: S.err },
+              '接口不可用：无法连接记忆插件的清理路由。',
+            ),
+          )
+          return h('div', { style: S.wrap }, ...rows)
+        }
+
+        // 锁定态：给一个【开启删除功能】按钮（10 分钟有效，超时自动关闭）
+        if (!cleanupData || cleanupData.locked) {
+          rows.push(
+            h(
+              'div',
+              { key: 'locked', style: S.card },
+              h('div', { style: S.title }, '删除功能目前是关闭的'),
+              h(
+                'div',
+                { style: S.sub },
+                '为了防止误触，清理功能默认关闭。点下面的按钮开启，10 分钟内有效；' +
+                  '超时会自动关闭（也可以随时手动关）。',
+              ),
+              h(
+                'div',
+                { style: { ...S.row, marginTop: '8px' } },
+                h(
+                  'button',
+                  {
+                    style: { ...S.btn, ...S.primary, ...(cleanupBusy ? S.btnDisabled : {}) },
+                    onClick: unlockCleanup,
+                    disabled: cleanupBusy,
+                  },
+                  cleanupBusy ? '开启中…' : '开启删除功能（10 分钟）',
+                ),
+              ),
+            ),
+          )
+          return h('div', { style: S.wrap }, ...rows)
+        }
+
+        // 已解锁：顶部提示剩余时间 + 关闭按钮
+        rows.push(
+          h(
+            'div',
+            { key: 'unlocked', style: { ...S.card, borderColor: 'var(--dsw-alias-brand-primary)' } },
+            h(
+              'div',
+              { style: S.title },
+              `删除功能已开启${cleanupUnlockRemain > 0 ? `（剩余 ${cleanupUnlockRemain} 秒）` : '（环境变量常开）'}`,
+            ),
+            h('div', { style: S.sub }, '超时后会自动关闭；删除时还会再要求一次二次确认。'),
+            h(
+              'div',
+              { style: { ...S.row, marginTop: '6px' } },
+              h(
+                'button',
+                { style: { ...S.btn, ...(cleanupBusy ? S.btnDisabled : {}) }, onClick: lockCleanup, disabled: cleanupBusy },
+                '关闭删除功能',
+              ),
+            ),
+          ),
+        )
+
+        const scopes = cleanupData?.scopes ?? []
+        const sc = scopes.find((x) => x.scope === cleanupScope) || null
+
+        rows.push(
+          h(
+            'div',
+            { key: 'list', style: S.card },
+            h('div', { style: S.title }, '可清理的工作区'),
+            scopes.length === 0
+              ? h('div', { style: S.empty }, '没有可删除的工作区。')
+              : h(
+                  'div',
+                  { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+                  ...scopes.map((s) =>
+                    h(
+                      'div',
+                      {
+                        key: s.scope,
+                        onClick: () => {
+                          if (s.forbidden) return
+                          setCleanupScope(s.scope)
+                          setCleanupName('')
+                          setCleanupCount('')
+                          setCleanupArmed(null)
+                          setCleanupResult(null)
+                          setCleanupConfirming(false)
+                        },
+                        style: {
+                          padding: '8px 10px',
+                          borderRadius: '8px',
+                          cursor: s.forbidden ? 'not-allowed' : 'pointer',
+                          border:
+                            '1px solid ' +
+                            (cleanupScope === s.scope
+                              ? 'var(--dsw-alias-brand-primary)'
+                              : 'var(--dsw-alias-border-l1)'),
+                          background: 'var(--dsw-alias-bg-base)',
+                          opacity: s.forbidden ? 0.5 : 1,
+                        },
+                      },
+                      h(
+                        'div',
+                        { style: { fontSize: 13, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } },
+                        `${s.scope}${s.forbidden ? '（保留值，不可删）' : ''}`,
+                      ),
+                      h(
+                        'div',
+                        { style: { ...S.sub, fontVariantNumeric: 'tabular-nums' } },
+                        `规则 ${s.tables.rules} · 流水 ${s.tables.logs} · 原文 ${s.tables.archive} · 合计 ${s.total}`,
+                      ),
+                      s.shared
+                        ? h(
+                            'div',
+                            { style: { ...S.sub, color: 'var(--dsw-alias-state-error-primary)' } },
+                            `⚠️ 共用该 scope 的目录：${s.dirs.join('、')} —— 删除会同时清掉这些目录的记忆`,
+                          )
+                        : s.dirs.length > 0
+                          ? h('div', { style: S.sub }, `关联目录：${s.dirs.join('、')}`)
+                          : null,
+                    ),
+                  ),
+                ),
+          ),
+        )
+
+        if (sc) {
+          const armed = cleanupArmed !== null
+          const nameOk = cleanupName.trim() === sc.scope
+          const countOk = String(cleanupCount).trim() === String(sc.total)
+          rows.push(
+            h(
+              'div',
+              { key: 'form', style: S.card },
+              h('div', { style: S.title }, `删除「${sc.scope}」`),
+              h(
+                'div',
+                { style: S.sub },
+                `请手输完整 scope 名，并输入当前合计行数（${sc.total}）作为双确认。两项都对才能武装。`,
+              ),
+              h(
+                'div',
+                { style: S.row },
+                h('input', {
+                  style: { ...S.input, flex: '1 1 200px' },
+                  value: cleanupName,
+                  spellCheck: false,
+                  placeholder: '完整 scope 名',
+                  onChange: (e) => {
+                    setCleanupName(e.target.value)
+                    setCleanupArmed(null)
+                  },
+                }),
+                h('input', {
+                  style: { ...S.input, flex: '0 1 140px' },
+                  value: cleanupCount,
+                  spellCheck: false,
+                  placeholder: `合计行数（${sc.total}）`,
+                  onChange: (e) => {
+                    setCleanupCount(e.target.value)
+                    setCleanupArmed(null)
+                  },
+                }),
+                h(
+                  'button',
+                  {
+                    style: {
+                      ...S.btn,
+                      ...S.primary,
+                      ...(cleanupBusy || armed || !nameOk || !countOk ? S.btnDisabled : {}),
+                    },
+                    onClick: armCleanup,
+                    disabled: cleanupBusy || armed || !nameOk || !countOk,
+                  },
+                  armed ? '已武装' : cleanupBusy ? '处理中…' : '武装删除',
+                ),
+              ),
+              armed && cleanupRemain > 0
+                ? h(
+                    'div',
+                    { style: { ...S.ok, fontWeight: 600 } },
+                    `已武装 · 剩余 ${cleanupRemain} 秒（过期需重新武装）`,
+                  )
+                : null,
+              armed
+                ? h(
+                    'div',
+                    { style: S.row },
+                    h(
+                      'button',
+                      { style: { ...S.btn, ...S.primary, ...(cleanupBusy ? S.btnDisabled : {}) }, onClick: () => setCleanupConfirming(true), disabled: cleanupBusy },
+                      '删除…',
+                    ),
+                    h('button', { style: S.btn, onClick: () => { setCleanupArmed(null); setMessage(null) } }, '取消武装'),
+                  )
+                : null,
+            ),
+          )
+        }
+
+        if (cleanupConfirming) {
+          rows.push(
+            h(
+              'div',
+              { key: 'confirm', style: { ...S.card, borderColor: 'var(--dsw-alias-state-error-primary)' } },
+              h('div', { style: S.title }, '确认彻底删除？'),
+              h(
+                'div',
+                { style: S.sub },
+                `将物理删除「${sc?.scope}」的规则 ${sc?.tables.rules ?? 0} 行、` +
+                  `流水 ${sc?.tables.logs ?? 0} 行、原文 ${sc?.tables.archive ?? 0} 行，` +
+                  `合计 ${sc?.total ?? 0} 行。此操作不可撤销（会先做全量备份）。`,
+              ),
+              h(
+                'div',
+                { style: { ...S.row, marginTop: '8px' } },
+                h(
+                  'button',
+                  { style: { ...S.btn, ...S.primary, ...(cleanupBusy ? S.btnDisabled : {}) }, onClick: doCleanup, disabled: cleanupBusy },
+                  cleanupBusy ? '删除中…' : '确认删除',
+                ),
+                h('button', { style: S.btn, onClick: () => setCleanupConfirming(false) }, '再想想'),
+              ),
+            ),
+          )
+        }
+
+        if (cleanupResult) {
+          const del = cleanupResult.deleted ?? {}
+          rows.push(
+            h(
+              'div',
+              { key: 'result', style: S.card },
+              h('div', { style: S.title }, `已删除「${cleanupResult.scope}」`),
+              h(
+                'div',
+                { style: S.sub },
+                `规则 ${del.rules ?? 0} · 流水 ${del.logs ?? 0} · 原文 ${del.archive ?? 0} · 合计 ${cleanupResult.total ?? 0} 行。`,
+              ),
+              h('div', { style: S.sub }, `备份文件：${cleanupResult.backupPath ?? '（未返回）'}`),
+              cleanupResult.vacuum && cleanupResult.vacuum.ok === false
+                ? h('div', { style: S.err }, `⚠️ 数据已删除，但 VACUUM 失败：${cleanupResult.vacuum.error}（空间未回收，不影响删除结果）`)
+                : null,
+              cleanupResult.hookError
+                ? h('div', { style: S.err }, `⚠️ state.json 注销失败：${cleanupResult.hookError}（数据已删除）`)
+                : null,
+            ),
+          )
+        }
+
+        return h('div', { style: S.wrap }, ...rows)
       }
 
       /**
@@ -1550,6 +2046,7 @@ window.__ModuleLoader__.load({
           tabBtn('emotion', '情绪记录'),
           tabBtn('log', '记忆流水'),
           tabBtn('workspace', '工作区改名'),
+          tabBtn('cleanup', '工作区清理'),
           tabBtn('heartbeat', '收尾语'),
           tabBtn('settings', '存储设置'),
         ),
@@ -1626,6 +2123,8 @@ window.__ModuleLoader__.load({
             )
           : tab === 'workspace'
           ? renderWorkspace()
+          : tab === 'cleanup'
+          ? renderCleanup()
           : tab === 'heartbeat'
           ? h(
               'div',

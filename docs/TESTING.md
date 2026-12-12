@@ -116,11 +116,11 @@ $env:DSH_BASE = 'http://127.0.0.1:<当前端口>'   # 端口每重启都变，�
 | **`selfcheck-arrow-detection`** | **17** | **箭头函数检测的回归**（2026-11-29 新增）。守 `verify-functions` 在 11-29 补的两条分支：② 单参数无括号 `const x = a =>` 必须被识别；③ 参数跨行必须**显式报出且 exit≠0**。<br>**设计特点：不在真实源码里造变异** —— 把 4 个源文件复制进临时目录再注入，从根上消除「变异中途被 kill → 留下被改坏的源码 + `.mutbak`」的风险（`踩坑清单` 记过的那次，情绪降权被静默写坏而 `node --check` 照样通过）。<br>含**反向守卫**：死代码必须红，接回调用点必须**回绿** —— 只测前半段的话，一个恒红检测器也能通过 |
 | **`faultinject-arrow-detection`** | **8** | 上面那个的故障注入（2026-11-29）。改坏 `verify-functions.mjs` 四处（去掉形态②识别 / unable 不计入失败 / 形态① 正则退回 / 死代码判据恒假），每处都必须让 `selfcheck-arrow-detection` 变红；另有一处**改 selfcheck 自己**（去掉调用点），确认那条反向守卫不是假的。跑完 sha256 逐字节还原，再跑一次确认回绿。<br>⚠️ 它改真实 `verify-functions.mjs`，**跑时别并行改代码** |
 
-| `verify-map` | 112 处引用 | 地图 `L####` 是否越界/落空（**只判非空行，漂移不报**）。⚠️ 它**看不见 §3.1 的裸数字表**与 §5 的裸数字表，那两张由 `verify-symbol-lines` / `verify-map-forms` 守 |
+| `verify-map` | 116 处引用（以脚本输出为准，会漂） | 地图 `L####` 是否越界/落空（**只判非空行，漂移不报**）。⚠️ 它**看不见 §3.1 的裸数字表**与 §5 的裸数字表，那两张由 `verify-symbol-lines` / `verify-map-forms` 守 |
 | `verify-map-content` | 35（34 个锚点现算） | **地图准绳**：每处「`符号`（L####）」那一行必须含该符号；锚点由源码现算 |
 | **`verify-map-forms`** | **133**（另有 8 处跳过） | **2026-11-17 新增，补齐既有三脚本的盲区**。覆盖另外 **10 种**行号形态：A 表格列 / B 行首 / C 裸数字表 / D 正文内联 / F `符号` 声明 L#### / G 行首号在前 / **H §11 路由表** / I `符号(参数)` \| 裸数字（§5） / **J §3.3 带锚点行** / E 加粗行号。判据按符号类型分派：**普通符号** → 源码里找 `function`/`const` 定义行；**事件名**（含 `/`，如 `tools/result`）→ 找 `safeOn('事件名'` 注册行；**对象方法调用**（如 `ctx.effect`）→ 多文件全部命中里任一匹配即算对；**路由** → 找 `path: '<路径>'`。符号定位不到时**不判红**（只计入「无法核对」，避免描述性文字制造噪音），但**路由条数不一致判红**。⚠️ 还特意排除「字节预算表」（`\| `factsBytes` \| 8000 \|` 里的 8000 是字节不是行号）。<br>**形态 J 专守地图 §3.3「`apply` 内部」代码块**（2026-11-17 加）：那里原来写「裸 `L####` + 中文描述」，**三个脚本全都不看它** —— 实测 13 处里 **10 处指向无关代码**。现在改成 `L####  类型:锚点  描述`，按 `fn:` / `decl:` / `call:` / `lit:` 四种**声明形态**精确核对（不是「该行包含某词」—— 实测 `dbStore` 在 62 行出现，那种判据等于没有）。<br>**另有盲区计数护栏**：§3.3 里「形如 `L####` 但没带锚点」的行数**上限为 0**，超了直接红 —— 这样「下次有人写回老格式」不会静默落进「跳过」。 |
 | **`faultinject-form-j`** | **17** | **形态 J 的故障注入**（2026-11-17 新增）。它篡改**文档**（`docs/项目地图.md`）而不是源码 —— 因为形态 J 真正守的就是文档。覆盖：① 行号 +1/-1/+500 ② 锚点改成不存在的符号 ③ 锚点类型换错 ④ 删掉锚点退回裸中文描述（护栏）。**每种都必须 exit 1**；末尾按 sha256 逐字节还原，并再跑一次确认变绿。<br>⚠️ 它临时改写地图，**跑时别并行改文档**。<br>**已知取舍**：`lit:` 只保证「该行出现这串字面量」，不保证「这是定义行」—— 所以它**只该用于事件名**（带引号，普通行不会碰巧出现）。用它守普通符号名会偏弱，那就该用 `fn:`/`decl:`/`call:`。 |
-| `chk-map-lines` | 112 处 | 逐条打印每处 `L####` 的真实内容，人工核对「该行是不是说的那个函数」 |
+| `chk-map-lines` | 116 处（以脚本输出为准） | 逐条打印每处 `L####` 的真实内容，人工核对「该行是不是说的那个函数」 |
 | **`verify-agents-size`** | **3**（+4 项自证） | **`AGENTS.md` 的体积预算**（2026-11-26 新增）。双阈值：24000 警戒 / 30000 硬失败；系统实读上限 65141。**2026-11-26 之前它长到 65470，尾部 330 字节被静默截断而无人发现** —— 这就是它存在的理由。`--self-test` 四项故障注入 |
 | `selfcheck-full` | 41 | 存储与注入总检（含 `schema v5`、`archive` 表与 FTS 一致性、**entries 已删 / confidence 已归一化 / search 不含 emotion**；流水为空时跳过中文检索段） |
 | `selfcheck-cap` | 13 | cap 分页逻辑（**自建 150 条种子**，不依赖真实流水） |
@@ -142,28 +142,32 @@ $env:DSH_BASE = 'http://127.0.0.1:<当前端口>'   # 端口每重启都变，�
 | `selfcheck-entry-by-id` | 13 | **按 id 取单条全文**（`/entry?id=&table=`）：正文一致、缺参数 400、未知表 400、不存在 404；旧 `/entry/<id>` 仍 401 |
 | `selfcheck-heartbeat-delete` | **27** | **收尾语删除的安全网 + FTS 删除参数纪律**（待办 E/N，2026-11-28）。E：①「没传 `text`」不再被当成「清除」（空 body / 漏传会让整句收尾语消失，方法白名单挡不住 POST 空 body）②删除前**备份整份** policy.md（原先零备份，而这项目没有任何地方存它的内容）。N：`removeFts` 的 `row = null` 默认值已移除（contentless FTS 传空值 = 删不掉，且会抛 `database disk image is malformed` 这种误导性错名） |
 | **`selfcheck-migrate-root`** | **28** | **唯一真正执行 `migrateRoot` 的脚本**（待办 C / B2，2026-11-28 新增）。现有 4 个迁移脚本全是源码文本断言或把 `backupDbFile` / `copyTree` 抄一份单测，**这个最危险的写函数此前零行为覆盖**。①成功路径：库/policy/state/logs 都到新根、新库能独立打开、指针已指向新根；②**源目录逐字节校验**：原有文件 sha256 全等且一个不少（只允许新增 sqlite 旁路 `-wal`/`-shm` —— 第一次跑就抓到这一点，是 SQLite 只读打开时自己生成的）；③失败路径（用非 SQLite 文件冒充库 → VACUUM 必抛）：源完好、**目标留残骸**；④`sourceRoot` 必须是 `try` 之前的快照（失败可能发生在 `setRoot()` 之后，catch 里现读会指向新根）；⑤源码级：`migrateRoot` 体内不许有 `rm`/`unlink`（源侧只读，全仓生产码零递归删除）。<br>⚠️ 两条**反向断言别改成绿**：目标失败后不被清理是**刻意取舍**（见 `migrateRoot` docstring）；若将来实现改成「失败清理」，回来先读 docstring 与 B2。 |
-| **`selfcheck-db-rebind-close`** | **26** | **`close()` 的返回值到底有没有人读**（待办 X，2026-11-28 新增）。`dbStore.close()` **不抛错**、把失败包成 `{ok:false, error}` 返回（体内 0 处 `throw`），所以 `rebindDbStore` 里原来那个 `catch` 是**恒假分支**：日志里永远不会有 `db-rebind-close-FAILED`，而真正的失败信号（旧句柄没关掉 → 旧目录删不掉）彻底消失，GUI 照样收到 `dbRebound: true`。**两层缺一不可**：①纯函数级 —— `classifyCloseResult` 六种分类（`close-failed` / `checkpoint-failed` / `already-closed` / `clean` / `no-store` / `threw`）+ 三条反向（`no-store` 不得走失败分支、抛错不得与 `close-failed` 重复报、**close 状态不许污染 `dbOk`**）；②接线级 —— 真的接住返回值、真的调 `classifyCloseResult`、`stage` 真的被 `diag` 出去、`initDbStore()` 必须在分类之前、`catch` 保留。⚠️ **只测纯函数的话，把调用删掉本脚本照样绿** —— 第 ③ 段专守接线。变异 6 个全 KILLED（含 M1 完整退回旧实现）。 | **唯一真正执行 `migrateRoot` 的脚本**（待办 C / B2，2026-11-28 新增）。现有 4 个迁移脚本全是源码文本断言或把 `backupDbFile` / `copyTree` 抄一份单测，**这个最危险的写函数此前零行为覆盖**。①成功路径：库/policy/state/logs 都到新根、新库能独立打开、指针已指向新根；②**源目录逐字节校验**：原有文件 sha256 全等且一个不少（只允许新增 sqlite 旁路 `-wal`/`-shm` —— 第一次跑就抓到这一点，是 SQLite 只读打开时自己生成的）；③失败路径（用非 SQLite 文件冒充库 → VACUUM 必抛）：源完好、**目标留残骸**；④`sourceRoot` 必须是 `try` 之前的快照（失败可能发生在 `setRoot()` 之后，catch 里现读会指向新根）；⑤源码级：`migrateRoot` 体内不许有 `rm`/`unlink`（源侧只读，全仓生产码零递归删除）。<br>⚠️ 两条**反向断言别改成绿**：目标失败后不被清理是**刻意取舍**（见 `migrateRoot` docstring）；若将来实现改成「失败清理」，回来先读 docstring 与 B2。 |
-| `verify-l-ranges` | **按文档现算**（不写死；2026-11-28 实测：扫到 33 处区间 → 73 通过 / 0 失败，判定了 6 处、跳过 27 处） | **`L####–####` 区间写法**（维护手册 §4.9 盲区表第 ⑤ 类，2026-11-21 记下、2026-11-28 才补）。三层判据：①倒序 ②越界 ③**紧邻**符号必须落在区间内。⚠️ **归属率按文档现算，别写死**（2026-11-28 实测：33 处里 **15 处能确定归属文件** = 显式标注 8 + 项目地图章节推断 7，其余 18 处是教学示例/历史快照，只能做宽松判据）。判据：①倒序 ②**按归属文件**判越界（比「不超最大文件」严得多）③紧邻符号须落在区间内。归属统计每次打印 |
+| **`selfcheck-db-rebind-close`** | **26** | **`close()` 的返回值到底有没有人读**（待办 X，2026-11-28 新增）。`dbStore.close()` **不抛错**、把失败包成 `{ok:false, error}` 返回（体内 0 处 `throw`），所以 `rebindDbStore` 里原来那个 `catch` 是**恒假分支**：日志里永远不会有 `db-rebind-close-FAILED`，而真正的失败信号（旧句柄没关掉 → 旧目录删不掉）彻底消失，GUI 照样收到 `dbRebound: true`。**两层缺一不可**：①纯函数级 —— `classifyCloseResult` 六种分类（`close-failed` / `checkpoint-failed` / `already-closed` / `clean` / `no-store` / `threw`）+ 三条反向（`no-store` 不得走失败分支、抛错不得与 `close-failed` 重复报、**close 状态不许污染 `dbOk`**）；②接线级 —— 真的接住返回值、真的调 `classifyCloseResult`、`stage` 真的被 `diag` 出去、`initDbStore()` 必须在分类之前、`catch` 保留。⚠️ **只测纯函数的话，把调用删掉本脚本照样绿** —— 第 ③ 段专守接线。变异 6 个全 KILLED（含 M1 完整退回旧实现）。 |
+| `verify-anchor-pairs` | **PASS=75**（2026-12-12 实测；形态 K 锚点 56 处；未加固裸数字 31 处 / 基线 31） | **形态 K：散文里的「`符号`（L####）」**（2026-12-12 新增，方案 A 第 2 层）。**为什么必须新增**：把地图里 **7 个真实错误**注入回去，当时 5 个校验器（`verify-map` / `-content` / `-forms` / `-symbol-lines` / `-l-ranges`）**全部 exit=0，一个都没抓到**。覆盖五种之前全盲的写法：① 区间**上界**（花括号配平算函数体终点）② **裸符号**无反引号紧贴行号（`MEM_MARKER_RE（L5167`）③ 符号与行号之间**夹中文**（`` `logScope` 状态（L795） ``）④ `文件.js` **L1 / L2 / L3** 并列与 `文件.mjs:起-止` ⑤ **`\`符号\` 类型词 L####`**（行号不带括号，如 `\`dbPath\` 声明 L4408、…`，K6b）。**带基线门禁**：未加固裸数字只许降不许升（基线 31，从 97→80→71（扣形态J前）→34（扣形态J/A/G后）→31（批次①锚定3处后）多次收紧）。⚠️ **裸数字计数会扣除「形态 J/A/C/G 已覆盖」的行** —— 否则按硬约束 21 加一条形态 J 反而会让计数上涨、惩罚正确写法（2026-12-12 修这个 bug）。⚠️ **明确不判的**：纯裸数字（无符号名，如 `（L5992）`）、纯中文描述 + 行号（`轮次提醒（L7038）`）、**指向调用点**的引用（`\`符号\` L####` 只适用定义行；调用点会被误判红，如 `延迟调度 L4612`）—— 已在校验器里如实记录边界；`DECISIONS.md` / `CHANGELOG.md` / `TODO.md` **豁免**。⚠️ §0 修订日志区**动态计算**区间后豁免（写死上界会让新增的历史记录不再豁免，2026-12-12 我自己加 v28 记录时踩到） |
+| `faultinject-anchor-pairs` | **17** | 配套故障注入（2026-12-12）：把 **7 个真实错误**逐个注回地图，每个都必须让上面变红 + 一条反向（内容未变时仍绿，防「恒红」造成的假通过）+ 还原校验。⚠️ **两个坑已固化在脚本里**：① 注入必须用 `split().join()`（`replaceAll`），`String.replace` 只换第一处 —— `（L7038）` 在地图里出现 **2 次**，只用 replace 会让「注入后没红」被误判成「校验器有漏」，**是我的测试方法错了，不是被测对象错了**；② 每个变异**单独**注入、单独跑，一次全注入时只要有一个被别的判据顺带抓到，就看不出哪条判据真正有效 |
+| `verify-l-ranges` | **按文档现算**（不写死；2026-12-12 实测：扫到 34 处区间 → **74 通过 / 0 失败**，判定了 5 处、跳过 29 处 —— 每次跑以脚本输出为准，这几项都会随文档漂） | **`L####–####` 区间写法**（维护手册 §4.9 盲区表第 ⑤ 类，2026-11-21 记下、2026-11-28 才补）。三层判据：①倒序 ②越界 ③**紧邻**符号必须落在区间内。⚠️ **归属率按文档现算，别写死**（2026-12-12 实测：34 处里 **14 处能确定归属文件** = 显式标注 8 + 项目地图章节推断 6，其余 20 处是教学示例/历史快照，只能做宽松判据）。判据：①倒序 ②**按归属文件**判越界（比「不超最大文件」严得多）③紧邻符号须落在区间内。归属统计每次打印 |
 | `selfcheck-pointer-corrupt` | **29** | **指针文件与 state.json 的损坏处理**（待办 D/G/A3，2026-11-28 新增）：① 指针用 `temp+rename` 原子写（半截 JSON 不能落成正式文件）② ENOENT 静默 / 内容损坏**留痕**，两者必须分开 ③ 坏 state.json **改名留底**而不是被 fallback 覆盖 ④ `readStateSync` 只留痕不改名（纯读、且在注入热路径）。**含端到端段**（真的 `createStore` 跑一遍）—— 写这个脚本时正是端到端抓到 `diag is not defined`：源码级断言全绿，真跑起来第一行就崩 |
 | `selfcheck-timer-disposer` | **16** | **延迟调度的资源纪律**（待办 Z/W/Y，2026-11-28 新增）：① 每处 `ROLLBACK` 必须包 `try`（否则顶掉原始错误）② 不许留「只写不读」的变量 ③ `setTimeout` 必须接住句柄 + `unref` + `clearTimeout`。**自带反证段**，验证判据真的会红。⚠️ 已有明示边界：判据只认「独占一行的 `try {`」，同行写法不判 |
 | `selfcheck-serialize` | **29** | **`state.json` 那把锁（D13）**：并发注册 12 个项目一个不丢、抛错不卡队列、严格串行、返回值语义。**2026-11-28 补 5 条重入用例**（待办 J/A1）：锁内再调必须立刻 reject 而**不得永久卡死**、拒绝后队列仍可用、必须留痕 —— 原实现下 3 条变红且**进程挂死（exit=13）**。**又补 11 条**（待办 H/I）：`consolidate` 的读-改-写必须进锁且 readState 也在锁内、`ensureLayout` 进锁但 mkdir 留锁外、锁内重新读 state、`layoutReady` 必须被读过。⚠️ 本行是 2026-11-28 补登记的：**它一直在 `SCRIPTS` 里跑，却从没进过这张表** |
 | **`selfcheck-log-alive`** | **31** | **流水通道存活检查**（需 `DSH_BASE`）。**判据在 2026-11-16 22:40 第三次也是最后一次改写，读之前先看下面这段**。<br>① **进程存活度**：诊断日志最新一行的时戳距今 < 15 分钟（心跳 5 分钟一行）+ 日志里必须能看到 `[heartbeat]`（防止「日志有行但不是心跳」蒙混）；② 源码级断言**标记通道**整条链路（`MEM_MARKER_RE` → `appendLog` → `mem-写流水` diag）；③ **段 5 守 HTTP 写入通道**（路由注册、复用三套 `sanitize*`、置位 `wroteLog`、拒绝非 POST、`cwd` 不存在时拒绝）。`KNOWN_BAD_IDS` 精确豁免历史空 topic 条目。<br>**⚠️「上一轮写没写流水」这条判据已被彻底删除，不要加回来。** 它前后写过三版（距今 N 分钟 / 最近一条 user 之后有无流水 / 已封口区间有无流水），每版都在测「模型有没有在场」，而**回归测试不该测模型行为**——结果与代码无关，用户歇几小时回来它必然红。用户 2026-11-16 22:26 原话：「我中间歇了几个小时，真的需要让你更改断言吗」。<br>**现在的分工是三个维度各读一处，互不顶替**：进程活着 → 本段；记忆在写入 → `writeFailStreak`（运行时 turn-stopping，**连续 2 轮没写就提醒**——2026-11-17 从 4 降到 2，因为实测漏记规模常是 3 轮，阈值 4 在最常见的规模上失效）；代码没坏 → 本段之外的源码/行为断言。 |
 | **`selfcheck-archive`** | **49（存储 36 + HTTP 13）** | **v4 原文归档**：存储层（写入/过滤/FTS 中文/分页/统计口径/不污染 `/search`）+ HTTP（`/archive` 200 形状、`role=x` 400、limit）。加 `--no-http` 可只跑存储层 |
 | **`selfcheck-breakdown`** | **24（存储 18 + HTTP 6）** | **v5 库体积分层**：`dbstat` 不列空闲页所以 `core+archive+system+free` 必须**精确等于** `page_count×page_size`；索引归属（`idx_archive_*`→archive、`idx_logs_*`→core）；缓存与失效；**反向断言 `stats()` 里没有 dbstat**。加 `--no-http` 只跑存储层 |
-| **`selfcheck-scope-rename`** | **84** | **工作区改名 + 迁前/迁后数据量比对**（自建临时库）。①`snapshotScope` 口径（all/active/minId/maxId、archive 无 status 列）②正常改名三表九项校验全过 ③异常路径（目标占用/`__global__`/同名/空名/空工作区）④**事务回滚**：用触发器模拟第二张表失败，断言 rules 仍在旧 scope（没事务的话它会被改走）⑤`countScope` 的 `activeOnly` ⑥**`listScopesWithData` 必须包含「全是停用条目」的工作区**（`byScope` 会漏的那种），且默认排除 `__global__` ⑦**合并**：目标已有数据时默认拒绝并提示可勾选合并，`allowMerge:true` 后条数 = 源+目标、行集合取并集（独立临时库，20 项）⑧源码级：`resolveProjectKey` 返回 `scope`、写入用 scope 不用 key、死代码已删 |
+| **`selfcheck-scope-rename`** | **85** | **工作区改名 + 迁前/迁后数据量比对**（自建临时库）。①`snapshotScope` 口径（all/active/minId/maxId、archive 无 status 列）②正常改名三表九项校验全过 ③异常路径（目标占用/`__global__`/同名/空名/空工作区）④**事务回滚**：用触发器模拟第二张表失败，断言 rules 仍在旧 scope（没事务的话它会被改走）⑤`countScope` 的 `activeOnly` ⑥**`listScopesWithData` 必须包含「全是停用条目」的工作区**（`byScope` 会漏的那种），且默认排除 `__global__` ⑦**合并**：目标已有数据时默认拒绝并提示可勾选合并，`allowMerge:true` 后条数 = 源+目标、行集合取并集（独立临时库，20 项）⑧源码级：`resolveProjectKey` 返回 `scope`、写入用 scope 不用 key、死代码已删、**撞名时调用 `avoidReservedScope`** |
 | `selfcheck-dir-name` | 12 | 目录名可移植（四种安装场景）。**2026-11-16 修恒真断言**：改为按 `/state` 的真实 `rootReason` 判断走了哪一级（`configured` / `pointer` / `discovered-on-X` / `first-install-X`），未知值判失败 |
 | **`selfcheck-search-tier`** | **12** | **检索按表分层**（自建种子）：段序固定 profile→rules→logs、小 limit 时三表各露一条、组内仍按 bm25、`lastLogTs()` 按 id 取最新；另 3 条源码级断言守着「整理提醒不再只看 `lastConsolidate`」 |
 | `verify-no-self-trigger` | — | 注入文本不会被自己匹配 |
 | `verify-final` | 9 | 数据总览 |
-| `verify-doc-links` | 82 处 | 文档路径引用无断链（防开源后失效）。⚠️ 2026-11-26 修了盲区：以 `../` 开头的相对路径（指向上级目录里的归档文件）**此前整类被跳过**，归档后新加的链接根本不在核对范围里。**2026-11-28 又补一处盲区：`docs/踩坑清单.md` 根本不在 `DOCS` 清单里**（39 KB、全仓引用最多的一份，却从来没被查过）—— 收录后 75 → 82 |
+| `verify-doc-links` | 106 处（以脚本输出为准，会漂） | 文档路径引用无断链（防开源后失效）。⚠️ 2026-11-26 修了盲区：以 `../` 开头的相对路径（指向上级目录里的归档文件）**此前整类被跳过**，归档后新加的链接根本不在核对范围里。**2026-11-28 又补一处盲区：`docs/踩坑清单.md` 根本不在 `DOCS` 清单里**（全仓引用最多的一份，却从来没被查过）—— 收录后当场 75 → 82，现在实跑 **106 处**。注：`踩坑清单.md` 已于 2026-12-12 拆成「速查 + 详录」两份，清单本身现约 **8.5 KB**（8,475 字节），完整案例在 `docs/踩坑详录.md` |
 | **`verify-policy-template-sync`** | **18** | `POLICY_TEMPLATE` 与 `policy.md` 的口径一致（模板不含私人内容 / policy 多出的行可解释）。**2026-11-24 就写好了，但直到 2026-11-26 才补进 `SCRIPTS`** —— 一条活着却没人跑的防线 |
 | `verify-v3-schema` | 55 | **三层记忆 v3 + 原文归档 v4 + v5 收尾**：现有库迁移 / 空库全建 / 存储层读写检索 / `archive` 写入与回溯（用 `_dbbackup` 副本，不碰真实库） |
 | `test-marker-forms` | 30 | 标记七种写法自检（**改标记正则必须跑**：须保持 5 个捕获组，kind 组丢失会让所有带标记回复静默丢弃） |
 | **`selfcheck-policy-sync`** | **82** | **policy.md 一次性覆盖的真实行为回归**（2026-11-16 新增）。**唯一真正 import 并执行 `createStore.ensureLayout` 的脚本** —— 之前所有测试只查「源码里有没有那几行字」，从不执行覆盖逻辑，于是漏掉了「升级时收尾语随覆盖丢失」这个真 bug。覆盖 10 个场景：①老用户升级 ②二次启动不覆盖 ③state.json 丢失 ④无收尾语不写空行 ⑤全新安装不产生冗余备份 ⑥覆盖后格式合法 ⑦**替换不吞后续标题** ⑧**折行时不留孤儿续行** ⑨**删除分支**（含「必须复用 blockRe、不得内联正则」的源码级断言）⑩**异常输入**（state 损坏 / 空文件 / 重复收尾语均不崩）。场景 7/8/9 都从源码提取真实 `blockRe` 执行，不是抄一份逻辑 |
 | **`selfcheck-message-key`** | **26** | **消息去重键的真实行为回归**（2026-11-16 新增）。守的是「**不同会话的同一 `turn:step` 不能撞键**」—— 撞了那条既不进 `archive`（原文永久丢失）也不解析标记，且无任何日志。修复原先**内联在监听器里，无法黑盒验证**（需要伪造两个会话消费相同 turn:step；单会话测试里 `sid` 恒定，加不加前缀行为一样 → 那种测试会绿却证明不了任何事）。现在逻辑抽成顶层纯函数 `makeMessageKey(session, payload)`，本脚本从源码抽取函数体执行，用两个不同 session 调两次断言键不等。另覆盖：`id`/`turn`/`step` 为 `0` 时**不得**被当成缺失（`??` vs `\|\|`）、缺失字段降级为 `?` 不抛错、返回值恒为 string |
-| **`verify-symbol-lines`** | **89**（核对 69 个符号行号 + 17 条范围断言） | **§3.1 裸数字行号表的核对**（2026-11-16 新增）。`verify-map` 只认带 `L` 前缀的引用（`L1234`），而 §3.1 那张表写的是**裸数字**（`\| 45 \| \`name\` \|`）→ 它**完全不受任何校验**。实测：表里 15 行**全部指向错位置**（`name` 表说 45、实际 83；`POLICY_TEMPLATE` 说 610、实际 790），而 `verify-map` 一直报「111 处引用，0 处落空」。本脚本按符号名**现算**真实行号（不写死期望值），逐条断言一致，并额外断言「至少核对 10 个符号」防止表格被改坏后静默零覆盖 |
+| **`verify-symbol-lines`** | **PASS=88**（2026-12-12 实测，其中共核对 **68 个符号行号** + 若干范围断言；总数以脚本输出为准，不写死） | **§3.1 裸数字行号表的核对**（2026-11-16 新增）。`verify-map` 只认带 `L` 前缀的引用（`L1234`），而 §3.1 那张表写的是**裸数字**（`\| 45 \| \`name\` \|`）→ 它**完全不受任何校验**。实测：表里 15 行**全部指向错位置**（`name` 表说 45、实际 83；`POLICY_TEMPLATE` 说 610、实际 790），而 `verify-map` 一直报「111 处引用，0 处落空」。本脚本按符号名**现算**真实行号（不写死期望值），逐条断言一致，并额外断言「至少核对 10 个符号」防止表格被改坏后静默零覆盖 |
 | **`selfcheck-posix-paths`** | **24** | **macOS / POSIX 路径行为**（2026-11-17 新增）。守硬约束 14 —— 记忆目录必须留在工作区之外。原逻辑全假设 Windows 盘符：POSIX 下 `expandRoot('')` 产出 `D:\<名称>`，被 `resolve()` 当**相对路径** → 记忆**建进当前工作区**（那里 LLM 可以随意操作）。本脚本用假 `platform` + `path.posix` 在 Windows 上精确复现 POSIX 语义，**不需要真 Mac**。含「Windows 分支必须完全不变」的对照断言，防改坏现有用户。⚠️ 它证明的是平台分支逻辑对，**不证明** macOS 端到端跑通（权限 / APFS / TCC 不在内） |
 | **`faultinject-posix-paths`** | **7** | 配套故障注入（2026-11-17）：逐条把平台分支改坏（去掉 POSIX 分支 / 去掉早退 / 改落 Documents / 破坏 Windows 默认根 / 去掉盘符路径防护），确认 `selfcheck-posix-paths` 每条都真的会红。**它会临时改写 `index.js`，跑完按 sha256 逐字节还原** —— 同 `meta-mutation-test`，跑时不要并行改代码 |
+| **`verify-mutation-no-drive-path`** | **8**（含 3 条自证） | **变异体不许注入写死的盘符路径**（2026-12-12 新增，**C 盘污染事故**的守卫）。现场：`meta-mutation-test` 的 `pointer-path-ignores-homedir` 把 `pointerPath()` 换成 `join('C:/fixed', ...)`，而变异期间跑的 `selfcheck-migrate-root` / `selfcheck-migrate-window` 会**真调** `migrateRoot()` → `writePointer()`，指针路径由 `pointerPath()` **现算** → 每跑一次就往 `C:\fixed\.dsh\` 落一个指针文件（实测残留内容指向早已删除的临时目录，是孤儿指针）。**这条坑的特征：`run-all` 全绿、`meta-mutation-test` 全 KILLED，两个都不会红** —— 它污染的不是被测代码，是测试自己的副作用。判据两道：① `to:` 值里不许有盘符字面量（允许 `${TMPDIR}` 动态值）；② 每个豁免必须指名消费脚本，守卫去读它、**证明它没有真实落盘能力**（查 fs 写侧调用 + 是否 import 真插件模块，**不查变量名** —— 首版按「有没有出现 `writePointer` 这个词」判，把注入的假实现 `(p) => written.push(p)` 误判成违规，本脚本自己抓到的）。豁免腐烂（匹配不到 to: 值）也算失败 |
+| **`faultinject-mutation-no-drive-path`** | **10** | 配套故障注入（2026-12-12）：① 把变异 `to:` 改回 `C:/fixed` → 上面必须红；② 改写成相对路径 `./fixed` → **当前不红，已知边界**（守则只管盘符；工作区有 `.gitignore` + `verify-eol` 兜底）；③ 给 `ALLOWLIST` 塞一条 `script` 指向不存在文件的伪造豁免 → 必须红；④ 删掉 `faultinject-posix-paths` 那条合法例外 → 豁免被判定「腐烂」必须红；④-b 还原后再验一次绿（防「总是红」）。⚠️ 首版 ② 写成「替换转义后期望仍绿」，那是**恒真断言**（换完 `C:\\` 当然还在），已改成「记录现状、不判定对错」并写明边界 |
 | **`selfcheck-archive-collision`** | **14** | **双会话撞键的逻辑链端到端验证**（2026-11-17 新增）。补 TODO 里「真实双会话同 `(turn,step)` 撞车时原文不丢」那一层。当初以为验不了（宿主 `session/event` 驱动不了），**对了一半** —— 事件源确实驱动不了，但去重的四步（取键 → Set 判重 → `appendArchive` → `listArchive` 读回）全在插件自己代码里，所以用两个**真实 store 实例**喂完全相同的 `(turn, step)` 就能复现撞车。断言：两条都在、`session_id` 不同、正文各自完整、同会话重复投递仍去重。⚠️ **不含宿主真实并发时序**，别据此宣称全验完 |
 | **`faultinject-archive-collision`** | **4** | 配套故障注入（2026-11-17）：键里去掉 `sessionId`（= 2026-11-16 修复前的写法）/ `sid` 恒为 `'?'` → 上面必须变红。实测均 exit=1。⚠️ 同样临时改写 `index.js` |
 | **`faultinject-p0-assertions`** | **6** | **P0 两处假绿断言的长期守卫**（2026-11-17 新增）。`verify-injection-consistency` 的「搜不到 ≠ 没发生过」与 `selfcheck-injection-wording` 的「不猜 / 不编」各改错过三次（`\|` 任一成立 → 同名句子替它通过 → 多段拼接被别段满足），**三次都是绿的、通读源码看不出来**。本脚本把「改坏必须变红」固化成回归。⚠️ 临时改写 `index.js` |
@@ -179,6 +183,15 @@ $env:DSH_BASE = 'http://127.0.0.1:<当前端口>'   # 端口每重启都变，�
 | **`selfcheck-c1-hiccup-integration`** | **19** | **C1-A 的集成验证**（2026-11-18），判据之外的另一半。上一个脚本只测纯函数，**判据对了调用链还可能没接上**（AGENTS.md 记过的「reportBudget 静默失效」就是这种病）。<br>本脚本：①源码事实核对 ②用**假 session** 跑集成逻辑，断言 `surfaceOp` 形状与替换范围（单条、不误伤真回答）③**非文本块（图片/工具调用）必须原样保留**。<br>⚠️ 断言按阶段分支：`append` 启用时查形状，被注释时查「有没有明确标注只诊断」—— 删掉那几条会让「恢复时接错」无人守。 |
 | **`selfcheck-c4-session-scoped-state`** | **17** | **C4：跨轮状态必须按 sessionId 分键**（2026-11-18）。交接单记「3 个模块级变量未分键」，实测 **5 个**；逐个体检后只改两个真影响正确性的：`turnStartedAt`（A 先打点，B 结算时算出的是 A 的时长，实测会翻倍）与 `logRouteHits`（A 调 /log 会记进 B 的计数，而这是「区分没写 vs 写了被拒」的核心判据）。<br>关键断言**不是查源码文本**，而是用两个会话**交错跑**同一段算法、断言数字互不污染，外加**反证**（用改造前的共享变量会得到错值，如 `turnMs` 8000 而非 4000）。<br>判据两处修正（都写进脚本注释）：只认 apply 作用域（否则抓到 `stripNoise` 的局部变量）、白名单排除 `logDir`/`injectedPrompt`（名字命中关键字但性质完全不同）。 |
 | **`selfcheck-logps1-output`** | **19** | **`log.ps1` 的输出必须足以判断「写对没有」**（2026-11-19/20，同一病三次复发）。三次事故都是「脚本把服务端响应剪成一行，剪掉了判断对错所需的信息」：① 只打 `ok id/turn`，看不出**同一轮连写 5 条**（服务端一直返回 `turnWrites`，脚本没打）② 少传 topic 时服务端补了默认值，输出**一个字没提 topic**，正文写着「判为闲聊」实际归了开发日志。<br>三层：① 模板文本层（必须有 `Write-Output … $r.topic` / `$r.turnWrites`，且不是硬编码字面量）② **真跑 pwsh** 打临时目录里的脚本 + 独立进程 mock server，断言 stdout 实际文字（含「未指定 topic 时提示里要带出服务端实际补的那一类」）③ 自证（删掉 topic 输出后 ① 必须变红）。<br>⚠️ 两个沙箱坑都写在注释里：**mock server 不能与 `spawnSync` 同进程**（事件循环被阻塞 → server 永远 accept 不到）；**子进程不能 `stdio: 'pipe'`**（`spawn EPERM`，2026-11-20 修）。 |
+
+| **`selfcheck-wal-size-limit`** | **8** | **WAL 文件大小上限**（2026-12-11 新增）。守 `openMemoryDb()` 里那行 `PRAGMA journal_size_limit = 4 MB`。⚠️ 三个实测要点：①它是**连接级** PRAGMA，验证必须走 `openMemoryDb`（裸 `new DatabaseSync()` 读到的是默认 `-1`）；②它是**延迟回收**（大事务提交那一刻仍是峰值，要等下一次 autocheckpoint 才截）；③**小事务下 WAL 本就被 autocheckpoint 稳定在 4 MB，设不设都一样**，所以第 ② 段必须用**大事务**撑峰值。第 ③ 段是反向验证：把 limit 改回 `-1` 后 WAL 必须停在 **> 10 MB**，否则说明第 ② 段恒真、整个脚本空转。不需要 DSH 在跑（临时库） |
+| **`selfcheck-request-body`** | **9** | **请求体闸门**（2026-12-11 新增）。守从 `readBody` 抽出的顶层纯函数 `interpretRequestBody`：**8MB 体积上限** + 坏 JSON/非对象→抛错（路由 catch 返 4xx，不再 TypeError→500）。9 断言：`MAX_REQUEST_BODY_BYTES===8MB`、合法对象、带 BOM、空 body→`{}`、坏 JSON、标量(123)、null、自定义 `maxBytes`、真实 8MB+1。纯函数直接喂 `Buffer`，不需要 DSH。 |
+| **`faultinject-request-body`** | **5** | 上面那个的故障注入（2026-12-11）。改真实 `index.js` 里 `interpretRequestBody`：**M1** 删体积上限 / **M2** 对象校验改 `if(false)` / **M3** 去掉 `parseJson` 的 try-catch —— 三处都必须让 `selfcheck-request-body` 变红；跑完按 sha256 逐字节还原，再跑一次确认回绿。<br>⚠️ 它改真实 `index.js`，**跑时别并行改代码**。 |
+| **`selfcheck-scope-delete`** | **62** | **工作区清理（scope 物理删除）**（2026-12-12 新增）。这是全系统唯一能删 `archive` 原文的入口，不可逆。第 1 段纯逻辑：env 门、禁止空（保留值只认精确 `__global__`；`all`/`ALL`/`__GLOBAL__` 与各国文字/标点/emoji 都当合法工作区名）、**撞名避让（`__global__` → `__GLOBAL__`）**、行数指纹（同值相同、改值不同）、双确认（名称/合计条数）、**输入加固（confirmCount 只收整数/纯数字字符串，拒数组/布尔/带空格/小数）**、一次性令牌（过期/重放/指纹不符）、**解锁门 TTL**（默认锁定 / 按钮开启 / 10 分钟超时自动锁 / 手动关）、共用 scope 归集（大白饭→SoftTest）、备份命名（只替换 OS 非法字符、保留其余）。第 2 段**真实临时库**：`dryRun` 报数不删；真删后三表归零、备份文件可打开且行数吻合、`manifest.jsonl` 存在、**删后 FTS 无孤立索引**（直接数 `archive_fts` 里 rowid 不在主表的行 —— 只验 `listArchive` 会漏，因为主表删了 JOIN 回来也是 0）、**profile/emotion 一行未动**、全局规则仍可检索。 |
+| **`faultinject-scope-delete`** | **15** | 上面那个的故障注入（2026-12-12）。变异：**M1** 去掉 `__global__` 保护 / **M2** 指纹漏掉 `archive` / **M3** 令牌用后不消耗 / **M3b** 指纹丢掉 id 范围（审计 M-2 的修复）/ **M4** 删除时不做 `removeFts` / **M5** 不生成备份文件 / **M6** 解锁门永不过期 —— 每个都必须让 `selfcheck-scope-delete` 变红；每次跑完按 sha256 逐字节还原，最后再跑一次确认回绿。<br>⚠️ 它改真实 `scope-delete.mjs` 与 `db-store.mjs`，**跑时别并行改代码**。 |
+| **`faultinject-scope-delete-guards`** | **9** | H1/H2 修复守卫的故障注入（2026-12-12，审计后补）。拆 **M7** 事务内行数再校验 / **M8** 脏行保护 / **M9** `hookError` 透出 / **M10** `vacuum` 上报，四处都必须让 selfcheck 第 3 段变红。<br>⚠️ 它存在的理由：审计实测「把备份校验整段删掉，selfcheck 仍 62/62 全绿」—— 补了断言不等于补了防线，必须证明它会红。 |
+| **`selfcheck-restore-scope`** | **18** | **从备份恢复单个工作区**（2026-12-12 新增）。守「删 → 恢复 → FTS 同步 → 幂等」整条链：A 基线删除归零 / B dry-run 只报数不写库 / C `--apply` 后行数正确**且已进 FTS**（只写主表 = 搜不到）/ D 三表无孤立索引 / F 恢复后 `id` 是新分配的（不复制主键）/ E 幂等（再跑全部跳过）/ G 三种错误路径非 0 退出（缺参数、不存在的 scope、**目标库与备份同文件 → 拒绝执行**）。<br>⚠️ 跑**真实子进程**（工具末尾有 `process.exit`，import 会终止测试进程）；依赖仓库里的备份样本，找不到就**判失败**而不是跳过。 |
+| **`faultinject-restore-scope`** | **9** | 上面那个的故障注入。拆 **M1** `syncFts` / **M2** 真写 / **M3** 幂等（**两层都拆**：计划阶段 `existingKeys` + 写入前 SQL 查重）/ **M4** 同文件保护，四处都必须让 selfcheck 变红。<br>⚠️ M3 的教训：只拆一层时另一层会兜住，测试照常绿 —— 那不是断言没测到，是变异不完整。 |
 
 > **哪些不需要 DSH**（2026-11-15 实测：清空 `DSH_BASE` / `DSH_WEB_URL` 后全跑，
 > 只有 3 个失败）：**硬依赖只有 `selfcheck-e2e-memory` / `selfcheck-entry-by-id` /
@@ -365,7 +378,7 @@ $env:DSH_BASE = 'http://127.0.0.1:<当前端口>'   # 端口每重启都变，�
 > | `selfcheck-write-miss-crosscheck` | 26 | 漏记判据本身：`turn-未记流水` 不许用 `wroteMemory`、`write-streak-check` 必须带 sessionId、纯思考轮也要计数 |
 > | `selfcheck-workspace-script-sync` | 21 | `log.ps1` 版本漂流：内容不一致必须覆盖（旧实现只看 `exists()` 永不同步） |
 > | `selfcheck-heartbeat-parse-replace` | 35 | 收尾语解析器四句式 + `replaceFile` 的失败回滚（任何分支都不许让文件消失）|
-> | `selfcheck-schema-assert-pointer` | 44 | `assertSupportedSchema` 递归校验 + `pointerPath` 路径形状（含 homedir 抛错分支）|
+> | `selfcheck-schema-assert-pointer` | 46 | `assertSupportedSchema` 递归校验 + `pointerPath` 路径形状（含 homedir 抛错分支）|
 >
 > 四条都用 `extract()` 抽**真实源码**求值，不是抄一份；
 > 都带反向自证（改坏对应实现 → 断言必须红）。
@@ -586,8 +599,8 @@ $env:DSH_BASE = 'http://127.0.0.1:<当前端口>'   # 端口每重启都变，�
 `NAMED` | **只在按名字定位的断言里出现 → 等于没测** |
 `NONE` | 完全没出现 |
 
-**当前基线（2026-11-20 实测）：185 个函数，CALLED 104（56%）/ NAMED 55（30%）/ NONE 26（14%）。**
-> （2026-11-16 那次是 154 / 58 / 48 / 48。数字会随函数增删漂，**判据是「NONE 有没有悄悄涨回去」**，不是等于某个数。）
+**当前基线（2026-12-12 实测）：211 个函数，CALLED 121（57%）/ NAMED 64（30%）/ NONE 26（12%）。**
+> （2026-11-20 那次是 185 / 104 / 55 / 26；2026-11-16 那次是 154 / 58 / 48 / 48。数字会随函数增删漂，**判据是「NONE 有没有悄悄涨回去」**，不是等于某个数。）
 
 `NAMED` 这一列最有价值：它暴露的是「看起来有测试、实际没有」的假覆盖。
 
@@ -794,7 +807,7 @@ $j.db.byTable.Profile    # 拿不到就说明字段又丢了
 ($j.db.byTable.PSObject.Properties.Value | Measure-Object -Sum).Sum -eq $j.db.total   # 应 True
 ```
 
-**条目接口**（GUI 与模型共用，共 18 条路由）：
+**条目接口**（GUI 与模型共用，`index.js` 实际注册 26 个 `/api/dsh-memory/*` 路径；下面只列常用的几类，**是示例、不是全集**，全集以 `index.js` 里的 `path:` 注册为准）：
 
 ```
 GET  /api/dsh-memory/entries?table=rules&scope=__global__&limit=20
@@ -828,10 +841,10 @@ POST /api/dsh-memory/root/move     {"root":"D:\\dsh-fatfishdream-memory"}
 ## 7. GUI 面板
 
 **入口在左侧栏**（`sidebar.panellist` 的「大肥鱼的梦」图标），不是设置页。
-点击后主区域切换到记忆面板，应看到**七个页签**：
+点击后主区域切换到记忆面板，应看到**八个页签**：
 
 ```
-用户画像 / 规则与偏好 / 情绪记录 / 记忆流水 / 工作区改名 / 收尾语 / 存储设置
+用户画像 / 规则与偏好 / 情绪记录 / 记忆流水 / 工作区改名 / 工作区清理 / 收尾语 / 存储设置
 ```
 
 各页签确认：
@@ -842,6 +855,11 @@ POST /api/dsh-memory/root/move     {"root":"D:\\dsh-fatfishdream-memory"}
 - **工作区**（2026-11-15 新增）：下拉列出**有数据**的工作区（**不含 `__global__`**，
   且必须包含「rules 全是停用条目」的 `design`）；选源 + 填新名 → 「预览影响」显示三表行数 →
   「开始迁移」弹确认 → 「确认迁移」后显示迁前/迁后对照与 9 项校验
+- **工作区清理**（「工作区改名」之后，入口 `tabBtn('cleanup', '工作区清理')`）：**默认锁定**，
+  要先点「开启删除功能（10 分钟）」解锁（超时自动关）；解锁后须**手输完整 scope 名 +
+  当前合计行数**双确认才武装，再弹一次「确认彻底删除？」。**删除不可逆**，删前自动全量备份到
+  记忆根目录下的 `_scope-delete-backups/`（备份不会自动清理）。删除的是规则 / 流水 / 原文归档，
+  **用户画像与情绪记录不受影响**。⚠️ 有会话正在写记忆时会整体取消、一行不删
 - **收尾语**：输入框里只有那句话本身（不含「这是会话的心跳…」那段执行说明）
 - **存储设置**：显示记忆根目录、是否在系统盘、库体积/条数；有迁移按钮
 - **不应有**「打开文件夹」（已移除）
@@ -877,8 +895,8 @@ case "html": return r.omitHtml ? null : e.value;   // omitHtml 默认 false
 ```powershell
 # 本机 node 不在 PATH，用 DSH 自带运行时（路径按你的安装位置替换）
 $node = "<DSH 安装目录>\dsh\node_modules\@deepseek-ai\dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe"
-& $node _dbpreview\selfcheck-dom-strip.mjs        # 48 项
-& $node _dbpreview\selfcheck-scrubber-loop.mjs    # 23 项
+& $node _dbpreview\selfcheck-dom-strip.mjs        # 48 项（以脚本输出为准）
+& $node _dbpreview\selfcheck-scrubber-loop.mjs    # 20 项（以脚本输出为准）
 ```
 
 两条都要 **0 失败**。它们覆盖了实测踩过的两个坑，改正则前先看这两条：
@@ -979,7 +997,7 @@ id 连续无断号，才真正对应「谁更晚写」。见 `db-store.mjs` 的 
 ### 验证方法
 
 ```powershell
-& $node _dbpreview\selfcheck-ts-sort.mjs        # 9 项，含「三种按时间排的写法全错」的断言
+& $node _dbpreview\selfcheck-ts-sort.mjs        # 项数以脚本输出为准（实测 10 项），含「三种按时间排的写法全错」的断言
 & $node _dbpreview\selfcheck-migrate-order.mjs  # 9 项，迁移时的全局排序
 ```
 
@@ -1165,7 +1183,7 @@ foreach ($q in '爱意','用户表达','高置信','喜欢') {
 
 ```powershell
 # 迁移后自动校验（selfcheck-full 的 B 段）
-& $node _dbpreview\selfcheck-full.mjs    # 38 项，含：
+& $node _dbpreview\selfcheck-full.mjs    # 项数以脚本输出为准（会漂），含：
 #   ✅ v1 entries 冷存档已彻底移除（v5）
 #   ✅ emotion.confidence 已归一化（无中文/无 NULL）
 ```

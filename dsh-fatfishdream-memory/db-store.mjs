@@ -10,7 +10,8 @@
  * 对外接口保持与 v1 一致，便于 index.js 平滑替换。
  */
 import { DatabaseSync } from 'node:sqlite'
-import { statSync } from 'node:fs'
+import { statSync, statfsSync, mkdirSync, appendFileSync } from 'node:fs'
+import { join } from 'node:path'
 import {
   openMemoryDb,
   syncFts,
@@ -19,6 +20,8 @@ import {
   buildMatchQuery,
   SCHEMA_VERSION,
 } from './db-schema.mjs'
+// 工作区清理的纯逻辑（2026-12-12）：只读判断，不碰数据库
+import { isForbiddenScope, formatBackupFileName } from './scope-delete.mjs'
 
 const GLOBAL = '__global__'
 
@@ -837,6 +840,254 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
   }
 
   /**
+   * 删 FTS 索引项，但**先确认该 rowid 真的在索引里**（2026-12-12 修，审计 H2）。
+   *
+   * ## 为什么需要它
+   *
+   * 审计实测：只要某一行是「主表有、FTS 没索引」的历史脏行
+   * （`syncFts` 曾在 2026-11-28 之前静默失败过，见 db-schema 的注释），
+   * `removeFts` 对不存在的 rowid 执行 `'delete'` 会抛
+   * `database disk image is malformed` —— 而库本身 `quick_check: ok`，
+   * 根因只是「索引里没这一行」。
+   *
+   * 后果：一个 scope 里只要有一条这种行，**整个 scope 永久删不掉**，
+   * 而且报错把用户引向「库坏了」这条死路。
+   *
+   * 修法：先查 `rowid` 是否存在，不存在就**跳过并留痕**（不算错误 ——
+   * 主表那行本来就没有索引项要删）。这是幂等的，也顺手让历史脏行能被清掉。
+   */
+  function removeFtsRowSafe(d, table, id, row) {
+    const fts = FTS_TABLE[table]
+    if (!fts) return
+    let exists = false
+    try {
+      exists = d.prepare(`SELECT rowid FROM ${fts} WHERE rowid=?`).get(id) !== undefined
+    } catch {
+      // 连查询都失败（索引表不存在等）→ 交给 removeFts 抛原始错误，别在这里吞掉
+      removeFts(d, table, id, row)
+      return
+    }
+    if (!exists) {
+      log('fts-orphan-skipped', { table, id, scope: row?.scope ?? null })
+      return
+    }
+    removeFts(d, table, id, row)
+  }
+
+  /**
+   * **物理删除一个工作区（scope）的全部记忆**（2026-12-12 新增，工作区清理）。
+   *
+   * ## 它删什么、不删什么
+   *
+   *   ✅ 删 `rules` / `logs` / `archive` 中 `scope=X` 的行（含全部状态）
+   *   ❌ 不动 `profile` / `emotion` —— 它们没有 scope 列，是「用户这个人」，
+   *      与工作区无关（见 SCOPE_TABLES 的注释）
+   *   ❌ 不动 `rules` 里 `scope='__global__'` 的全局规则
+   *
+   * ## 顺序（每一步都有理由，别调换）
+   *
+   *   ① **先备份**（`VACUUM INTO` 全量快照）—— 删除不可逆，备份是唯一退路
+   *   ② **重新打开备份核对三表行数** —— 备份没写全就删，等于没有备份
+   *   ③ **一个事务里逐行 removeFts + DELETE** —— 只删主表会留孤立 FTS 索引行
+   *      （搜已删内容仍能命中、点进去 404，且静默），必须传**完整整行**给 removeFts。
+   *      ⚠️ 事务内**先数一遍要删多少行、与备份行数比对**，不等就整体回滚
+   *      （2026-12-12 修审计 H1：备份到 BEGIN 之间的并发写会无备份丢失）
+   *   ④ 提交后调用 `onAfterDelete`（路由层用它注销 state.json，仍在事务外）
+   *   ⑤ **事务外 VACUUM** —— SQLite 不允许在事务里 VACUUM；DELETE 只把页标为空闲
+   *   ⑥ 写 `manifest.jsonl` 记账
+   *
+   * ## 失败语义
+   *
+   *   - 备份 / 备份校验 / 事务失败 → **抛错，且一行都没删**（事务回滚或还没开始删）
+   *   - VACUUM 失败 → 数据已删（如实返回 partial，不回滚），备份路径照常给出
+   *   - `onAfterDelete` 失败 → 数据已删，把错误放进 `hookError` 返回，不吞也不抛
+   *
+   * @param {string} scope
+   * @param {{backupDir: string, dryRun?: boolean, onAfterDelete?: () => Promise<void>|void,
+   *          now?: Date, rand?: string}} options
+   */
+  async function deleteScope(scope, options = {}) {
+    const s = String(scope ?? '').trim()
+    const forbidden = isForbiddenScope(s)
+    if (forbidden.forbidden) throw new Error(`不允许删除该 scope：${forbidden.reason}`)
+
+    const before = snapshotScope(s)
+    if (before.total.all === 0) throw new Error(`scope「${s}」没有任何数据，无需删除`)
+
+    if (options.dryRun === true) {
+      return { ok: true, dryRun: true, scope: s, before, total: before.total.all }
+    }
+
+    const backupDir = String(options.backupDir ?? '').trim()
+    if (backupDir === '') throw new Error('缺少备份目录（backupDir）')
+
+    // ---- ① 备份前置：目录可写 + 空间 ≥ 2× 库大小 ----
+    mkdirSync(backupDir, { recursive: true })
+    let dbSize = 0
+    try {
+      dbSize = statSync(dbPath).size
+    } catch {
+      /* 取不到大小就不做空间预检 */
+    }
+    if (dbSize > 0) {
+      try {
+        const fsStat = statfsSync(backupDir)
+        const avail = Number(fsStat.bavail) * Number(fsStat.bsize)
+        if (Number.isFinite(avail) && avail > 0 && avail < dbSize * 2) {
+          throw new Error(
+            `备份目录所在磁盘空间不足：需要 ≥ ${dbSize * 2} 字节，可用 ${avail} 字节`,
+          )
+        }
+      } catch (error) {
+        // statfs 本身不可用（老平台）就跳过预检；但「空间不足」必须抛
+        if (String(error?.message ?? error).includes('空间不足')) throw error
+      }
+    }
+
+    const backupPath = join(
+      backupDir,
+      formatBackupFileName({ scope: s, now: options.now, rand: options.rand }),
+    )
+    const d = open()
+
+    // VACUUM INTO 不能绑定参数（文件名是字面量）→ 转义单引号后内联
+    d.exec(`VACUUM INTO '${backupPath.replace(/'/g, "''")}'`)
+
+    // ---- ② 重新打开备份，核对三表行数 ----
+    const backupCounts = {}
+    {
+      const bd = new DatabaseSync(backupPath)
+      try {
+        for (const t of SCOPE_TABLES) {
+          backupCounts[t] = Number(
+            bd.prepare(`SELECT COUNT(*) c FROM ${t} WHERE scope=?`).get(s)?.c ?? 0,
+          )
+        }
+      } finally {
+        try {
+          bd.close()
+        } catch {
+          /* 关闭失败不影响结论 */
+        }
+      }
+    }
+    for (const t of SCOPE_TABLES) {
+      if (backupCounts[t] !== before.tables[t].all) {
+        throw new Error(
+          `备份校验失败：${t} 备份 ${backupCounts[t]} 行 ≠ 当前 ${before.tables[t].all} 行（未删除任何数据）`,
+        )
+      }
+    }
+
+    // ---- ③ 事务内逐行 removeFts + DELETE ----
+    //
+    // ⚠️ 2026-12-12 修（审计 H1）：这一段与 ① 的 `VACUUM INTO` 之间**没有锁**。
+    // 审计实测：备份完成到 BEGIN 之间的 270ms 窗口内，别的进程写进来的行
+    // **不在备份里，却会被本段一起删掉** —— 备份是唯一退路，那些行没有退路。
+    //
+    // 原来的校验（上面的 ②）只比「备份 vs 备份前的快照」，**故意不看实际删多少行**，
+    // 所以那个窗口抓不到（备份和快照当然一致，多的行是 VACUUM 之后才写的）。
+    //
+    // 修法：**在事务里先数一遍要删多少行，与备份行数比对，不等就 ROLLBACK**。
+    // 这样窗口 B 从「静默丢数据」变成「安全失败」——用户看到报错，
+    // 一行没删，重新点一次即可（那时没有并发写就正常了）。
+    const deleted = {}
+    // ⚠️ 仅测试用：在事务开始前给自检脚本一个注入点，用来复现
+    //    「备份完成后、删除前又有新行写入」这个窗口（单进程内没有 await 点，
+    //    自然状态下插不进去，只有多进程才能撞上）。生产代码**从不传**这个参数。
+    if (typeof options._beforeTransaction === 'function') await options._beforeTransaction({ scope: s, backupCounts })
+    d.exec('BEGIN')
+    try {
+      const actual = {}
+      for (const t of SCOPE_TABLES) {
+        actual[t] = Number(
+          d.prepare(`SELECT COUNT(*) c FROM ${t} WHERE scope=?`).get(s)?.c ?? 0,
+        )
+      }
+      for (const t of SCOPE_TABLES) {
+        if (actual[t] !== backupCounts[t]) {
+          throw new Error(
+            `删除期间该工作区有新数据写入（${t}：备份 ${backupCounts[t]} 行，` +
+              `现在 ${actual[t]} 行）。为免这些新行无备份地丢失，本次未删除任何数据。` +
+              `请确认没有会话正在该工作区写入后重试。`,
+          )
+        }
+      }
+      for (const t of SCOPE_TABLES) {
+        const rows = d.prepare(`SELECT * FROM ${t} WHERE scope=?`).all(s)
+        const ftsTable = FTS_TABLE[t]
+        for (const row of rows) {
+          // ⚠️ 必须传完整整行：contentless FTS5 的 'delete' 靠原值反查
+          if (ftsTable) removeFtsRowSafe(d, t, row.id, row)
+          d.prepare(`DELETE FROM ${t} WHERE id=?`).run(row.id)
+        }
+        deleted[t] = rows.length
+      }
+      d.exec('COMMIT')
+    } catch (error) {
+      try {
+        d.exec('ROLLBACK')
+      } catch {
+        /* 回滚失败别掩盖原始错误 */
+      }
+      throw error
+    }
+    invalidateBreakdown()
+
+    // ---- ④ 事务外回调（state.json 注销）----
+    let hookError = null
+    if (typeof options.onAfterDelete === 'function') {
+      try {
+        await options.onAfterDelete()
+      } catch (error) {
+        hookError = String(error?.message ?? error)
+      }
+    }
+
+    // ---- ⑤ VACUUM（事务外；失败不改变「已删」的事实）----
+    let vacuumResult = null
+    try {
+      const sizeBefore = statSync(dbPath).size
+      d.exec('VACUUM')
+      vacuumResult = { ok: true, before: sizeBefore, after: statSync(dbPath).size }
+      invalidateBreakdown()
+    } catch (error) {
+      vacuumResult = { ok: false, error: String(error?.message ?? error) }
+    }
+
+    // ---- ⑥ manifest 记账（永不自动删备份）----
+    const total = Object.values(deleted).reduce((a, b) => a + b, 0)
+    const manifestPath = join(backupDir, 'manifest.jsonl')
+    const record = {
+      ts: new Date().toISOString(),
+      scope: s,
+      deleted,
+      total,
+      backup: backupPath,
+      vacuum: vacuumResult,
+      hookError,
+    }
+    try {
+      appendFileSync(manifestPath, `${JSON.stringify(record)}\n`, 'utf8')
+    } catch {
+      /* 记账失败不影响删除结果 */
+    }
+
+    return {
+      ok: true,
+      scope: s,
+      deleted,
+      total,
+      backupPath,
+      manifestPath,
+      backupCounts,
+      vacuum: vacuumResult,
+      hookError,
+      before,
+    }
+  }
+
+  /**
    * 只改 topic，不动正文。
    *
    * 为什么单独一个方法：2026-11-13 补历史遗留的空 topic 时，
@@ -1310,17 +1561,17 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     //   - 情绪不进注入、也要能被模型检索到 —— 设计前提就是「只给用户看」。
     //     要让模型能查情绪，得显式加一条独立路由，不要偷偷塞回这个函数。
 
-    // logs（v3：5 列 bm25 权重，顺序与 logs_fts 建表列顺序一致）
+    // logs（v3：5 列 bm25 权重，按 logs_fts 列顺序传：summary, keywords, text, topic, seg）
     //
-    // 权重含义：keywords 3.0（人工挑的词最精确）> summary 2.0（一眼判断）
-    // > text / topic 1.0 > seg 1.0。
+    // 权重含义（对齐 2026-11-14 设计决议 #5）：keywords 3.0（人工挑的词最精确）> summary 2.0
+    // > text / topic 1.0 > seg 1.0。⚠️ 2026-12-11 修：原先 3.0,2.0 按列位实际是 summary 3 / keywords 2（与意图相反），现改 2.0,3.0。
     //
     // seg 为什么必须给 1 而不是 0：中文查询是**逐字**命中 seg 列的
     // （unicode61 对中文整段成词，text 列搜不到单字）。seg 权重给 0
     // 会让所有中文命中同分、排序退化成入库顺序。
     //
     // ⚠️ 权重个数必须等于列数（5 个），少写会直接报错或错位加权。
-    const LOGS_BM25 = 'bm25(logs_fts, 3.0, 2.0, 1.0, 1.0, 1.0)'
+    const LOGS_BM25 = 'bm25(logs_fts, 2.0, 3.0, 1.0, 1.0, 1.0)'
     if (isolate) {
       push('logs', d.prepare(
         `SELECT l.id,l.ts,l.scope,l.topic,l.summary,l.keywords,l.text,${LOGS_BM25} score FROM logs_fts f
@@ -1849,6 +2100,8 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     setReview, softDelete, setStatus, updateText, upgradeToGlobal, removeGlobalByRegex, setTopic,
     // 物理删除单条（2026-12-04）：画像 / 规则 / 情绪 的「删除」走它，不是软删
     hardDeleteOne,
+    // 工作区清理（2026-12-12）：物理删除某 scope 在三表的全部行（含备份 + VACUUM）
+    deleteScope,
     // 物理清理（2026-11-16）：软删除只是标记，这个才真删行 + 同步 FTS + 事务保护
     purgeByStatus,
     // 删完必须 VACUUM 才真省空间（DELETE 只把页标为空闲）

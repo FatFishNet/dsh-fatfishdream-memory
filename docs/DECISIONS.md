@@ -133,6 +133,33 @@
 
 ---
 
+## D7 · WAL 体积用 `journal_size_limit` 控，不用「启动时清理」
+
+**决定**：`openMemoryDb()` 设 `PRAGMA journal_size_limit = 4194304`。
+**不**在插件卸载时注册 `close()`，也**不**在启动时跑 `wal_checkpoint(TRUNCATE)`。
+
+**背景**：`memory.db-wal` 会永久停在历史峰值。2026-12-11 实测 36.20 MB 里
+只有 2.68 MB 是有效帧，33.50 MB 是废弃帧。根因是 autocheckpoint 为 PASSIVE
+（不缩文件）+ 本插件从不 close（「最后连接关闭时删 WAL」永不执行）。
+
+**为什么否掉另外两条路**：
+
+| 方案 | 为什么不用 |
+|---|---|
+| 卸载时 `close()` 走 TRUNCATE | **依赖关闭时还有执行机会**。DSH 重启常是强杀，主线程没了就没人执行；而 `close()` 内部还设计成失败静默返回 `{ok:false}`，失败也看不见 —— 是个不可验证的承诺 |
+| 启动时 `wal_checkpoint(TRUNCATE)` | 可行且实验证明跨进程也能成功，但它**只管重启那一下**；DSH 开一整天不重启，WAL 照样涨。且要处理 busy、要改契约，复杂度不值 |
+
+**为什么 `journal_size_limit` 更好**：它挂在 **SQLite 自己的 autocheckpoint** 上，
+不依赖我们的代码在哪个时机被调起 —— 「主线程没了怎么办」这个问题对它不存在。
+
+**代价（接受的）**：只回收「历史峰值」，且是**延迟**的 —— 大事务提交那一刻
+WAL 仍是峰值，要等下一次 checkpoint 才截。可接受，因为插件持续写入，总会等到。
+
+**验证**：`_dbpreview/selfcheck-wal-size-limit.mjs`，含「去掉上限必须重新膨胀」
+的反向验证（否则断言恒真）。
+
+---
+
 ## 坑 1 · 工具 schema 让整个 profile 瘫痪（两次）
 
 **现象**：所有会话发不出消息，400 / `工具的参数结构不符合当前模型要求`。

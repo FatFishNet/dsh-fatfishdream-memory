@@ -284,8 +284,13 @@ const idx = fs.readFileSync('dsh-fatfishdream-memory/index.js', 'utf8')
 
 check(
   'resolveProjectKey 返回 scope 字段',
-  /const scope\s*=\s*typeof entry\?\.scope\s*===\s*'string'/.test(idx),
+  /const rawScope\s*=\s*typeof entry\?\.scope\s*===\s*'string'/.test(idx),
   '没找到读取 entry.scope 的逻辑',
+)
+check(
+  'resolveProjectKey 对 scope 做保留值避让（__global__ → __GLOBAL__）',
+  idx.includes('const scope = avoidReservedScope(rawScope)'),
+  '没有调用 avoidReservedScope',
 )
 check(
   'resolveProjectKey 返回体含 scope',

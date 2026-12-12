@@ -459,6 +459,21 @@ export function openMemoryDb(DatabaseSync, dbPath) {
   // NORMAL：进程崩溃不丢数据（WAL 重放），只有断电可能丢最近几秒
   db.exec('PRAGMA synchronous = NORMAL;')
   db.exec('PRAGMA busy_timeout = 5000;')
+  // WAL 文件只增不减：autocheckpoint 是 PASSIVE 模式，把页写回主库但**不缩文件**。
+  // 而本插件从不在退出时 close（只有 rebindDbStore 会），所以 SQLite 那条
+  // 「最后一个连接关闭时 checkpoint 并删 WAL」永远不执行 —— 文件会永久停在
+  // 历史峰值。2026-12-11 实测真实库：37,957,592 字节里只有 686 帧有效
+  // （2.68 MB），其余 8,527 帧是上一代废弃帧（33.50 MB），纯占磁盘。
+  //
+  // journal_size_limit 让 SQLite 在**后续 checkpoint 完成后**把文件截到上限内。
+  // ⚠️ 两个实测细节（别被表面现象误导）：
+  //   ① 它是**延迟回收**，不是提交即缩：大事务提交那一刻仍是峰值，
+  //      要等下一次 autocheckpoint 才截回来。
+  //   ② 小事务下 WAL 本来就被 autocheckpoint 稳定在 1000 页，设不设都一样；
+  //      它的价值在于**大事务把峰值顶高之后**还能收回去。
+  // 4 MB ≈ 默认 autocheckpoint 阈值（1000 页 × 4 KB），设成同量级即可。
+  // 回归：_dbpreview/selfcheck-wal-size-limit.mjs（含反向验证）。
+  db.exec('PRAGMA journal_size_limit = 4194304;')
 
   const current = db.prepare('PRAGMA user_version').get().user_version ?? 0
   if (current > SCHEMA_VERSION) {

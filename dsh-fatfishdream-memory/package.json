@@ -4,7 +4,7 @@
   "type": "module",
   "description": "DeepSeek Harness 记忆插件（大肥鱼的梦）：零工具长期记忆，结论注入 + HTTP 写入 + 原文归档。",
   "engines": {
-    "dsh": ">=0.2.2-rc.3"
+    "dsh": ">=0.3.0-rc.0"
   },
   "exports": {
     ".": "./index.js",

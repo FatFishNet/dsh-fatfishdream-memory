@@ -16,8 +16,8 @@
 
 ```
 <记忆根目录>/_scope-delete-backups/
-├── 20261212-032157-FH6RareCarShop-main-4c89.db   ← 一次删除对应一个 .db
-├── 20261212-035631-desktop-02d3.db
+├── <时间戳>-<scope>-<4位hex>.db                     ← 一次删除对应一个 .db
+├── <时间戳>-<scope>-<4位hex>.db
 └── manifest.jsonl                                ← 台账：哪次删了什么
 ```
 
@@ -34,7 +34,7 @@
 ```json
 {"ts":"2026-12-11T19:56:32.418Z","scope":"desktop",
  "deleted":{"rules":0,"logs":4,"archive":0},"total":4,
- "backup":"D:\\dsh-fatfishdream-memory\\_scope-delete-backups\\20261212-035631-desktop-02d3.db",
+ "backup":"<记忆根>\\_scope-delete-backups\\<时间戳>-<scope>-<4位hex>.db",
  "vacuum":{"ok":true,"before":40755200,"after":40763392},"hookError":null}
 ```
 
@@ -87,9 +87,9 @@ Windows 路径示例：
 
 ```powershell
 node _dbpreview/tool-restore-scope.mjs `
-  --backup "D:\dsh-fatfishdream-memory\_scope-delete-backups\20261212-035631-desktop-02d3.db" `
+  --backup "<记忆根>\_scope-delete-backups\<时间戳>-<scope>-<4位hex>.db" `
   --scope desktop `
-  --db "D:\dsh-fatfishdream-memory\memory.db"
+  --db "<记忆根>\memory.db"
 ```
 
 **参数**：
@@ -98,7 +98,7 @@ node _dbpreview/tool-restore-scope.mjs `
 |---|---|---|
 | `--backup <路径>` | ✅ | `_scope-delete-backups/` 里挑一个 `.db` |
 | `--scope <名字>` | ✅ | 要恢复的工作区名（**区分大小写**） |
-| `--db <路径>` | ❌ | 目标库，默认 `D:\dsh-fatfishdream-memory\memory.db` |
+| `--db <路径>` | ❌ | 目标库；未指定时用运行时探测的记忆根（含系统盘回退），如 `<记忆根>\memory.db` |
 | `--apply` | ❌ | **不加就是 dry-run**，只报数字不写 |
 | `--json` | ❌ | 输出机器可读的 JSON（给脚本/自动化用） |
 

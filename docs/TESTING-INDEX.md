@@ -5,11 +5,11 @@
 > 说明列取自各脚本**源码头部第一行注释**，跟着脚本走、不会另存漂移。
 > 想要「每条脚本完整讲什么、补过哪些盲区」的手工精编说明 → 见 [`TESTING.md`](TESTING.md)。
 
-**当前脚本数：107**
+**当前脚本数：117**
 
 | 脚本 | 种类 | 首行说明 |
 |---|---|---|
-| `verify-eol` | 校验/回归 | 回归守卫：**工作区行尾必须是 LF**，且 git 不许把它转成 CRLF。 |
+| `verify-eol` | 校验/回归 | 回归守卫：**工作区行尾必须是 LF**（git 不许转成 CRLF）；**仓库里的 `.ps1` 必须带 UTF-8 BOM**。 |
 | `verify-agents-size` | 校验/回归 | 回归守卫：`AGENTS.md` 的体积预算。 |
 | `verify-functions` | 校验/回归 | 断言式核对：地图里每个 L#### 引用必须指向预期的代码内容。 |
 | `selfcheck-arrow-detection` | 校验/回归 | 回归：`verify-functions` 的箭头函数检测（2026-11-29 补的第二个盲区）。 |
@@ -27,6 +27,7 @@
 | `selfcheck-paging` | 校验/回归 | 端到端自检：流水页分页（每页 30，可翻最近 100）。 |
 | `selfcheck-marker-hardened` | 校验/回归 | 验证加固后的标记正则。 |
 | `selfcheck-dom-strip` | 校验/回归 | 纯逻辑单测：验证剥离正则的行为。 |
+| `selfcheck-eraser-backtrack` | 校验/回归 | 性能守卫：MEM_STRIP_RE 的 O(n²) 回溯修复（2026-12-14 C1，批 4）。 |
 | `selfcheck-scrubber-loop` | 校验/回归 | 擦除器调度策略自检（第五代：静止窗口）。 |
 | `selfcheck-collapse-guard` | 校验/回归 | 回归测试：`isSafeToCollapse` 的判据是否真的能挡住「隐藏在滚动容器里」。 |
 | `selfcheck-ts-sort` | 校验/回归 | 回归测试：流水排序。 |
@@ -45,6 +46,7 @@
 | `selfcheck-archive` | 校验/回归 | v4 原文归档（archive）自检 —— 两层：存储层 + HTTP。 |
 | `selfcheck-breakdown` | 校验/回归 | v5 库体积分层自检（`/api/dsh-memory/stats-breakdown`）。 |
 | `selfcheck-dir-name` | 校验/回归 | 验证「新用户安装」会得到 dsh-fatfishdream-memory 这个目录名。 |
+| `selfcheck-root-drive-filter` | 校验/回归 | 回归：非系统盘候选必须排除「0 字节可用的只读盘（光驱）」（2026-12-13 修）。 |
 | `verify-no-self-trigger` | 校验/回归 | 终极验证：把 usageLines 实际渲染出的文本，用真实标记正则跑一遍。 |
 | `verify-final` | 校验/回归 | 最终核对：空 topic 是否清零、残留分类是否已消除 |
 | `verify-doc-links` | 校验/回归 | 核对文档里引用的文件路径是否真实存在 —— 防止开源后断链。 |
@@ -95,6 +97,8 @@
 | `selfcheck-query-nul` | 校验/回归 | 回归测试：检索词里的控制字符（2026-11-19 实测复现的 500）。 |
 | `selfcheck-write-miss-crosscheck` | 校验/回归 | 回归测试：流水漏记的**判据本身**（2026-11-20 实测复现）。 |
 | `selfcheck-workspace-script-sync` | 校验/回归 | 回归测试：工作区脚本 `log.ps1` 的自愈与版本同步（2026-11-20 补）。 |
+| `selfcheck-script-integrity` | 校验/回归 | 回归：`log.ps1` 的完整性级别（IL）必须被抬到 Medium（2026-12-13 补）。 |
+| `selfcheck-e2e-integrity` | 校验/回归 | 一次性端到端验证（2026-12-13）：真实的 `ensureWorkspaceScripts()` 是否真的 |
 | `selfcheck-heartbeat-parse-replace` | 校验/回归 | 回归测试：收尾语解析器与文件替换的**行为**（2026-11-20 补）。 |
 | `selfcheck-schema-assert-pointer` | 校验/回归 | 回归测试：`assertSupportedSchema` 与 `pointerPath`（2026-11-20 补）。 |
 | `selfcheck-show-inactive-wire` | 校验/回归 | 回归测试：「显示已停用」开关的**前后端接线**（2026-11-20 用户实报）。 |
@@ -115,4 +119,10 @@
 | `faultinject-restore-scope` | 故障注入 | 故障注入：确认 `selfcheck-restore-scope.mjs` 的断言真的会红（2026-12-12）。 |
 | `verify-hard-constraints` | 校验/回归 | 回归守卫：硬约束 #1–#5 的**程序化静态校验**（批 4，2026-12-13）。 |
 | `faultinject-hard-constraints` | 故障注入 | 故障注入：确认 `verify-hard-constraints.mjs` 的五条判据**真的会红**（批 4，2026-12-13）。 |
+| `selfcheck-emotion-updatetext` | 校验/回归 | 回归：updateText 对 emotion 表可写（A1，2026-12-13 新增）。 |
+| `selfcheck-fts-safe-delete` | 校验/回归 | 回归：purgeByStatus / hardDeleteOne 复用 removeFtsRowSafe（A2，2026-12-14 新增）。 |
+| `selfcheck-heartbeat-readcached` | 校验/回归 | C3：`readHeartbeat` 必须走 `readCached`（mtime+size 双校验缓存），不许裸 `readFileSync`（批 3 / C3，2026-12-14 新增）。 |
+| `selfcheck-c6-steerguard-cleanup` | 校验/回归 | C6：fatfishSteerGuard 会话键必须在 turn/end 清理（批 4 / C6，2026-12-14 新增）。 |
+| `selfcheck-route-hardening` | 校验/回归 | 2026-12-15 三项修复的**行为级**回归：policy 重建判据 / 删除令牌顺序 / UNC 拒收。 |
+| `faultinject-route-hardening` | 故障注入 | 故障注入：确认 `selfcheck-route-hardening.mjs` 的三段行为断言真的会变红（2026-12-15）。 |
 | `scripts-list` | 校验/回归 | 脚本索引生成器 / 新鲜度检查（批 5 精简版，2026-12-13）。 |

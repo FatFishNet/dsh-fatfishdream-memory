@@ -3,6 +3,9 @@
 谢谢你看这个项目。它本来是为个人使用写的，欢迎 issue 与 PR，
 但请先读完下面几行 —— 这里有几条**不是风格偏好，是真踩过坑**的规矩。
 
+先读两份：[`README.md`](README.md)（项目是什么、怎么装）与
+[`AGENTS.md`](AGENTS.md)（工程约定全集，21 条硬约束都在那里）。
+
 ---
 
 ## 提 Issue
@@ -20,7 +23,7 @@
 启动是否正常看有没有这一行：
 
 ```
-[health-check-verdict] 通过：10 项全部就位
+[health-check-verdict] 通过：11 项全部就位
 ```
 
 缺哪项它会直接点名，比「记忆不好用了」有用得多。
@@ -87,7 +90,7 @@ foreach ($s in 'verify-functions','verify-map','verify-map-content','verify-map-
 
 > **「不需要 DSH」的判定是实测的，不是看代码里有没有 `DSH_BASE` 猜的**（2026-11-15）：
 > 清空 `DSH_BASE` / `DSH_WEB_URL` 后把当前清单里的脚本全跑一遍，只有 3 个失败 ——
-> `selfcheck-e2e-memory`、`selfcheck-entry-by-id`、`selfcheck-paging`。
+> `tool-e2e-memory`（2026-12-14 D3 由 selfcheck-e2e-memory 改名）、`selfcheck-entry-by-id`、`selfcheck-paging`。
 > 另外 4 个虽然会读环境变量，但缺环境时**自动跳过 HTTP 段并以 0 退出**：
 > `selfcheck-archive`（存储层 36 项照跑）、`selfcheck-breakdown`（存储层 18 项）、
 > `verify-injection-consistency`、`selfcheck-log-alive`。所以**硬依赖只有那 3 个**。

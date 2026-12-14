@@ -35,10 +35,24 @@
  *
  * 本段的关键手法：**同一个谓词函数**，第 2/3/4 段喂真源码、第 5 段喂变异源码，
  * 期望结果相反。谓词只有一个，所以不存在「两套逻辑互相掩护」。
+ *
+ * ## 批 2 扩展（2026-12-14，B2：/entry/upgrade-global 入列）
+ *
+ * upgrade-global 两条准入标准全中（不可逆：全局无降级；改归属：影响所有项目注入）
+ * 却一直不在清单里 —— 任何同源页面都能直接调它把项目规则升成全局。本次扩展：
+ *   · 第 1/2 段：upgrade-global 的入列断言 + 闸门对它真的开火（缺头拒 / 带头放）；
+ *   · 第 4 段：调用点走 post()（意图头的统一入口）+ 两端路径一致 + GUI 二次确认；
+ *   · 第 5 段：5.7/5.8/5.9 三个变异的谓词级反证；
+ *   · 第 6 段：磁盘级注入（照 selfcheck-backfill-hidden-bugs.mjs ⑨ 段的批 1 先例）——
+ *     仓库两文件拷到系统临时目录、变异副本后用本脚本自己对副本树重跑，
+ *     基线必须 exit=0、注入后必须 exit=1；仓库文件从头到尾不为验证而改。
  */
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+
+import { runCaptured } from './lib-spawn-capture.mjs'
 
 let pass = 0
 let fail = 0
@@ -53,11 +67,21 @@ function check(label, ok, detail = '') {
 }
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
-const REPO = path.resolve(HERE, '..')
+// 子进程模式（第 6 段）：父进程把「变异后的仓库副本树」放进系统临时目录，
+// 用本环境变量把仓库根指过去，让第 1-5 段的全部断言打在副本上。
+// 子进程不跑第 6 段（防无限递归）；不设该变量 = 正常模式，读真实仓库。
+const OVERRIDE_ROOT = process.env.DSH_DANGER_ROUTES_TEST_ROOT || ''
+const CHILD_MODE = OVERRIDE_ROOT !== ''
+const REPO = CHILD_MODE ? path.resolve(OVERRIDE_ROOT) : path.resolve(HERE, '..')
 const INDEX_PATH = path.join(REPO, 'dsh-fatfishdream-memory/index.js')
 const CLIENT_PATH = path.join(REPO, 'dsh-fatfishdream-memory/client.js')
+// B2 第 ④ 件（2026-12-14）：两份 README 的危险路由行都要同步（根 + 包内）。
+const ROOT_README_PATH = path.join(REPO, 'README.md')
+const PKG_README_PATH = path.join(REPO, 'dsh-fatfishdream-memory/README.md')
 const INDEX = fs.readFileSync(INDEX_PATH, 'utf8')
 const CLIENT = fs.readFileSync(CLIENT_PATH, 'utf8')
+const ROOT_README = fs.readFileSync(ROOT_README_PATH, 'utf8')
+const PKG_README = fs.readFileSync(PKG_README_PATH, 'utf8')
 
 /** 转义成正则字面量（断言里要拿路由路径去源码里找注册点） */
 const reEsc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -143,7 +167,7 @@ function stripComments(src) {
 }
 
 // ============================================================
-// 三个「被测谓词」：断言与第 5 段的反向验证共用**同一个函数**
+// 五个「被测谓词」：断言与第 5/6 段的反向验证共用**同一个函数**
 //
 // ⚠️ 这是本脚本最重要的结构约束。若反向验证里重新写一份等价逻辑，
 // 它证明的只是「我新写的那份会红」，而不是「第 2/3/4 段那条断言会红」。
@@ -201,6 +225,76 @@ function intentHeaderInPost(src) {
   return m ? m[1] : null
 }
 
+/**
+ * client.js 的 upgrade 调用是否走 post()（意图头 2026-12-04 起统一在 post() 里带）。
+ *
+ * 「B2 不需要在调用点重复加头」的依据就是这条链：调用点走 post()（本谓词）
+ * + post() 带正确的头（intentHeaderInPost）。两条缺一 = upgrade 的意图头断了：
+ * 后端 403，GUI 自己被闸门拦住。所以绕开 post() 直接 fetch 必须能被抓到。
+ *
+ * @param {string} src client.js 源码
+ * @returns {boolean}
+ */
+function upgradeCallUsesPost(src) {
+  const fn = extractFn(src, /const upgrade = async \(\) => \{/)
+  if (fn === null) return false
+  return /post\(\s*API_UPGRADE\b/.test(fn) && !/\bfetch\(/.test(fn)
+}
+
+/**
+ * 升级为全局的按钮是否带「按钮自身二次态」确认（照 confirmingDelete 模式），
+ * 且确认文案说清两条伤害：影响所有项目注入 + 不可逆。
+ *
+ * 只对 EntryRow 的函数体做判断（先抽函数再剥注释 —— 不对整文件剥，避开
+ * stripComments「不认正则字面量里的 //」的已知边界）。四个条件刻意都绑在
+ * 真实代码结构上：删状态、把 onClick 改回一键直发、删确认文案、文案里删掉
+ * 伤害说明 —— 任何一条被人改回去，这里都变 false。
+ *
+ * @param {string} src client.js 源码
+ * @returns {boolean}
+ */
+function upgradeConfirmArmed(src) {
+  // ⚠️ 锚点必须以**函数体的开括号**结尾：extractFn 从匹配末尾的 `{` 开始配对。
+  //    第一版写成 /function EntryRow\(/ —— 它后面第一个 `{` 是**参数解构**，
+  //    抽出来的是 `function EntryRow({ ... })` 空壳，谓词恒 false，
+  //    第 4 段在真代码上就红了（基线自证抓到），变异 5.9 也跟着假绿。
+  const fn = extractFn(src, /function EntryRow\(\{[^}]*\}\) \{/)
+  if (fn === null) return false
+  const text = stripComments(fn)
+  const hasState = /const \[confirmingUpgrade, setConfirmingUpgrade\] = React\.useState\(false\)/.test(text)
+  const hasArm = /if \(!confirmingUpgrade\) \{[\s\S]{0,200}?setConfirmingUpgrade\(true\)/.test(text)
+  const fires = /void upgrade\(\)/.test(text)
+  const m = text.match(/confirmingUpgrade\s*\?\s*'([^']*)'\s*:\s*'升级为全局规则'/)
+  return (
+    hasState &&
+    hasArm &&
+    fires &&
+    m !== null &&
+    m[1].includes('影响所有项目') &&
+    m[1].includes('不可逆')
+  )
+}
+
+/**
+ * README 的危险路由行是否已把 upgrade-global 补进清单（B2 第 ④ 件，2026-12-14）。
+ *
+ * 工单教训：上一轮只改了根 README 的表格行，包内 README（随 npm 分发的那份，
+ * 硬约束 19）L398 的同一张表漏改，且当时没有任何断言守着 → lead 复核才发现。
+ * 判据：取「以 | 开头且含『不可逆操作』」的表格行，要求**恰好 1 行**且该行同时含
+ * `/entry/upgrade-global` 与 `x-dsh-memory-intent`。行数不是 1 也判 false ——
+ * 将来再加同类表格行时这里显式红，而不是静默测错行。
+ *
+ * @param {string} readmeSrc README 全文
+ * @returns {boolean}
+ */
+function dangerRowHasUpgrade(readmeSrc) {
+  const rows = readmeSrc
+    .split('\n')
+    .filter((l) => l.trimStart().startsWith('|') && l.includes('不可逆操作'))
+  if (rows.length !== 1) return false
+  return rows[0].includes('/entry/upgrade-global') && rows[0].includes('x-dsh-memory-intent')
+}
+
 // ---- 抽三块源码（DANGER_ROUTES 字面量 / 头常量 / 校验函数）----
 const srcRoutes = INDEX.match(/const DANGER_ROUTES = new Set\(\[[\s\S]*?\]\)/)
 const srcHeader = INDEX.match(/const DANGER_HEADER = '[^']*'/)
@@ -241,6 +335,9 @@ const { check: checkDangerIntent, routes: DANGER_ROUTES } = api
 
 /** 造一个最小 req（被测函数只读 req.headers） */
 const req = (headers) => ({ headers })
+
+/** B2 新入列的危险路由（2026-12-14）：升级为全局规则，不可逆且影响所有项目注入 */
+const UPGRADE_PATH = '/api/dsh-memory/entry/upgrade-global'
 
 // ============================================================
 console.log('\n=== 1. 纯函数层：checkDangerIntent 的判定 ===\n')
@@ -299,12 +396,29 @@ console.log('\n=== 1. 纯函数层：checkDangerIntent 的判定 ===\n')
   check('req 没有 headers → 拒绝而不是抛异常', r10.ok === false, JSON.stringify(r10))
   const r11 = checkDangerIntent({}, LOG)
   check('req 没有 headers + 非危险路由 → 放行', r11.ok === true, JSON.stringify(r11))
+
+  // ⑧ ★ 2026-12-14（B2）：upgrade-global 入列后，闸门必须真的为它开火。
+  //    只断言「清单里有它」不够 —— path 手滑拼错一个字，清单断言照样绿
+  //    （闸门挂在一个不存在的 path 上）。所以用真实 path 双向打一遍闸门。
+  const ru = checkDangerIntent(req({}), UPGRADE_PATH)
+  check(
+    '★ upgrade-global 缺头 → 拒绝（闸门真的管到这条路由）',
+    ru.ok === false && ru.reason === 'missing-intent-header' && ru.status === 403,
+    JSON.stringify(ru),
+  )
+  const ruOk = checkDangerIntent(req({ 'x-dsh-memory-intent': '1' }), UPGRADE_PATH)
+  check(
+    '★ upgrade-global 带正确头 → 放行（GUI 真实形态）',
+    ruOk.ok === true,
+    JSON.stringify(ruOk),
+  )
 }
 
 // ============================================================
 console.log('\n=== 2. DANGER_ROUTES 清单本身 ===\n')
 {
-  // 这 6 条都是**不可逆**操作：物理删、搬目录、改归属、删单条、重写整库。
+  // 这 7 条都是**不可逆**操作：物理删、搬目录、改归属、删单条、重写整库、
+  // 项目规则升全局（2026-12-14 B2 补入列）。
   // 少一条 = 那个操作没有闸门；写错一个字 = 闸门挂在一个不存在的 path 上，
   // 看着有保护，实际一次都不会触发（「恒真/恒假分支」的另一种形态）。
   const MUST = [
@@ -314,6 +428,9 @@ console.log('\n=== 2. DANGER_ROUTES 清单本身 ===\n')
     '/api/dsh-memory/scope/rename',
     '/api/dsh-memory/entry/delete',
     '/api/dsh-memory/vacuum',
+    // ★ 2026-12-14（B2）：此前漏网 —— 两条准入标准全中（不可逆 + 改归属）却不在列，
+    //   任何同源页面都能直接调它把项目规则升成全局（影响所有项目的注入）。
+    '/api/dsh-memory/entry/upgrade-global',
   ]
   for (const p of MUST) {
     check(`清单含 ${p}`, DANGER_ROUTES.has(p), `当前清单：${[...DANGER_ROUTES].join(', ')}`)
@@ -447,6 +564,47 @@ console.log('\n=== 4. client.js 侧：post() 有没有带上这个头 ===\n')
       `服务端认 ${JSON.stringify(api.header)}`,
     )
   }
+
+  // ★ 2026-12-14（B2）：upgrade-global 的调用点。
+  // 意图头统一在 post() 里带（2026-12-04 的结构决定：post() 是 GUI 所有写操作的
+  // 唯一入口，「加在这里，新增的危险路由不会漏」）。所以这条防线的断言链 =
+  // 调用点走 post()（下一条）+ post() 带正确的头（上面那条）；调用点绕开 post()
+  // 直接 fetch = 丢头 = 后端 403，GUI 自己被闸门拦住。
+  check(
+    '★ upgrade 调用点走 post()（绕开 = 丢意图头 → 后端 403）',
+    upgradeCallUsesPost(CLIENT),
+    'upgrade() 没走 post()，或绕开它直接 fetch',
+  )
+
+  // 两端路径一致性：client.js 发的 path 必须和服务端清单里的是同一个字 ——
+  // 一边改名另一边没改 = 闸门挂在错误的 path 上，带什么头都救不回来。
+  check(
+    'client.js 的 API_UPGRADE 与清单路径一致（防两端漂移）',
+    CLIENT.includes(`const API_UPGRADE = '${UPGRADE_PATH}'`) && DANGER_ROUTES.has(UPGRADE_PATH),
+    '两端路径对不上 —— 闸门挡的是 GUI 自己，或谁都不挡',
+  )
+
+  // ★ GUI 确认：升级按钮必须是「按钮自身二次态」确认（照 confirmingDelete 模式），
+  //   且文案说清两条伤害。意图头闸门挡跨站，二次确认挡同源误点 —— 两层各管各的。
+  check(
+    '★★ 升级按钮带二次确认 + 文案说清「影响所有项目且不可逆」',
+    upgradeConfirmArmed(CLIENT),
+    '按钮被改回一键直发，或确认文案丢了伤害说明',
+  )
+
+  // ★ 2026-12-14（B2 补）：README 危险路由行（工单第 ④ 件）。两份都要落盘：
+  //   根 README（仓库主页）+ 包内 README（随 npm 分发，硬约束 19）。漏改任何一份
+  //   = 用户看到的危险清单少了 upgrade-global，而没人抓得住 —— 本次就是教训。
+  check(
+    '★★ 根 README 危险路由行含 /entry/upgrade-global 与 x-dsh-memory-intent',
+    dangerRowHasUpgrade(ROOT_README),
+    '表格行没补 upgrade-global，或「不可逆操作」表格行数 ≠ 1',
+  )
+  check(
+    '★★ 包内 README 危险路由行含 /entry/upgrade-global 与 x-dsh-memory-intent',
+    dangerRowHasUpgrade(PKG_README),
+    '表格行没补 upgrade-global，或「不可逆操作」表格行数 ≠ 1',
+  )
 }
 
 // ============================================================
@@ -579,6 +737,54 @@ console.log('\n=== 5. 反向验证：把东西改坏，前面的断言必须会�
     )
   }
 
+  // —— 5.7（B2）从 DANGER_ROUTES 剥掉 upgrade-global（= 修复前）——
+  const strippedRoutes = srcRoutes[0].replace("      '/api/dsh-memory/entry/upgrade-global',\n", '')
+  check(
+    '变异 5.7 已生效（upgrade-global 从清单文本里剥掉）',
+    strippedRoutes !== srcRoutes[0] && !strippedRoutes.includes("'/api/dsh-memory/entry/upgrade-global'"),
+    '锚点没匹配上 —— 清单结构变了，本段失效',
+  )
+  if (strippedRoutes !== srcRoutes[0]) {
+    const mut = makeFactory(strippedRoutes)
+    // ① 变异版自证：清单里真的没有它了
+    check('变异 5.7 后清单真的不含 upgrade-global（变异版自证）', !mut.routes.has(UPGRADE_PATH))
+    // ② 后果如实发生：缺头请求被放行 —— 这就是修复前的洞
+    const r = mut.check(req({}), UPGRADE_PATH)
+    check(
+      '★ 变异 5.7 后 upgrade-global 缺头被放行（证明第 1/2 段断言有效）',
+      r.ok === true,
+      `期望放行（洞重现），实际 ${JSON.stringify(r)}`,
+    )
+  }
+
+  // —— 5.8（B2）调用点绕开 post()（丢意图头的另一种形态）——
+  //     与 5.5 的分工：5.5 是「post() 不带头」（所有写操作一起断），
+  //     5.8 是「这一处调用绕开 post()」—— 只有 upgradeCallUsesPost 能抓到。
+  const bypassPost = CLIENT.replace(
+    'const r = await post(API_UPGRADE, { id: item.id })',
+    "const r = await fetch(API_UPGRADE, { method: 'POST', body: JSON.stringify({ id: item.id }) }) // ← 变异：绕开 post()",
+  )
+  check(
+    '变异 5.8 已生效（upgrade 的调用点不再走 post()）',
+    bypassPost !== CLIENT && !upgradeCallUsesPost(bypassPost),
+    '锚点没匹配上 —— client.js 结构变了，本段失效',
+  )
+
+  // —— 5.9（B2）升级按钮改回一键直发（GUI 二次确认消失）——
+  //     删状态 + 按钮文本退回一元，模拟「把确认整个拆掉」的回归。
+  const confirmGone = CLIENT.replace(
+    'const [confirmingUpgrade, setConfirmingUpgrade] = React.useState(false)\n',
+    '',
+  ).replace(
+    "confirmingUpgrade ? '影响所有项目且不可逆，确认升级？' : '升级为全局规则'",
+    "'升级为全局规则'",
+  )
+  check(
+    '变异 5.9 已生效（二次确认状态与确认文案被拆掉）',
+    confirmGone !== CLIENT && !upgradeConfirmArmed(confirmGone),
+    '锚点没匹配上 —— client.js 结构变了，本段失效',
+  )
+
   // —— 5.6 剥注释这件事本身也要自证 ——
   //     若 stripComments 是坏的（比如什么都不剥），第 3 段的「找字符串」就可能
   //     命中的是注释而不是代码。这里直接验它能把注释里的函数名剥掉。
@@ -598,6 +804,132 @@ console.log('\n=== 5. 反向验证：把东西改坏，前面的断言必须会�
     stripComments("const u = 'http://x'; const v = 1").includes('const v = 1'),
     '若把 // 之后的代码吃了，后续断言会静默失效',
   )
+}
+
+// ============================================================
+// 第 6 段（B2，2026-12-14）：磁盘级故障注入 —— 系统临时目录拷贝，整脚本对
+// 变异副本必须红；仓库文件从头到尾不为验证而改。
+//
+// 手法照 selfcheck-backfill-hidden-bugs.mjs ⑨ 段（2026-12-14 批 1 先例）：
+// 锚点唯一性自证 → 变异落盘到系统临时目录 → node --check 证副本结构有效
+// → 用本脚本自己对副本树重跑。与批 1 的差别：要证明的不是「某个谓词会翻」，
+// 而是**整套回归**在旧代码上真的会红（exit=1）。
+// 顺序纪律：基线先 exit=0 → 注入后 exit=1 → 红的必须是预期那条断言。
+// ============================================================
+if (!CHILD_MODE) {
+  console.log('\n=== 6. B2 磁盘级故障注入：系统临时目录拷贝，整脚本对变异副本必须红（不碰仓库文件） ===\n')
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'b2-danger-route-'))
+  try {
+    const projDir = path.join(tmpRoot, 'dsh-fatfishdream-memory')
+    fs.mkdirSync(projDir, { recursive: true })
+    const realIndex = fs.readFileSync(INDEX_PATH, 'utf8')
+    const realClient = fs.readFileSync(CLIENT_PATH, 'utf8')
+    const SELF = path.join(HERE, 'selfcheck-danger-routes.mjs')
+    // 副本树要带上 package.json（"type": "module"）—— 否则 node --check 会把
+    // .js 副本按 CJS 解析、import 语法直接报错，「红了」就成了假红
+    fs.copyFileSync(path.join(path.dirname(INDEX_PATH), 'package.json'), path.join(projDir, 'package.json'))
+    // 两份 README 也进副本树：第 4 段的 README 断言在子进程里同样要跑
+    // （基线 exit=0 的前提是子进程断言集与父进程完全一致，缺文件 = 假红）
+    fs.copyFileSync(path.join(REPO, 'README.md'), path.join(tmpRoot, 'README.md'))
+    fs.copyFileSync(path.join(path.dirname(INDEX_PATH), 'README.md'), path.join(projDir, 'README.md'))
+
+    /** 把一份 index/client 文本写进副本树，用本脚本自己对它重跑一遍 */
+    const runChildOn = (indexText, clientText) => {
+      fs.writeFileSync(path.join(projDir, 'index.js'), indexText, 'utf8')
+      fs.writeFileSync(path.join(projDir, 'client.js'), clientText, 'utf8')
+      return runCaptured([SELF], {
+        cwd: REPO,
+        timeout: 120000,
+        env: { ...process.env, DSH_DANGER_ROUTES_TEST_ROOT: tmpRoot },
+      })
+    }
+
+    // —— 基线：未变异的完整副本，整脚本必须 exit=0 ——
+    // 基线不是 0 = harness 自己是坏的，后面所有「红了」都无效
+    const base = runChildOn(realIndex, realClient)
+    check(
+      '基线：未变异副本上整脚本 exit=0（harness 自证）',
+      base.status === 0,
+      base.status === null
+        ? 'node 没跑起来（status=null）'
+        : `exit=${base.status}；失败行：${String(base.stdout ?? '').split('\n').filter((l) => l.includes('❌')).slice(0, 3).join(' | ').slice(0, 220)}`,
+    )
+
+    if (base.status === 0) {
+      const MUTANTS = [
+        {
+          label: 'M1 从 DANGER_ROUTES 剥掉 upgrade-global（= 修复前）',
+          file: 'index',
+          edits: [{ from: "      '/api/dsh-memory/entry/upgrade-global',\n", to: '' }],
+          expectRed: '清单含 /api/dsh-memory/entry/upgrade-global',
+        },
+        {
+          label: 'M2 从 client.js 的 post() 剥掉意图头',
+          file: 'client',
+          edits: [{ from: "          'x-dsh-memory-intent': '1',\n", to: '' }],
+          expectRed: 'post() 带上了 x-dsh-memory-intent 头',
+        },
+        {
+          label: 'M3 升级按钮改回一键直发（GUI 二次确认消失）',
+          file: 'client',
+          edits: [
+            { from: 'const [confirmingUpgrade, setConfirmingUpgrade] = React.useState(false)\n', to: '' },
+            {
+              from: "confirmingUpgrade ? '影响所有项目且不可逆，确认升级？' : '升级为全局规则'",
+              to: "'升级为全局规则'",
+            },
+          ],
+          expectRed: '升级按钮带二次确认',
+        },
+      ]
+      for (const mu of MUTANTS) {
+        const original = mu.file === 'index' ? realIndex : realClient
+        let mutated = original
+        let anchorsOk = true
+        for (const ed of mu.edits) {
+          // 锚点不唯一 = 源码漂移，注入无效 —— 记失败并跳过，绝不硬注入
+          const n = mutated.split(ed.from).length - 1
+          check(`${mu.label}：变异锚点唯一`, n === 1, `实际匹配 ${n} 处`)
+          if (n !== 1) {
+            anchorsOk = false
+            break
+          }
+          mutated = mutated.replace(ed.from, ed.to)
+        }
+        if (!anchorsOk) continue
+        check(`${mu.label}：变异真的改到了源码`, mutated !== original, '')
+        // 落盘到系统临时目录（本脚本从头到尾不写仓库里的 index.js / client.js）
+        const mutPath = path.join(projDir, mu.file === 'index' ? 'index.js' : 'client.js')
+        fs.writeFileSync(mutPath, mutated, 'utf8')
+        // 变异副本必须整体语法有效（锚点打坏结构 = 注入无效，必须红出来，不许静默）
+        const chk = runCaptured(['--check', mutPath], { cwd: tmpRoot, timeout: 60000 })
+        check(
+          `${mu.label}：变异副本 node --check 通过`,
+          chk.status === 0,
+          chk.status === null ? 'node 没跑起来（status=null）' : `${chk.stdout}${chk.stderr}`.split('\n')[0].slice(0, 160),
+        )
+        const r = runChildOn(mu.file === 'index' ? mutated : realIndex, mu.file === 'client' ? mutated : realClient)
+        check(
+          `${mu.label}：整脚本对变异副本真的红（exit=1）`,
+          r.status === 1,
+          r.status === null
+            ? 'node 没跑起来（status=null）—— 注入未验证，不算抓到'
+            : `exit=${r.status}；尾部输出：${String(r.stdout ?? '').split('\n').filter(Boolean).slice(-2).join(' | ').slice(0, 200)}`,
+        )
+        // 红的必须是**预期那条断言**，不是别的环节崩了
+        const out = `${String(r.stdout ?? '')}${String(r.stderr ?? '')}`
+        check(
+          `${mu.label}：红的是预期断言（${mu.expectRed}）`,
+          out.includes(mu.expectRed),
+          '失败清单里没找到预期断言',
+        )
+      }
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true })
+  }
+} else {
+  console.log('  （子进程模式：第 6 段跳过，防止无限递归）')
 }
 
 // ============================================================

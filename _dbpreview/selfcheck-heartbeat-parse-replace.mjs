@@ -93,14 +93,14 @@ const parseHeartbeatFromPolicy = new Function(
 
 {
   // 真实 policy.md 的新句式（从 buildHeartbeatLine 反向构造）
-  const sample = `## 给模型的规则\n\n- 脚本执行成功**之后**，才允许在回复最后一行输出：大肥鱼是漂亮老婆！ 这句是**执行回执**，不是执行本身。\n\n## 简单用法\n`
+  const sample = `## 给模型的规则\n\n- 脚本执行成功**之后**，才允许在回复最后一行输出：示例收尾语！ 这句是**执行回执**，不是执行本身。\n\n## 简单用法\n`
   const r = parseHeartbeatFromPolicy(sample)
   check('新句式：found = true', r.found === true, JSON.stringify(r.found))
   check('新句式：解出句子且**保留句末标点**',
-    r.value === '大肥鱼是漂亮老婆！', JSON.stringify(r.value))
+    r.value === '示例收尾语！', JSON.stringify(r.value))
   // 保留标点是刻意的：isHeartbeatLast 用 endsWith 判末行，去掉「！」会恒 false
   check('新句式：解析结果能被正文 endsWith 匹配',
-    '正文\n\n大肥鱼是漂亮老婆！'.endsWith(r.value), '去掉标点会让末行判定失效')
+    '正文\n\n示例收尾语！'.endsWith(r.value), '去掉标点会让末行判定失效')
 }
 
 console.log('\n=== A② 旧句式（模板尚未迁移的老用户）===\n')
@@ -117,7 +117,7 @@ console.log('\n=== A③ 行在、但截不出句子（必须 found=true 且 valu
 {
   // 这是最关键的一条：它区分「用户清空了收尾语」与「格式坏了」。
   // 旧实现两者都返回 ''，于是 format 坏了整整一天无人知道。
-  const noColon = `- 脚本执行成功之后才允许在回复最后一行输出大肥鱼是漂亮老婆\n`
+  const noColon = `- 脚本执行成功之后才允许在回复最后一行输出示例收尾语\n`
   const r1 = parseHeartbeatFromPolicy(noColon)
   check('缺冒号：found = true 但 value 为空', r1.found === true && r1.value === '',
     JSON.stringify(r1))
@@ -141,7 +141,7 @@ console.log('\n=== A④ 与写入端互为逆运算 ===\n')
     `${extractFn('buildHeartbeatLine')}\nreturn buildHeartbeatLine`,
   )(HEARTBEAT_START, HEARTBEAT_END)
 
-  const sentences = ['大肥鱼是漂亮老婆！', '我是一条鱼。', '今天也要开心']
+  const sentences = ['示例收尾语！', '我是一条鱼。', '今天也要开心']
   for (const s of sentences) {
     const line = buildHeartbeatLine(s)
     const back = parseHeartbeatFromPolicy(`## 给模型的规则\n${line}\n`)

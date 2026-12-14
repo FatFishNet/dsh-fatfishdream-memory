@@ -29,11 +29,17 @@
  * 4. 判据错位：变异想证明的是「不听 homedir」，而**落在哪个盘与判据无关** ——
  *    写成 `C:/fixed` 只是随手挑了个显眼的值。
  *
- * ## 判据（两道，缺一不可）
+ * ## 判据（① + ①-b 两道静态，② + ③ 两道例外纪律，缺一不可）
  *
  * **① 静态：`to:` 值里不许有盘符字面量。**
  * 允许动态值（`${MUT_SANDBOX}` 这种），因为它走 `os.tmpdir()`；
  * 只禁**写字面量**，那正是「随手挑个显眼路径」的形状。
+ *
+ * **①-b 静态：`to:` 值里也不许有**相对路径字面量**（`'./x'` / `'../x'`）。**
+ * 2026-12-14 E2 补：盘符判据抓不到 `'./fixed'` —— 但相对路径会按进程 cwd 解析，
+ * 变异期间 cwd 是**工作区**，等于把测试的注入值落进工作区（LLM 可随意改写的地盘）。
+ * 判据收窄在「引号后紧跟 `./` 或 `../`」的字面量形态：`'.dsh'` 这类点开头的
+ * **目录名**后面不是 `/`，不算相对路径，不许误报（守卫自带反向自证）。
  *
  * **② 例外必须自证「注入到这里不可能落盘」。**
  * 光有白名单等于「加一行注释就绕过」。所以每个例外都要指名它作用的脚本，
@@ -99,13 +105,20 @@ const files = fs
 // 只认行首（允许缩进）的 `to:`，这是变异表里唯一会注入生产源码的键。
 // `from:` 不用管：它是「要在源码里匹配到什么」，本身不产生路径。
 const DRIVE_LITERAL = /[A-Za-z]:[\\/]/
+// 相对路径字面量（2026-12-14 E2 补）：**引号后紧跟 `./` 或 `../`**（含 `.\\` 反斜杠写法）。
+// ⚠️ 判据刻意收窄在「引号开头」：`'.dsh'` 这种点开头的**目录名**后面不是 `/`，
+//    不会命中 —— 相对路径判据不许把合法目录名误报成路径。
+//    改前实测全仓 `to:` 行 0 处含 `./`，此判据对现状零误伤（见 ③ 的反向自证）。
+const REL_PATH_LITERAL = /(['"`])\.\.?[\\/]/
 const found = []
+const relFound = []
 for (const f of files) {
   const text = fs.readFileSync(path.join(DB, f), 'utf8')
   text.split(/\r?\n/).forEach((line, i) => {
     const m = line.match(/^\s*to:\s*(.+?)\s*$/)
     if (!m) return
     if (DRIVE_LITERAL.test(m[1])) found.push({ file: f, line: i + 1, value: m[1], raw: line.trim() })
+    if (REL_PATH_LITERAL.test(m[1])) relFound.push({ file: f, line: i + 1, value: m[1], raw: line.trim() })
   })
 }
 
@@ -127,6 +140,25 @@ check(
 )
 
 console.log(`\n  豁免 ${allowed.length} 处 / 违规 ${violations.length} 处`)
+
+// ---- ①-b 静态：相对路径字面量（2026-12-14 E2 补）----
+//  与 ① 同一套豁免纪律（ALLOWLIST 按 file + contains 匹配），
+//  现清单里没有相对路径例外 —— 哪天真需要加，也必须走「自证不落盘」那套。
+console.log('\n=== ①-b `to:` 值里不许有相对路径字面量（会落进进程 cwd = 工作区）===\n')
+console.log(`  命中 ${relFound.length} 处相对路径字面量`)
+const relAllowed = []
+const relViolations = []
+for (const hit of relFound) {
+  const entry = ALLOWLIST.find((a) => a.file === hit.file && hit.value.includes(a.contains))
+  if (entry) relAllowed.push({ ...hit, entry })
+  else relViolations.push(hit)
+}
+check(
+  '没有未豁免的相对路径字面量',
+  relViolations.length === 0,
+  relViolations.map((v) => `${v.file}:${v.line}  ${v.raw}`).join(' | '),
+)
+console.log(`\n  豁免 ${relAllowed.length} 处 / 违规 ${relViolations.length} 处`)
 
 // ---- ② 例外必须自证「注入到这里不可能落盘」 ----
 console.log('\n=== ② 每个例外都要证明：注入过去也落不了盘 ===\n')
@@ -203,6 +235,18 @@ console.log('\n=== ③ 自证：把 2026-12-12 那个真实写法喂进来，必
   const m2 = fixed.match(/^\s*to:\s*(.+?)\s*$/)
   const flagged2 = m2 !== null && DRIVE_LITERAL.test(m2[1])
   check('自证：改用 ${MUT_SANDBOX} 后不再被判违规（证明不会误报合法写法）', flagged2 === false)
+
+  // ①-b 的自证（2026-12-14 E2）：相对路径必须抓到；点开头的目录名必须放过。
+  // 没有这两条，①-b 与「判据不存在」在报告里长得一样（本项目的老病）。
+  const rel = 'to: "    return join(\'./fixed\', \'.dsh\', POINTER_BASENAME)"'
+  const m3 = rel.match(/^\s*to:\s*(.+?)\s*$/)
+  check('自证锚点能解析（相对路径）', m3 !== null)
+  const flagged3 = m3 !== null && REL_PATH_LITERAL.test(m3[1])
+  check('自证：`\'./fixed\'` 会被判为相对路径字面量（证明 ①-b 真的能红）', flagged3 === true)
+  const dirName = 'to: "    return join(MUT_SANDBOX, \'.dsh\', POINTER_BASENAME)"'
+  const m4 = dirName.match(/^\s*to:\s*(.+?)\s*$/)
+  const flagged4 = m4 !== null && REL_PATH_LITERAL.test(m4[1])
+  check('自证：点开头的目录名 `.dsh` 不算相对路径（证明 ①-b 不会误报）', flagged4 === false)
 
   // 例外清单本身不许是空的却假装通过
   check('自证：豁免清单非空且每条都带 script（空清单等于判据失效）',

@@ -15,10 +15,11 @@ DeepSeek Harness 记忆插件（`dsh-fatfishdream-memory`，显示名「大肥�
 | **要改 schema / 写迁移** | [`docs/维护手册.md`](docs/维护手册.md) §3.1 | 迁移顺序与 HMR 陷阱 |
 | **要判断「这条防线真的存在吗」** | [`docs/审查判据.md`](docs/审查判据.md) | 判据而非清单，28 KB |
 | **不知道某脚本查什么 / 有多少条** | [`docs/TESTING.md`](docs/TESTING.md) | 92 KB，脚本清单以 `run-all.mjs` 为准 |
+| **要查某个脚本登记没登记 / 想扫一眼每个脚本的一句话说明** | [`docs/TESTING-INDEX.md`](docs/TESTING-INDEX.md) | `scripts-list` 从 `SCRIPTS` 自动生成的索引，生成物别手改；查「查什么/判据」仍走上一行 |
 | **要知道某个坑的来历 / 为什么这么定** | [`docs/DECISIONS.md`](docs/DECISIONS.md) | 历史决策与事故经过 |
 | **要找还有什么没做** | [`docs/TODO.md`](docs/TODO.md) | 待办与已修清单 |
 | **要整理文档 / 判断文档该放哪** | [`docs/项目文档与Agent指令整理规范.md`](docs/项目文档与Agent指令整理规范.md) | 分层预算与执行流程 |
-| **要看减重 / 硬约束程序化 / 热路径的改造方案** | [`docs/方案-2026-12-12-文档减重与热路径优化.md`](docs/方案-2026-12-12-文档减重与热路径优化.md) | 方案 v1：各批判据与 `[实测]` 数字 |
+| **要去测试机上验插件 / 换 DSH 版本后回归** | [`docs/测试用例-0.3.0-rc.1.md`](docs/测试用例-0.3.0-rc.1.md) | 68 条用例 + 0.3.0 契约变更判据；**按宿主版本另存新文件，别覆盖** |
 | **犹豫时** | `Get-ChildItem docs\*.md` + 搜关键词 | 先搜再读，别猜 |
 
 > **这份表就是本次整理的全部价值**：把内容移出去不难，难的是让**下一个会话的自己
@@ -76,8 +77,9 @@ DeepSeek Harness 记忆插件（`dsh-fatfishdream-memory`，显示名「大肥�
 
 5. **不要用 `write` / `edit` / pwsh 直写 `memory.db`。**
    不是被拒绝，是**损坏数据库**。改记忆数据只能走 HTTP 路由或 GUI。
-   代码事实（`index.js` 的 `ensureLayout()`）：`if (!(await exists(paths.policy)))` ——
-   注意它只预建 `policy.md`，**`memory.db` 由 `openMemoryDb` 打开并管理，从不被整文件覆写**。
+   代码事实（`index.js` 的 `ensureLayout()`）：`await ensurePolicyFile()` ——
+   注意它只预建 `policy.md`（判据与模板写在 `ensurePolicyFile()` 里），
+   **`memory.db` 由 `openMemoryDb` 打开并管理，从不被整文件覆写**。
 
 6. **改结构性代码前先备份到 `back/`，命名 `<原名>.<YYYYMMDD-HHMMSS>.<描述词>`。**
    描述词必须写「当时在改什么」。`back/` 已被 gitignore，随便用。
@@ -176,12 +178,23 @@ DeepSeek Harness 记忆插件（`dsh-fatfishdream-memory`，显示名「大肥�
 
 标记语法与纪律（参数顺序 `topic`→`summary`→`keywords`、三条禁令、收尾 `-->` 单独一行、topic 14 类、**5 个捕获组**、只认 `mem-log`）见 [`docs/维护手册.md`](docs/维护手册.md) §2。改标记正则前先跑 `_dbpreview/test-marker-forms.mjs`。
 
+## 派生脚本 `log.ps1` 的三条硬前提
+
+`log.ps1` 由插件在**每个工作区**生成、是写记忆的**主通道**。它跑不起来 = 该工作区一条流水都写不进（硬约束 15）。
+
+1. **必须是 UTF-8 带 BOM。** Windows PowerShell 5.1 对无 BOM 的 `.ps1` 按 ANSI 解码，中文注释直接 `ParserError`。别用「无 BOM 另存」修它。
+2. **请求体必须发 UTF-8 字节**（`[System.Text.Encoding]::UTF8.GetBytes(...)`）。5.1 传字符串 body 会按 ANSI 编码，中文全变 `?`，中文 topic 还会被 400 拒收。
+3. **文件的完整性级别（IL）必须抬到 Medium。** DSH 沙箱给工作区目录打 `Low` 标签，其下新文件继承 `Low(I)`；**PS 5.1 在 `RemoteSigned` 下拒绝执行 Low IL 的任何未签名脚本**（PS 7 不检查 —— 这就是「本机能跑、测试机不能跑」的真相）。插件在 `ensureWorkspaceScripts()` 的**两条分支**都调 `promoteIntegrityLevel()`；重建会回落 Low，所以不能只在新建时抬。
+
+判据：报 `not digitally signed` 时先看 `icacls <文件>` 的 `Mandatory Label`，**不要**去改执行策略。
+细节与实测矩阵见 [`docs/踩坑清单.md`](docs/踩坑清单.md) / [`docs/踩坑详录.md`](docs/踩坑详录.md)。
+
 ## 已知行为与坑
 
 升级 DSH 后先看日志的 `health-check-verdict`：开头是「通过：N 项全部就位」还是
 「发现 N 项异常」—— **只看措辞，别看项数**（项数会随自检项增减）。
 
-40 条「不报错」类坑的**完整清单**见 [`docs/踩坑清单.md`](docs/踩坑清单.md)（判据一句）/
+43 条「不报错」类坑的**完整清单**见 [`docs/踩坑清单.md`](docs/踩坑清单.md)（判据一句）/
 [`docs/踩坑详录.md`](docs/踩坑详录.md)（完整案例），两份同序、标题一字不差；
 其余坑（中文检索 / contentless FTS / junction / 依赖面 / 日志路径）见
 [`docs/维护手册.md`](docs/维护手册.md) §3。

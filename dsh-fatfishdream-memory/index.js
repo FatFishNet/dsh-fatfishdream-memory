@@ -61,6 +61,7 @@ import {
 // `Authenticated Users: Modify` 收到「只有当前用户」。
 // 失败一律降级不抛出 —— 它是加固，不是启动前提，详见该模块头注。
 import { securePathPerms } from './dir-perms.mjs'
+import { promoteIntegrityLevel, readIntegrityLevel } from './dir-perms.mjs'
 
 /**
  * 插件自身的版本号（显示在 GUI 标题旁）。
@@ -277,7 +278,7 @@ function appendInjectSeq(text, seq) {
  * 风险。**将来若真的要再改名，必须先加旧名探测** —— 否则老用户的记忆会
  * 看着像凭空消失（插件会新建一个空库），这比目录名不直观严重得多。
  *
- * 本机的记忆库仍留在 `D:\FatFishDream-memory` 没动：
+ * 本机的记忆库仍留在 `<旧记忆根>` 没动：
  * 指针文件（~/.dsh/memory-root.json）优先级高于盘符探测，
  * 所以改常量不影响已有安装的实际位置。
  */
@@ -292,7 +293,7 @@ const PREFERRED_DRIVE = 'D'
  *
  *   `expandRoot('')` → `join('D:\\', NAME)` = `'D:\\dsh-fatfishdream-memory'`
  *   → 在 POSIX 下这是**相对路径** → `resolve()` 补成
- *     `<cwd>/D:\dsh-fatfishdream-memory`
+ *     `<cwd>/<记忆根>`
  *
  * 于是记忆会**建进当前工作区**，而工作区是「LLM 可以随意操作」的地方
  * —— 恰好违反硬约束 11b（记忆目录必须留在工作区之外，那是安全边界）。
@@ -373,7 +374,7 @@ function listCandidateDrives() {
     } catch {
       free = 0
     }
-    found.push({ letter, root, free })
+    if (free > 0) found.push({ letter, root, free }) // 2026-12-13 修：0 字节可用的只读盘（如 VirtualBox 光驱）不算候选，回落系统盘
   }
   found.sort((left, right) => {
     if (left.letter === PREFERRED_DRIVE) return -1
@@ -389,6 +390,45 @@ function syncPathExists(path) {
     return true
   } catch {
     return false
+  }
+}
+
+/**
+ * 真写一个探针文件再删掉，验证**记忆根现在能不能写**（2026-12-14，待办 J7）。
+ *
+ * ## 为什么不能只判存在（这就是 J7 的根因）
+ *
+ * `syncPathExists()`（上一行）只做 `statSync` —— 它回答的是
+ * **「这个路径存在吗」，不是「我现在还能往里写吗」**。
+ * 而「根被改成只读 / 磁盘满 / ACL 被改 / 网络盘掉线」这几种状态里，
+ * 文件**全都还在**、`statSync` **全都成功**，`root:readable` 一路全绿，
+ * 直到模型某轮真去写流水才失败 —— 那时现场已经过去很久了。
+ *
+ * ## 为什么抽成独立纯函数
+ *
+ * 原来这段逻辑只活在 `apply` 闭包里的 `checkWritableRoot()` 里，
+ * 且它**只记一条 diag、不影响 healthState**。于是同一个「根可写吗」
+ * 在文件里有两个口径：日志说不可写、GUI 面板说一切正常。
+ * 抽出来让 `checkWritableRoot`（启动探针）与 `runHealthCheck`（周期自检）
+ * 调**同一份**实现，判据同源，不可能再出现「一处说能写、一处说不能写」。
+ *
+ * ## 返回 `{ ok, message }` 而不是抛
+ *
+ * 调用方一侧要记日志、一侧要填 health 检查项，都不需要异常；
+ * 抛出去只会被各自 catch 一次，还把「哪一步失败」的信息丢成 stack。
+ *
+ * ⚠️ 这是**真写盘**，不是只读探测：网络盘 / 杀软扫描会明显更慢。
+ *    所以调用它的频率必须受控（周期自检每 15 分钟一次，见 heartbeat 处注释），
+ *    不允许挂到每条消息、每轮、每次注入这些热路径上。
+ */
+function probeRootWritable(root) {
+  try {
+    const probe = join(root, `.write-probe-${randomUUID().slice(0, 8)}`)
+    writeFileSync(probe, 'ok', 'utf8')
+    rmSync(probe, { force: true })
+    return { ok: true, message: '' }
+  } catch (error) {
+    return { ok: false, message: String(error?.message ?? error) }
   }
 }
 
@@ -752,7 +792,7 @@ function resolveRoot(rawRoot, log) {
 
   // ⚠️ 2026-11-17 防护：配置里写了 Windows 盘符路径，但当前不是 Windows。
   //
-  //   典型现场：用户把 `cordis.patch.yml` 连同 `root: 'D:\dsh-fatfishdream-memory'`
+  //   典型现场：用户把 `cordis.patch.yml` 连同 `root: '<记忆根>'`
   //   一起带到了 Mac 上（或跟着 profile 同步过去）。此时：
   //     · `resolve('D:\dsh-...')` 在 POSIX 下把它当**相对路径**
   //     · 结果 = `<当前工作区>/D:\dsh-...` —— 一个名字里带反斜杠和冒号的怪目录
@@ -1095,7 +1135,7 @@ function isHeartbeatLast(text, heartbeat) {
  *
  * 要改显示中的消息需要 surface replace，已证实**结构上不可能**
  * （`assistant/message` 禁止带 `sourceEventSeqs`，而 replace 要求它覆盖
- * 被遮蔽节点，两条约束互相锁死 —— 见 `C1-C4-现有功能说明.md`）。
+ * 被遮蔽节点，两条约束互相锁死 —— 见 `_archive/C1-C4-现有功能说明.md`）。
  *
  * 所以本函数的效果是：**数据库 `archive` 里不再打嗝**。
  * 界面上那一下仍在，除非将来走 message projection 方案。
@@ -1438,7 +1478,7 @@ async function isDirectoryPath(path) {
  *
  * 为什么叫这个名字、以点开头：与 `.dsh/`（dsh-skill-switch 的技能开关状态）、
  * `.dsh-handoff/`（交接文档）是同一类 —— **只对本机有意义的运行时状态**。
- * 用户在 ForzaOverlay 的 .gitignore 里就是这么归类的：
+ * 用户在 proj-other 的 .gitignore 里就是这么归类的：
  *   「DSH 技能开关状态与本机会话交接单：都是本机绑定，对 clone 仓库的人无意义」
  *
  * ⚠️ 本插件**不自动改任何 .gitignore**（2026-11-18 用户明确要求）：
@@ -1458,16 +1498,16 @@ const WORKSPACE_DIR_NAME = '.dsh-fatfishdream-memory'
  * 幂等：服务端在 topic 缺省时补「开发日志」、summary 缺省时从正文截取
  * （见 /log 路由的 `topicFinal = topic ?? '开发日志'`），所以只传 text 就够。
  */
-const WORKSPACE_LOG_PS1 = `param(
+const WORKSPACE_LOG_PS1 = `\uFEFFparam(
     [Parameter(Position = 0, Mandatory = $true)][string]$Text,
     [Parameter(Position = 1)][string]$Topic
 )
-# 由 dsh-fatfishdream-memory 插件生成。删掉没关系，下次在该工作区对话时会重建。
+# 由 dsh-fatfishdream-memory 插件生成。删掉没关系，下次在该工作区对话时会重建。⚠️ 本文件必须是 UTF-8 **带 BOM**：Windows PowerShell 5.1 对无 BOM 的 .ps1 按 ANSI 解码，中文注释会被解成乱码、直接 ParserError（2026-12-13 实测），别用「无 BOM 另存」修它。
 if (-not $env:DSH_WEB_URL) { Write-Error 'DSH_WEB_URL 未设置：不在 DSH 会话里？'; exit 1 }
 $body = @{ text = $Text; cwd = (Get-Location).Path; sessionId = $env:DSH_SESSION_ID }
 if ($Topic) { $body.topic = $Topic }
 try {
-    $r = Invoke-RestMethod -Method Post "$env:DSH_WEB_URL/api/dsh-memory/log" -ContentType 'application/json' -Body ($body | ConvertTo-Json)
+    $r = Invoke-RestMethod -Method Post "$env:DSH_WEB_URL/api/dsh-memory/log" -ContentType 'application/json; charset=utf-8' -Body ([System.Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json)))  # ★ 2026-12-13：必须发 UTF-8 **字节**。Windows PowerShell 5.1 传字符串 body 会按 ANSI 编码（本机 $OutputEncoding=us-ascii），中文全变 ?，中文 topic 还会因白名单匹配不上被 400 拒收；传 byte[] 就绕开这条隐式转换，5.1 / 7.x 行为一致。
 
     # ★ 2026-11-19：**必须把 turnWrites 打出来**。
     #
@@ -1512,7 +1552,88 @@ try {
     if (-not $Topic) {
         Write-Output "  ℹ️ 未指定 topic，服务端补了「$($r.topic)」。要归到别的类请传第二个参数：log.ps1 '正文' '闲聊'。"
     }
-} catch { Write-Error "写流水失败: $($_.Exception.Message)"; exit 1 }
+} catch {
+    # ★ 2026-12-14（C6）：**catch 必须把服务端的错误正文读出来**。
+    #
+    # ## 修之前的样子
+    #
+    #     } catch { Write-Error "写流水失败: $($_.Exception.Message)"; exit 1 }
+    #
+    # 而服务端在 400 时返回的是完整 JSON，例如：
+    #     {"ok":false,"error":"topic 不在允许的 14 类里：\"不存在的分类\"。请改用其中之一（开发日志 / 技术讨论 / ...）"}
+    # 那句话**把合法分类清单写全了**，是唯一能让人当场改对的提示。
+    # 而 $_.Exception.Message 只有 The remote server returned an error: (400) Bad Request.
+    # —— **服务端写好的说明被丢掉了**，用户只能去猜 topic 有哪些。
+    #
+    # ## 三层回退：JSON.error → 原始响应文本 → Exception.Message
+    #
+    # 为什么不直接取已解析的 error 一刀切：响应可能不是 JSON（反代 502、
+    # 网关返回 HTML），那时原始响应文本本身才是唯一线索。取原文加 400 字符上限，
+    # 是为了不把一整页 HTML 喷进终端。
+    # 每一层都包在 try 里、最内层 catch 为空：**读错误详情失败绝不能盖掉原错误**
+    # —— 那样会从「报了错但看不清原因」退化成「连错都没报」。
+    #
+    # ## ⚠️ PS 5.1 与 PS 7 拿响应体的方式**完全不同**，各只有一条路走得通
+    #
+    # 2026-12-14 实测（同一台机器，同一个 400 响应，三种取法逐个试过）：
+    #
+    #   | 取法                                  | PS 5.1            | PS 7                      |
+    #   |---------------------------------------|-------------------|---------------------------|
+    #   | $_.Exception.Message                  | 只有 (400) Bad Request | 只有 400 (Bad Request) |
+    #   | $_.ErrorDetails.Message               | **空**            | **有完整 JSON** ✅        |
+    #   | $_.Exception.Response.GetResponseStream() | **有完整 JSON** ✅ | 方法不存在              |
+    #   | $_.Exception.Response.Content.ReadAsStringAsync() | 属性不存在 | 抛 disposed（已被释放）  |
+    #
+    # 所以**两条分支都得写，缺一条就有一半环境修不好**：
+    #   · PS 5.1 → GetResponseStream()
+    #   · PS 7   → $_.ErrorDetails.Message（这是唯一的活路，Content 已 dispose）
+    #
+    # 为什么本机必须管 PS 7：宿主进程里的 pwsh **就是 PS 7**
+    # （实测 $PSVersionTable.PSVersion = 7.6.11）。只写 PS 5.1 那条分支，
+    # 本机永远看不到效果 —— 等于没修。而测试机是 PS 5.1，两条都要能跑。
+    #
+    # ⚠️ 还有一个坑：**catch 块里的美元下划线会被重新绑定**成当前错误。
+    #    所以在内层 catch 里再写 异常点Response 拿不到原来的响应，
+    #    必须在外层 catch 一进来就先存进变量（下面 resp 变量就是这么来的）。
+    #
+    # ⚠️ 本段是 JS 模板字符串里的内容：不要写裸反引号，不要出现美元加左花括号。
+    $detail = $_.Exception.Message
+    $resp = $_.Exception.Response
+    $raw = $null
+
+    # 分支一：PS 7+ —— ErrorDetails 里已经是解好的响应正文
+    try {
+        if ($_.ErrorDetails -and $_.ErrorDetails.Message) {
+            $raw = $_.ErrorDetails.Message
+        }
+    } catch { }
+
+    # 分支二：PS 5.1 —— 只能从 Response 的流里读
+    if (-not $raw) {
+        try {
+            if ($resp) {
+                $stream = $resp.GetResponseStream()
+                if ($stream) {
+                    $reader = New-Object System.IO.StreamReader($stream)
+                    $raw = $reader.ReadToEnd()
+                    $reader.Close()
+                }
+            }
+        } catch { }
+    }
+
+    # 统一解析：JSON 里取 error 字段，取不到就用原文（限长，避免喷一整页 HTML）
+    if ($raw) {
+        try {
+            $parsed = $raw | ConvertFrom-Json
+            if ($parsed.error) { $detail = $parsed.error }
+        } catch {
+            if ($raw.Length -lt 400) { $detail = $raw }
+        }
+    }
+    Write-Error "写流水失败: $detail"
+    exit 1
+}
 `
 
 /**
@@ -1596,11 +1717,46 @@ const WORKSPACE_README_TXT = `此文件夹是 DSH 记忆插件「大肥鱼的梦
  * 而每次会话都重写它属于无谓的写盘。所以它仍然只在「新建」这一支里写。
  *
  * 调用方必须自己包 try —— 这个函数会抛（上层负责降级成一条诊断日志）。
+ *
+ * ## 2026-12-14 C2：抬 IL 移出首消息路径（两个调用点不再 await）
+ *
+ * 本函数在 `agent/created` 监听器里被 await，而宿主契约（见调用点注释）
+ * 是「监听器全部跑完才放行排队的首条消息」。实测 `readIntegrityLevel` 一次
+ * icacls 读 ~26ms、真要抬时 set+verify ~49ms（本机 2026-12-14 实测）——
+ * 每次会话重启（startup/resume/clear/compact 各触发一次）首消息都白等一刀。
+ * 改法：两处 `promoteScriptIntegrity(...)` 改为**不 await**，挂
+ * `.catch(() => {})`（它内部全程 try/catch、失败都走 log，能漏出去的只剩
+ * log 本身抛错 —— 同样必须吞掉；也是不让 detached promise 变成
+ * unhandledRejection 打掉插件进程）。
+ *
+ * ### 为什么这不是 2026-12-13「Set 缓存」事故的复发
+ *
+ * 缓存事故错在**跳过读**：外力降回 Low 后再也不复检，日志还说谎。
+ * 这里每次 `agent/created` 仍**完整执行**「真读 IL → 不是 Medium 就抬」，
+ * 一步不少；变的只是「等它跑完的人」从会话创建变成了没有人等。
+ *
+ * ### race 论证：后台还没抬完，模型就执行 log.ps1 怎么办
+ *
+ * 时序链条：agent/created 监听器返回 → 宿主才放行首条消息 → 模型推理出
+ * 响应文本 → 响应里的 `& .\log.ps1` 才被执行。log.ps1 最早的可能执行点
+ * 落在**一次完整模型推理之后**：真实日志量级（diag 日志可复核）——
+ * APCR 工作区 2026-12-13T14:44:42.636 创建完成 → 14:45:22.517 首条流水，
+ * 间隔 ~40s；icacls 全程只要 ~26–49ms，比例 ≥ 数百倍。
+ * 真撞上的后果：那一次执行报 `not digitally signed`（PS 报错可见，不是
+ * 静默丢数据），后台链完成（几十 ms）后自愈，下一次写就正常 ——
+ * 远小于「每个会话首消息必付 26ms」的代价。
+ *
+ * ### 并发：同一工作区两个会话同时创建
+ *
+ * 两条后台链只会「读 IL / 设 Medium / 复查」：`/setintegritylevel Medium`
+ * 无条件幂等，各自的 verify 都排在自己的 set 之后（set 只升不降），
+ * 不会交错出「把 Medium 读成 Low」的假象，最坏只是两条 applied 日志。
  */
-async function ensureWorkspaceScripts(cwd) {
+async function ensureWorkspaceScripts(cwd, log) {
   if (typeof cwd !== 'string' || cwd.trim() === '') return false
   const base = join(cwd, WORKSPACE_DIR_NAME)
   const scriptPath = join(base, 'log.ps1')
+  const note = typeof log === 'function' ? log : () => {}
 
   const wanted = createHash('sha256').update(WORKSPACE_LOG_PS1, 'utf8').digest('hex')
   // 读失败（不存在 / 权限 / 编码）一律当作「内容不符」→ 走覆写分支自愈。
@@ -1608,17 +1764,72 @@ async function ensureWorkspaceScripts(cwd) {
   const current = await readFile(scriptPath, 'utf8').catch(() => undefined)
   if (current !== undefined) {
     const actual = createHash('sha256').update(current, 'utf8').digest('hex')
-    if (actual === wanted) return false
+    // ⚠️ 内容一致时**不能直接 return**：IL 可能还是 Low（旧版插件生成的、
+    //    或用户删目录后重建的）。加固与版本同步是两件事，各判各的。
+    if (actual === wanted) {
+      promoteScriptIntegrity(scriptPath, note).catch(() => {}) // C2 后台抬升：不 await，race 论证见函数 doc
+      return false
+    }
   }
 
   await mkdir(base, { recursive: true })
   await writeFile(scriptPath, WORKSPACE_LOG_PS1, 'utf8')
+  promoteScriptIntegrity(scriptPath, note).catch(() => {}) // C2 后台抬升：刚写完的文件继承目录 Low，必须抬，但不等它
   // README 只在「新建」时写：它内容陈旧不影响任何行为，
   // 而每次重写它会让文件时间戳一直在变、干扰「这个工作区最近动过吗」的判断。
   if (current === undefined) {
     await writeFile(join(base, 'README.txt'), WORKSPACE_README_TXT, 'utf8')
   }
   return true
+}
+
+/**
+ * 确保 `log.ps1` 的完整性级别是 Medium，失败一律降级（绝不抛）。
+ *
+ * 详见 `dir-perms.mjs` 的 `promoteIntegrityLevel()`：DSH 沙箱给工作区打的
+ * `Low(I)` 标签会让 PS 5.1 在 RemoteSigned 下拒绝执行这个未签名脚本，
+ * 而 `log.ps1` 是写记忆的主通道 —— 跑不起来 = 流水一条都写不进。
+ *
+ * ## 2026-12-14 C2：本函数被调用方（ensureWorkspaceScripts）改为后台执行
+ *
+ * 两个调用点不再 await 本函数（race 论证见其 doc 注释）。本函数自身不变：
+ * 仍是「await 真读 IL → 不是 Medium 才抬 → 记日志」的完整链路，每次会话
+ * 创建都完整跑；`readIntegrityLevel` 已同步改成真异步（await）。
+ *
+ * ## ⚠️ 判据是「现在是不是 Medium」，不是「我抬过没有」（2026-12-13 修）
+ *
+ * 第一版用进程内 Set 缓存「这个路径抬过了」省一次 `icacls`。那是一个
+ * **永久失效**的陷阱，实测复现过：
+ *
+ *   1. 抬起 → 缓存记上
+ *   2. 外力降回 Low（沙箱重新授权 / 删了重建 / 别的工具还原）
+ *   3. 此后每次 `agent/created` 都命中缓存 → **再也不抬**
+ *
+ * 而日志里第 1 步早就打过 `script-integrity-promoted` —— **日志说谎**。
+ * 现在每次先真读一次 IL；只有确实已是 Medium 才跳过。
+ *
+ * ⚠️ **不能自己调 `diag`**：`diag` 定义在 `apply()` 内部，本函数是模块级函数，
+ * 作用域里没有它。所以由调用方把 logger 传进来。
+ */
+async function promoteScriptIntegrity(scriptPath, log) {
+  // 调用链终点在 `agent/created`（经 ensureWorkspaceScripts 后台调用，
+  // 2026-12-14 C2 起不再 await）。依旧全程 try/catch：失败只记日志，绝不抛 ——
+  // 加固失败顶多退回「PS 7 能跑、5.1 需 Bypass」，绝不能影响会话创建。
+  try {
+    // 先读现状：已经是 Medium 就什么都不做（幂等，且不会每次白跑 icacls）。
+    // 读不到（null）也继续走抬升 —— 宁可多调一次，也不要因为读不出来就放弃。
+    if ((await readIntegrityLevel(scriptPath)) === 'medium') return
+
+    const promo = await promoteIntegrityLevel(scriptPath)
+    if (promo?.status === 'applied') {
+      log('script-integrity-promoted', { script: 'log.ps1' })
+    } else if (promo?.status === 'degraded') {
+      log('script-integrity-degraded', { script: 'log.ps1', reason: promo.reason })
+    }
+    // SKIPPED（非 Windows / 文件不存在）不记日志：那是正常路径，不是问题
+  } catch (error) {
+    log('script-integrity-failed', { script: 'log.ps1', message: String(error?.message ?? error) })
+  }
 }
 
 async function atomicWrite(path, content) {
@@ -1638,7 +1849,7 @@ async function atomicWrite(path, content) {
  * 原先的实现一进来就建目标目录，于是**空目录也会被复制成一个空壳**。
  * 迁移时每个项目都会走一遍 copyTree，而数据库模式下项目目录里
  * 早就没有文件了（数据全在 memory.db 里）—— 结果新根里凭空多出
- * 一堆以项目名命名的空文件夹：干杂活 / design / ForzaOverlay ...
+ * 一堆以项目名命名的空文件夹：proj-old / design / proj-other ...
  * 用户看到会以为是"迁移出错了"。
  *
  * 改法：只有真的写入了文件才创建目录。这样空目录自然不产生任何东西。
@@ -1850,7 +2061,7 @@ function parseHeartbeatFromPolicy(text) {
   //
   // 这里一度写成 `.replace(/[。！？!?…．.]$/, '')`（照抄旧实现），实测立刻出问题：
   // `isHeartbeatLast()` 用 `text.trimEnd().endsWith(heartbeat)` 判断「末行是不是收尾语」，
-  // 而正文末行是「大肥鱼是漂亮老婆**！**」——去掉感叹号后 endsWith 恒为 false，
+  // 而正文末行是「<收尾语原文>**！**」——去掉感叹号后 endsWith 恒为 false，
   // 「末行判定」这一路直接失效（`includes` 那路因为前缀匹配还能过，所以更要命：
   //  它俩结论不一致，但都不会报错）。
   //
@@ -2254,7 +2465,7 @@ Invoke-RestMethod -Method Post "$env:DSH_WEB_URL/api/dsh-memory/log" \`
 - **要查具体内容，用 pwsh 请求本机接口：**
   \`$env:DSH_WEB_URL/api/dsh-memory/search?q=<关键词>&scope=<当前项目名>\`（返回正文命中，可直接读）。
 - **scope 必须带**，注入段里已给出本项目的真实名字，照抄即可；不传会返回 400。
-- **用户点名其他项目时**（例：上次在「干杂活」做的），用 \`scope=<该项目名>\` 精确查，
+- **用户点名其他项目时**（例：上次在「proj-old」做的），用 \`scope=<该项目名>\` 精确查，
   不要用 \`all=1\` 翻全库；项目名含中文或中英混编时，用 fetch 直接传原字（自动编码），
   用 curl 需先 URL 编码。项目名不确定就先问用户，不要猜。
 - **必须先查、禁止凭上下文猜历史的情况：**
@@ -2890,6 +3101,90 @@ export function createStore(config) {
    */
   let lastPermsReport = []
 
+  /**
+   * 上一次 `ensureLayout` 是否**用模板重建了缺失的 `policy.md`**（2026-12-14，待办 J2）。
+   *
+   * ## 为什么要有这个标记
+   *
+   * `ensureLayout` 里那句
+   *
+   *     if (!(await paths.policy 存在)) await atomicWrite(paths.policy, POLICY_TEMPLATE)
+   *
+   * 其实**已经会重建**。问题是**一行日志都没有**：删掉 `policy.md` 之后，
+   * 日志里只剩每 5 分钟刷屏的 `heartbeat-parse-failed`（`readHeartbeat` 报 ENOENT），
+   * 没有任何一句「你的规则文件没了、我已经放了模板回去」。
+   * 重建了看不出来，没重建更看不出来 —— 这正是本项目最忌的「静默改用户数据」。
+   *
+   * ## 为什么用模块级/闭包标记，而不是在这里直接 `diag()`
+   *
+   * `diag` 定义在 `apply()` 的作用域里，`createStore` 拿不到（会 `ReferenceError`）。
+   * 这与 `lastPermsReport`（2026-12-04）是**同一个模式**：store 只做纯数据操作，
+   * 把「发生了什么」收集起来，由 `apply` 侧读走并决定怎么记日志。
+   * ⚠️ 回归脚本 `selfcheck-pointer-corrupt.mjs` 会扫 `createStore` 函数体里的
+   *    裸 `diag(` —— 加日志就往 `apply` 侧加，不要在这里加。
+   *
+   * ## 语义边界（很重要，别粉饰）
+   *
+   * `true` 表示「这次放回去的是 `POLICY_TEMPLATE` 模板」，
+   * **不是**「用户原来那份恢复了」。用户手写的规则、收尾语**回不来** ——
+   * `policy.md` 的内容不存在 `memory.db` 里，`policy.md.pre-sync` 只在
+   * 「升级同步覆盖」时产生，删文件这条路不会留任何备份。
+   * 所以消费端（`apply`）的日志措辞必须让人一眼看出「现在这份是模板，原来那份没了」。
+   *
+   * 空值语义：`false` = 这次没重建（文件在）；`undefined` = 还没跑过 `ensureLayout`。
+   */
+  let lastPolicyRebuild = undefined
+
+  /**
+   * 确保 `policy.md` 存在；缺失就按模板重建，并**记下这件事**。
+   *
+   * 抽成内部函数的理由（2026-12-14，J2）：重建要在**两个**地方发生 ——
+   * `ensureLayout`（插件装载时/布局自愈）与 `agent/created`（跑着的会话里
+   * 用户删了文件，下一次新会话自愈）。两处各写一遍就会分口径：
+   * 一处置标记、一处不置，日志就又开始漏。
+   *
+   * ## ⚠️ 「首次安装」必须与「用户删了文件」分开（2026-12-14 自己踩到）
+   *
+   * 第一版只看「文件在不在」，于是**全新安装**也会置 `true`，`apply` 侧就会
+   * 在用户第一次装插件时打一条「policy.md 不见了、原稿回不来」的 warn ——
+   * 那是**噪音**，而且会让真正的事故混在正常路径里（本项目反复记的那条：
+   * 会自己变红的告警等于没有告警）。
+   *
+   * 判据不是「文件在不在」，而是**「根目录是不是第一次被初始化」**：
+   *   · `state.json` 不存在 → 这个根是全新的（`ensureLayout` 就是它的初始化点），
+   *     此时建 `policy.md` 属于**开箱预建**，不是重建，`lastPolicyRebuild = false`；
+   *   · `state.json` 在、`policy.md` 不在 → 只有「用户删了」这一种解释，
+   *     才置 `true` 并让上层报警。
+   * 这个判据复用了文件里已有的「全新安装」语义（`syncPolicyOnce` 的
+   * `isFreshTemplate` 那段用的是同一个思路），不新造概念。
+   *
+   * @returns {Promise<boolean>} true = **这次真的把用户删掉的 policy.md 重建了**
+   */
+  async function ensurePolicyFile() {
+    if (await exists(paths.policy)) {
+      lastPolicyRebuild = false
+      return false
+    }
+    // 判断是不是全新根：`state.json` 是 `ensureLayout` 同一趟里写的兄弟文件，
+    // 它在 = 这个根早就初始化过 = 现在缺 policy.md 只可能是被删了。
+    // ⚠️ 2026-12-15（J2×J3 叠加）：损坏的 `state.json` 会被 `readState()` 改名
+    // 隔离成 `state.json.corrupt-<ts>`，此时 state 原文件已不存在 —— 若只看它
+    // 在不在，会把「曾经初始化、state 刚被隔离」误判成全新根，模板重建就不留
+    // `policy-recreated-from-template`。所以再看根目录里有没有隔离产物；
+    // readdir 失败按「没有」处理（不抛，保持原降级行为）。
+    const stateMissing = !(await exists(paths.state))
+    let hasQuarantinedState = false
+    if (stateMissing) {
+      const corruptPrefix = `${basename(paths.state)}.corrupt-`
+      const rootEntries = await readdir(root).catch(() => [])
+      hasQuarantinedState = rootEntries.some((name) => String(name).startsWith(corruptPrefix))
+    }
+    const freshRoot = stateMissing && !hasQuarantinedState
+    await atomicWrite(paths.policy, POLICY_TEMPLATE)
+    lastPolicyRebuild = !freshRoot
+    return lastPolicyRebuild
+  }
+
   /** 所有依赖 root 的路径都从这一处派生，迁移后重新计算即可。 */
   const computePaths = () => ({
     policy: join(root, 'policy.md'),
@@ -3258,7 +3553,15 @@ export function createStore(config) {
     }
 
     // 唯一需要预建的文件：policy.md（行为规则，不进数据库）
-    if (!(await exists(paths.policy))) await atomicWrite(paths.policy, POLICY_TEMPLATE)
+    //
+    // ★ 2026-12-14（J2）：判据抽进 `ensurePolicyFile()` —— 它同时置位
+    //   `lastPolicyRebuild`，好让 `apply` 侧记一条「重建了 + 重建的是模板」。
+    //   原来这行是裸的一句，重建**零日志**：用户删了 policy.md，日志里只剩
+    //   刷屏的 `heartbeat-parse-failed`，看不出规则文件已经不在了。
+    //   ⚠️ `selfcheck-full.mjs` 断言仍要求本文件里出现
+    //   `atomicWrite(paths.policy, POLICY_TEMPLATE)` —— 那行现在在
+    //   `ensurePolicyFile()` 里（同一文件），断言照旧成立。
+    await ensurePolicyFile()
 
     // ⚠️ 原来这段是裸的读-改-写，且**调用点没 await**（见 L4045 附近）：
     // 启动窗口内若有会话触发 `registerProject` 抢在「读」与「写」之间写入，
@@ -4073,6 +4376,16 @@ export function createStore(config) {
       return paths
     },
     ensureLayout,
+    // ★ 2026-12-14（J2）：`policy.md` 缺失时按模板重建。
+    //
+    // 导出它的理由：`ensureLayout` 只在插件装载时跑一次，而「用户在跑着的会话里
+    // 删了 policy.md」需要在下一次新会话（`agent/created`）自愈 —— 那里拿不到
+    // `ensureLayout` 的合适入口（它会被当成布局初始化，重复跑一串权限收窄）。
+    // 本函数只做「缺了就写模板」这一件事，幂等、只读判据 + 一次原子写。
+    //
+    // ⚠️ 返回 true 表示**这次真的重建了**，且放回去的是 `POLICY_TEMPLATE` 模板 ——
+    //    不是用户原稿。调用方必须按这个语义记日志（见 `policyRebuilt()`）。
+    ensurePolicyFile,
     readState,
     writeState,
     // ⚠️ 2026-11-17：导出 serialize，让**路由层**也能用同一把锁。
@@ -4093,6 +4406,15 @@ export function createStore(config) {
     // 权限收窄的诊断出口（2026-12-04）：只读快照，供 apply 记日志与回归脚本核对。
     // 空数组 = 全部到位。
     permsReport: () => lastPermsReport.slice(),
+    // ★ 2026-12-14（J2）：`policy.md` 缺失后被模板重建的诊断出口。
+    //
+    //   `ensurePolicyFile()` 是**唯一**会置位它的地方；`apply` 在两处读走并记日志
+    //   （`ensureLayout` 之后 / `agent/created` 之后）。返回的是**累计**语义：
+    //   `true` 表示「最近一次检查发现文件不在、我用模板写了回去」。
+    //
+    //   ⚠️ 名字里带 `rebuild` 是刻意的：它不是「恢复」，是「用模板重建」。
+    //      调用方措辞必须是「重建的是模板，原稿没了」，不能写成「已恢复」。
+    policyRebuilt: () => lastPolicyRebuild,
     isSystemDriveTarget,
     candidateDrives: () => listCandidateDrives().map((d) => ({ letter: d.letter, root: d.root, free: d.free })),
     // ============================================================
@@ -4607,6 +4929,33 @@ export function apply(ctx, rawConfig = {}) {
             permIssues.map((x) => `${x.status}${x.reason ? '/' + x.reason : ''}`).join(', '),
         )
       }
+      // ★ 2026-12-14（J2）：`policy.md` 缺失后被**模板**重建了 → 必须留痕。
+      //
+      // 这是「用户的规则文件没了」这件事在日志里**唯一**的现场：
+      // 在此之前，重建是静默的，日志里只剩每 5 分钟刷屏的
+      // `heartbeat-parse-failed`（`readHeartbeat` 报 ENOENT），
+      // 从任何一行都看不出「policy.md 已经不在了、现在是模板」。
+      //
+      // ⚠️ 措辞纪律（别粉饰）：重建的是 `POLICY_TEMPLATE` 模板，
+      //    **不是**用户原来那份。用户手写的规则、收尾语回不来 ——
+      //    `policy.md` 的内容不在 `memory.db` 里，删文件这条路也不会产生
+      //    `policy.md.pre-sync`（那只在升级同步覆盖时才有）。
+      //    日志必须让人一眼看出「现在这份是模板、原稿没了」，
+      //    **不能**写成「已恢复」。
+      if (store.policyRebuilt?.() === true) {
+        diag('policy-recreated-from-template', {
+          root: store.root,
+          bytes: Buffer.byteLength(POLICY_TEMPLATE, 'utf8'),
+          // 原稿不可恢复是事实，写进字段里，避免后人以为「有备份可捞」
+          originalsRecoverable: false,
+        })
+        logger.warn?.(
+          `[dsh-memory] policy.md 不见了，已用**模板**重建（${Buffer.byteLength(POLICY_TEMPLATE, 'utf8')} 字节）。\n` +
+            `⚠️ 这是模板，不是你原来那份：手写的规则/收尾语**没有备份、回不来**` +
+            `（policy.md 的内容不在 memory.db 里，删文件也不会产生 .pre-sync 备份）。\n` +
+            `要改回你的规则，请到「大肥鱼的梦」面板重新填写，或直接编辑 ${store.paths.policy}。`,
+        )
+      }
       return policySync
     })
     .catch((error) => {
@@ -4619,7 +4968,7 @@ export function apply(ctx, rawConfig = {}) {
   //
   // 背景（2026-11-11 实际踩到的）：
   // 记忆根目录通常在工作区之外（工作区 D:\workspace\<项目>，
-  // 记忆 D:\FatFishDream-memory）。DSH 的文件沙箱在 workspace-write 模式下
+  // 记忆 <旧记忆根>）。DSH 的文件沙箱在 workspace-write 模式下
   // 只允许写会话工作区，于是：
   //   - 插件自己的写入（情绪、日志、ensureLayout）：正常，不经过沙箱
   //   - 模型用 write / edit 记流水：被拒，或者弹提权请求
@@ -4632,27 +4981,28 @@ export function apply(ctx, rawConfig = {}) {
   // 这里做的是「把该改的配置写清楚」，而不是「自动修复」——
   // 插件无权也不该放宽自己的沙箱。
   const checkWritableRoot = () => {
-    try {
-      const probe = join(store.root, `.write-probe-${randomUUID().slice(0, 8)}`)
-      writeFileSync(probe, 'ok', 'utf8')
-      rmSync(probe, { force: true })
+    // ★ 2026-12-14（J7）：探针逻辑抽到模块级 `probeRootWritable()`，
+    //   与 `runHealthCheck` 的 `root:writable` 项共用**同一份实现**。
+    //   理由写在那个函数的 doc 注释里：两处各写一遍，迟早出现
+    //   「日志说不能写、health 说能写」这种自相矛盾的现场。
+    const probe = probeRootWritable(store.root)
+    if (probe.ok) {
       diag('writable-check', { root: store.root, ok: true })
       return true
-    } catch (error) {
-      const message = String(error?.message ?? error)
-      const hint =
-        `记忆目录不可写：${store.root}（${message}）\n` +
-        `如果模型用 write 记录时被拒或弹提权，通常是 DSH 文件沙箱拦的。` +
-        `在 profile 的 cordis.patch.yml 里加：\n\n` +
-        `- id: sandbox-policy\n` +
-        `  config:\n` +
-        `    additionalWritableRoots:\n` +
-        `      - '${store.root}'\n\n` +
-        `改完需要重启 DSH。迁移记忆目录后也要同步改这里。`
-      logger.warn?.(`[dsh-memory] ${hint}`)
-      diag('writable-check', { root: store.root, ok: false, message })
-      return false
     }
+    const message = probe.message
+    const hint =
+      `记忆目录不可写：${store.root}（${message}）\n` +
+      `如果模型用 write 记录时被拒或弹提权，通常是 DSH 文件沙箱拦的。` +
+      `在 profile 的 cordis.patch.yml 里加：\n\n` +
+      `- id: sandbox-policy\n` +
+      `  config:\n` +
+      `    additionalWritableRoots:\n` +
+      `      - '${store.root}'\n\n` +
+      `改完需要重启 DSH。迁移记忆目录后也要同步改这里。`
+    logger.warn?.(`[dsh-memory] ${hint}`)
+    diag('writable-check', { root: store.root, ok: false, message })
+    return false
   }
   // 放到下一个 tick，避免和 ensureLayout 抢同一个目录创建时机
   //
@@ -5161,7 +5511,7 @@ export function apply(ctx, rawConfig = {}) {
   //
   // 为什么走这条路（2026-11-11 的关键决定）：
   // 模型用 `write` / `edit` 写记忆目录会经过 DSH 的文件沙箱。记忆根目录通常
-  // 在工作区之外（工作区 D:\workspace\<项目>，记忆 D:\FatFishDream-memory），
+  // 在工作区之外（工作区 D:\workspace\<项目>，记忆 <旧记忆根>），
   // 于是写入被拒、或者每次都要提权审批。
   //
   // 试过但不可行的方案：
@@ -5465,7 +5815,7 @@ export function apply(ctx, rawConfig = {}) {
           //
           // ⚠️ 这段**只影响 archive 里存什么**，不影响界面已显示的内容。
           //    要改显示需要 surface replace，已证实结构上不可能
-          //    （见 `C1-C4-现有功能说明.md` 的 C1-A 节）。
+          //    （见 `_archive/C1-C4-现有功能说明.md` 的 C1-A 节）。
           //
           // ⚠️ **为什么这里引用 `fatfishSteerGuard`（声明在 L4921，晚于本监听器
           //    L3887）不会触发 TDZ**：
@@ -5819,7 +6169,10 @@ export function apply(ctx, rawConfig = {}) {
    */
   function readHeartbeat() {
     try {
-      const text = readFileSync(store.paths.policy, 'utf8')
+      const text = readCached(store.paths.policy)
+      // readCached 对 ENOENT 返回 undefined 而非抛错（裸 readFileSync 会抛）；
+      // 显式抛回走下面的 catch —— 「policy.md 消失」必须留诊断，不许静默成 ''。
+      if (text === undefined) throw new Error('ENOENT: ' + store.paths.policy)
       // ⚠️ 2026-11-19：改为共享解析器（原来是 4 份副本中的第 2 份）。
       // 详见 `parseHeartbeatFromPolicy` 的注释。
       const parsed = parseHeartbeatFromPolicy(text)
@@ -7075,7 +7428,7 @@ export function apply(ctx, rawConfig = {}) {
       // 只在 `tools/result` 的 `file_path` 落在 **`store.root` 里面**时才置位
       // （见上面 L5644 附近那段）。可 2026-11-18 之后写流水走的是
       // 工作区脚本 `.dsh-fatfishdream-memory/log.ps1`，它位于 `D:\workspace\...`，
-      // 而 `store.root` 是 `D:\dsh-fatfishdream-memory` —— **永远不在同一棵树**。
+      // 而 `store.root` 是 `<记忆根>` —— **永远不在同一棵树**。
       //
       // 于是 `wroteMemory` 恒为 false → 只要本轮动过文件就必报「未记流水」。
       // 实测 2026-11-20 当天 6 条全部假阳性（01:19 / 01:20 / 01:26 / 01:41 /
@@ -7424,7 +7777,9 @@ export function apply(ctx, rawConfig = {}) {
     // listeners.」—— 这里抛错会让**整个会话创建失败、会话打不开**。
     // 建文件夹失败属于「优化没生效」，绝不能升级成「会话开不了」。
     try {
-      const scriptCreated = await ensureWorkspaceScripts(agent?.session?.header?.cwd)
+      // C2（2026-12-14）：抬 IL 已在 ensureWorkspaceScripts 内部改为后台执行
+      // （icacls 移出首消息路径；race 论证见其 doc 注释）。
+      const scriptCreated = await ensureWorkspaceScripts(agent?.session?.header?.cwd, diag)
       // 成功也要记一条（2026-11-18）。
       //
       // 为什么不只在失败时记：失败有 `workspace-script-failed`、成功却悄无声息，
@@ -7438,6 +7793,56 @@ export function apply(ctx, rawConfig = {}) {
       }
     } catch (error) {
       diag('workspace-script-failed', { message: String(error?.message ?? error) })
+    }
+
+    // ---- policy.md 自愈（2026-12-14，待办 J2）----
+    //
+    // ## 为什么还要在这里做一次
+    //
+    // `ensureLayout()` 里已经会「缺了就按模板重建」，但**它只在插件装载时跑一次**。
+    // 于是用户在**跑着的会话里**删掉 `policy.md` 之后：
+    //   · 这个进程再也不会重建它（要等下次重载插件）；
+    //   · 日志里只剩每 5 分钟刷屏的 `heartbeat-parse-failed`（`readHeartbeat` 报 ENOENT），
+    //     没有任何一句「规则文件没了」。
+    //   · 用户这边看到的是「收尾语/规则突然不生效了」，而没有任何提示。
+    //
+    // 挂在 `agent/created` 的理由：它是**下一次新会话**的必经点，不需要重载插件；
+    // 且宿主契约保证此处的监听器全部跑完才放行首条消息（见上面那段注释），
+    // 所以自愈发生在第一条消息之前，不会出现「本轮还按缺失状态跑一遍」。
+    //
+    // ## 与 above ensureWorkspaceScripts 同一条纪律
+    //
+    // 判据是「文件在不在」，**天然幂等**：文件在时只多一次 stat，什么都不写。
+    // 整段包 try 且**不 rethrow** —— 宿主契约是「监听器抛错会让整个会话创建失败」，
+    // 补一个规则文件属于「自愈没生效」，绝不能升级成「会话开不了」。
+    //
+    // ⚠️ **语义边界（不要粉饰，也不要扩展）**：
+    //    重建出来的是 `POLICY_TEMPLATE` **模板**，不是用户原来那份。
+    //    用户手写的规则、收尾语**回不来** —— `policy.md` 的内容不在 `memory.db` 里，
+    //    而 `policy.md.pre-sync` 只在「升级同步覆盖」时产生，**删文件这条路不会留备份**。
+    //    所以日志措辞必须是「重建的是模板、原稿没了」，不能写「已恢复」。
+    //    这里**刻意不做**自动备份、也不自动追加任何内容（硬约束 9：
+    //    policy.md 是用户数据，不能替用户做决定）。
+    try {
+      const policyRebuilt = await store.ensurePolicyFile()
+      if (policyRebuilt) {
+        // 与 `layoutReady` 那段共用同一个诊断 stage 和同一套措辞，
+        // 这样日志里「policy.md 被模板重建」只有一种形态，好 grep。
+        diag('policy-recreated-from-template', {
+          root: store.root,
+          bytes: Buffer.byteLength(POLICY_TEMPLATE, 'utf8'),
+          originalsRecoverable: false,
+          via: 'agent/created',
+        })
+        logger.warn?.(
+          `[dsh-memory] policy.md 不见了，已用**模板**重建（${Buffer.byteLength(POLICY_TEMPLATE, 'utf8')} 字节）。\n` +
+            `⚠️ 这是模板，不是你原来那份：手写的规则/收尾语**没有备份、回不来**` +
+            `（policy.md 的内容不在 memory.db 里，删文件也不会产生 .pre-sync 备份）。\n` +
+            `要改回你的规则，请到「大肥鱼的梦」面板重新填写，或直接编辑 ${store.paths.policy}。`,
+        )
+      }
+    } catch (error) {
+      diag('policy-recreate-failed', { message: String(error?.message ?? error) })
     }
 
     // 以下保持原样：登记项目与「隔天整理」提醒只在 startup 跑。
@@ -7927,6 +8332,10 @@ export function apply(ctx, rawConfig = {}) {
       '/api/dsh-memory/scope/delete/unlock',
       '/api/dsh-memory/scope/delete/arm',
       '/api/dsh-memory/scope/delete/delete',
+      // ★ 2026-12-14（B2）：升级为全局规则 —— 不可逆（全局不提供降级通道）且改变
+      //   记忆归属（项目规则升成全局后影响所有项目的注入），准入标准两条全中。
+      //   此前是漏网之鱼：任何同源页面都能不带任何确认直接调它。
+      '/api/dsh-memory/entry/upgrade-global',
     ])
 
     /** 危险路由必须带的请求头。值只用来区分「有意调用」，不是密钥。 */
@@ -7958,7 +8367,7 @@ export function apply(ctx, rawConfig = {}) {
     const withSourceCheck = (route) => {
       const original = route.handler
       return {
-        ...route,
+        ...route, auth: 'anonymous', // 0.3.0 路由默认 required(无 Cookie 即 401)，显式免凭据；来源校验仍由 checkRequestSource 承担
         handler: async (req, res) => {
           const verdict = checkRequestSource(req)
           if (verdict.ok !== true) {
@@ -8199,6 +8608,33 @@ export function apply(ctx, rawConfig = {}) {
             const scope = typeof body.scope === 'string' ? body.scope.trim() : ''
             const before = dbStore.snapshotScope(scope)
             const archive = before.tables.archive.all
+            // 行数指纹：arm 时算过、删除前重算 —— 不等说明期间库被改过（TOCTOU）。
+            // 用同一份 `before` 算一次，前置令牌检查与后面 `consume()` 共用。
+            const fingerprint = fingerprintScopeCounts({
+              scope,
+              rules: before.tables.rules.all,
+              logs: before.tables.logs.all,
+              archive,
+              ranges: before.tables,
+            })
+            // ⚠️ 2026-12-15 修：令牌前置检查（`check()` 只查不消耗）。
+            // 原来令牌校验在全流程末尾：删完后 scope 变 0 行，重放旧令牌会先撞
+            // `validateDeleteInput()` 的 confirmCount 校验，返回「条数不一致
+            // （当前 0 行）」而不是令牌错误。这里只在 `no-token` / `expired`
+            // 时提前返回；`fingerprint-mismatch` / `ok` 继续原流程（不提前消耗，
+            // 保持一次性消费、TOCTOU 指纹校验与错误映射不变）。
+            const preTok = scopeDeleteTokens.check(body.token, fingerprint)
+            if (preTok.reason === 'no-token' || preTok.reason === 'expired') {
+              const preMap = {
+                'no-token': '令牌无效或已使用，请重新武装',
+                expired: '武装令牌已过期，请重新武装',
+              }
+              return json(res, 400, {
+                ok: false,
+                error: preMap[preTok.reason],
+                reason: preTok.reason,
+              })
+            }
             const verdict = validateDeleteInput({
               scope,
               confirmName: body.confirmName,
@@ -8209,14 +8645,6 @@ export function apply(ctx, rawConfig = {}) {
             if (before.total.all === 0) {
               return json(res, 400, { ok: false, error: '该 scope 没有任何数据，无需删除' })
             }
-            // 行数指纹：arm 时算过、现在重算 —— 不等说明期间库被改过（TOCTOU）
-            const fingerprint = fingerprintScopeCounts({
-              scope,
-              rules: before.tables.rules.all,
-              logs: before.tables.logs.all,
-              archive,
-              ranges: before.tables,
-            })
             const tok = scopeDeleteTokens.consume(body.token, fingerprint)
             if (!tok.ok) {
               const map = {
@@ -8399,7 +8827,7 @@ export function apply(ctx, rawConfig = {}) {
               cap,
             })
             // scopes 跟着被查的表走：流水页要按项目筛，而 logs 与 rules 的
-            // scope 集合并不一致（实测「干杂活」有流水没规则）。传错表会让
+            // scope 集合并不一致（实测「proj-old」有流水没规则）。传错表会让
             // 下拉框漏掉真实存在的项目。
             json(res, 200, { ok: true, table, entries: rows, total, scopes: dbStore.listScopes(table) })
           } catch (error) {
@@ -8637,7 +9065,7 @@ export function apply(ctx, rawConfig = {}) {
                   // 只是从「清单漂移」换成了「计数漂移」——
                   // 同一条错误信息的两个部分，一个已改成动态、一个还留在手写。
                   //
-                  // 发现者又是 SoftTest 工作区（它照着提示实测 E3 用例）。
+                  // 发现者又是 proj-new 工作区（它照着提示实测 E3 用例）。
                   // **这是该 bug 第二次由测试方发现，而不是作者。**
                   // 作者一直用默认 topic，永远不会触发这条提示。
                   //
@@ -8660,7 +9088,7 @@ export function apply(ctx, rawConfig = {}) {
                   //   第一次 `待办事项` → 400（提示里有「待办」）
                   //   第二次 `待办`     → 400（提示里还是有「待办」）
                   //
-                  // 发现者是隔壁工作区（SoftTest）—— 它真的发出去试了；
+                  // 发现者是隔壁工作区（proj-new）—— 它真的发出去试了；
                   // 而作者只一直用默认值「开发日志」，所以从没踩到。
                   // **又一次证明：光看代码不算，得真跑。**
                   //
@@ -8884,7 +9312,7 @@ export function apply(ctx, rawConfig = {}) {
             //
             // ## 为什么需要它
             //
-            // 用户实报：ForzaOverlay 那边的流水 `id=1331` 正文里含「大肥鱼是漂亮老婆」，
+            // 用户实报：proj-other 那边的流水 `id=1331` 正文里含「<收尾语原文>」，
             // 而那正是 policy.md 里的**收尾语**。查证结果是**合法的引用**
             // （正文在概括「用户夸了这句」这件事），不是污染。
             //
@@ -8914,7 +9342,7 @@ export function apply(ctx, rawConfig = {}) {
                   sid: sid !== '' ? sid : null,
                   hits,
                   // `true` = 收尾语在**正文末行** → 重点排查
-                  // `false` = 在中间 → 多半是引用（ForzaOverlay id=1331 那种）
+                  // `false` = 在中间 → 多半是引用（proj-other id=1331 那种）
                   last: isHeartbeatLast(text, hb) === true,
                 })
               }
@@ -9439,6 +9867,16 @@ export function apply(ctx, rawConfig = {}) {
             // 注意 `~` 开头是合法的简写（expandRoot 会展开成 homedir），
             // 所以这里单独放行，不能一刀切要求原始值 isAbsolute。
             rawTarget = target.trim()
+            // ⚠️ 2026-12-15 修：UNC / 网络共享路径必须在 `looksAbsolute` 之前拒绝。
+            // Windows 下 `isAbsolute('\\\\server\\share')` 为 true，若不先拒，
+            // 会继续传给 `migrateRoot` 去 mkdir —— 共享可写时会真的把数据迁过去。
+            // 只拒 `\\` / `//` 开头的 UNC；单个 `\server\share` 是当前盘根路径，不拒。
+            if (rawTarget.startsWith('\\\\') || rawTarget.startsWith('//')) {
+              return json(res, 400, {
+                ok: false,
+                error: '不支持 UNC / 网络共享路径（\\\\ 或 // 开头）',
+              })
+            }
             const looksAbsolute = isAbsolute(rawTarget) || rawTarget === '~' ||
               rawTarget.startsWith('~/') || rawTarget.startsWith('~\\')
             if (rawTarget === '' || !looksAbsolute) {
@@ -9687,12 +10125,12 @@ export function apply(ctx, rawConfig = {}) {
             //
             // `state.projects` 的键来自 **cwd 的 basename**（目录名），不是 scope 名。
             // 所以「`from` 不在 projects 里」是**正常情况**，不是出错：
-            // 用户把 `干杂活` 改名成 `SoftTest` 后，键是 `SoftTest`（目录名）、
-            // 而 scope 也是 `SoftTest`，此时从 `干杂活` 找不到任何键。
+            // 用户把 `proj-old` 改名成 `proj-new` 后，键是 `proj-new`（目录名）、
+            // 而 scope 也是 `proj-new`，此时从 `proj-old` 找不到任何键。
             //
-            // 2026-11-15 实测踩到：SoftTest→SoftTestX 之后改回来（SoftTestX→SoftTest），
-            // 源键 `SoftTestX` 不存在 → 整段逻辑跳过 → `scope` 字段**残留旧值**，
-            // 于是库里的 scope 叫 SoftTest、state 却还指 SoftTestX —— 数据看不见。
+            // 2026-11-15 实测踩到：proj-new→proj-newx 之后改回来（proj-newx→proj-new），
+            // 源键 `proj-newx` 不存在 → 整段逻辑跳过 → `scope` 字段**残留旧值**，
+            // 于是库里的 scope 叫 proj-new、state 却还指 proj-newx —— 数据看不见。
             //
             // 所以要按三个方向找源条目：**键 === from**、**键 === to**、
             // 或**某条目的 .scope === from**。找到哪个就改哪个，一个都没有才算无关联。
@@ -9894,7 +10332,51 @@ export function apply(ctx, rawConfig = {}) {
       // 5. 记忆根目录可访问（文件回退路径仍然需要）
       checks.push({ name: 'root:readable', ok: syncPathExists(store.root) })
 
+      // 6. ★ 记忆根目录**可写**（2026-12-14，待办 J7）
+      //
+      // ## 为什么必须单独一项
+      //
+      // 上一项 `root:readable` 走 `syncPathExists()` = 只有 `statSync`，
+      // 它证明的是**路径存在**，不是**现在还能往里写**。
+      // 「根被 icacls /deny 改成只读 / 磁盘满 / ACL 被改 / 网络盘掉线」这几种
+      // 状态下，文件全都还在、`statSync` 全都成功 —— `root:readable` 一路全绿，
+      // **致命状态在面板上完全看不出来**，直到某轮真去写流水才失败。
+      //
+      // 判据和启动探针 `checkWritableRoot()` 用的是同一个函数
+      // （`probeRootWritable()`，模块级）：真写一个探针文件再删。
+      // 不共用就会出现「日志说不能写、health 说能写」这种自相矛盾。
+      //
+      // ⚠️ 这是**真写盘**。本函数现在会被周期调用（heartbeat 每 3 次 = 15 分钟，
+      //    见 heartbeat 处注释），频率就是按「写盘不能太勤」定的 ——
+      //    不要把它接到每轮/每条消息上。
+      // ⚠️ 探针失败**只记 ok:false，不抛**：`probeRootWritable` 内部已全 catch，
+      //    这里再包一层只会重复。
+      //
+      // ★ 2026-12-14：**把探针的 message 留下**（`detail`）。
+      //   为什么必须留 —— 这与 C6（log.ps1 的 catch）是**同一个病**：
+      //   失败信息是现成的，却只取了 `.ok` 把它丢掉。留在后果是：
+      //   面板上只看到 `root:writable` 这一项 FAIL，**看不出是只读、磁盘满、
+      //   目录不存在还是路径非法** —— 而这几种的处置方式完全不同
+      //   （改 ACL / 清理空间 / 重建目录 / 改配置）。
+      //   判据照抄 C6：**这个字段缺了，我会不会看不出自己该做什么？** 会，就得留。
+      const writableProbe = probeRootWritable(store.root)
+      checks.push({
+        name: 'root:writable',
+        ok: writableProbe.ok,
+        detail: writableProbe.ok ? '' : writableProbe.message,
+      })
+
       const failed = checks.filter((c) => !c.ok)
+
+      // ★ 2026-12-14：明细里带上 `detail`（若该检查项提供了）。
+      //
+      // 只说 `FAIL root:writable` 是不够的 —— 与 C6 同一条判据：
+      // **这个字段缺了，看日志的人会不会看不出该做什么？** 会。
+      // 「只读 / 磁盘满 / 目录不存在」处置完全不同，而探针本来就把原因放在
+      // `message` 里了，只打名字等于把它丢掉。
+      // 没有 detail 的项保持原样（不追加空括号，避免把既有格式搞乱 ——
+      // `healthState.failed` 等消费方是按名字匹配的）。
+      const detailOf = (c) => (c.detail ? `${c.ok ? 'OK' : 'FAIL'} ${c.name}: ${c.detail}` : `${c.ok ? 'OK' : 'FAIL'} ${c.name}`)
 
       // 把结论落到 healthState，供面板和 /memory status 读取
       healthState.checked = true
@@ -9902,12 +10384,12 @@ export function apply(ctx, rawConfig = {}) {
       healthState.total = checks.length
       healthState.failed = failed.map((c) => c.name)
       healthState.checkedAt = new Date().toISOString()
-      healthState.detail = checks.map((c) => `${c.ok ? 'OK' : 'FAIL'} ${c.name}`)
+      healthState.detail = checks.map(detailOf)
 
       diag('health-check', {
         total: checks.length,
         failed: failed.length,
-        detail: checks.map((c) => `${c.ok ? 'OK' : 'FAIL'} ${c.name}`),
+        detail: checks.map(detailOf),
       })
 
       if (failed.length > 0) {
@@ -9985,6 +10467,37 @@ export function apply(ctx, rawConfig = {}) {
   // `timer.unref()` 让这个定时器**不阻止进程退出**。不调用的话，
   // 插件会让宿主进程无法正常关闭（Node 的事件循环会一直有待办定时器）。
   const HEARTBEAT_MS = 5 * 60 * 1000
+
+  /**
+   * 每 N 次心跳重跑一次健康自检（2026-12-14，待办 J7）。
+   *
+   * ## 为什么必须重跑
+   *
+   * 此前 `runHealthCheck` **一生只跑一次**（`apply` 末尾那个 600ms 定时器，
+   * 全文件仅此一个调用点）。于是：
+   *   · `healthState.checkedAt` 永远停在启动那一刻；
+   *   · 启动之后才发生的状态变化（根被改成只读、库文件被删、路由被摘）
+   *     **永远不会被发现**；
+   *   · 每 5 分钟的 `heartbeat` 只是把那次**陈旧结论原样再报一遍**：
+   *     `diag('heartbeat', { healthy: healthState.checked ? healthState.ok : null })`
+   *     —— 它读的是缓存，不是重新验证。
+   *
+   * ## 为什么是 3 次 = 15 分钟
+   *
+   * 自检里有一项是真写盘的写探针（`root:writable` → `probeRootWritable()`）。
+   * 写盘频率不能高：网络盘、杀软实时扫描下每次都可能慢到几十上百毫秒。
+   * 而它要抓的是「根被改成只读」这种**长期**状态，不是秒级抖动 ——
+   * 15 分钟足够发现，又不会让日志和磁盘被探针刷屏。
+   *
+   * ## 安全性
+   *
+   * `runHealthCheck` 内部整体包在 try/catch 里、只做只读检查 + 一次探针写删，
+   * 是幂等的；重跑不会重复注册任何东西，也不会累积状态
+   * （`healthState` 每次都被整体重写）。
+   */
+  const HEALTHCHECK_EVERY_BEATS = 3
+  let beatsSinceHealthCheck = 0
+
   const heartbeat = () => {
     healthState.lastBeat = Date.now()
     // healthy 用 `healthState.checked && healthState.ok`，不是直接 `healthState.ok`。
@@ -9996,6 +10509,23 @@ export function apply(ctx, rawConfig = {}) {
     //   2026-11-16 22:36 实测踩到：重载后第一行就是 healthy:false。
     // healthy 只表达"心跳发生时自检是否通过"，未检查 ≠ 不健康。
     diag('heartbeat', { healthy: healthState.checked ? healthState.ok : null })
+
+    // ★ 2026-12-14（J7）：周期性重跑自检，让上面那句 healthy **不是陈旧缓存**。
+    //
+    // ⚠️ 计时器纪律：这里**不能**再起一个 setTimeout/setInterval。
+    //    重跑就挂在这个已有的 heartbeat 上（它本身已有 unref + ctx.effect 清理），
+    //    新造定时器只会多一个要清理的东西 —— 待办 Y 的事故形态正是这个。
+    beatsSinceHealthCheck += 1
+    if (beatsSinceHealthCheck >= HEALTHCHECK_EVERY_BEATS) {
+      beatsSinceHealthCheck = 0
+      try {
+        runHealthCheck()
+      } catch (error) {
+        // 理论上 runHealthCheck 自己全 catch 过；这里兜底是因为它在
+        // setInterval 回调里，抛出去会变成 uncaughtException 打掉宿主进程。
+        diag('health-recheck-FAILED', { message: String(error?.message ?? error) })
+      }
+    }
   }
   const timer = setInterval(heartbeat, HEARTBEAT_MS)
   timer.unref?.() // 不阻止进程退出（某些宿主环境可能没有 unref）
@@ -10112,7 +10642,7 @@ export function apply(ctx, rawConfig = {}) {
   //   补记已经跑通且更便宜，就没有理由再养一条更贵的路。
   //
   //   顺带一条对**别处**也成立的结论（2026-11-20 排查时发现）：
-  //   `D:\workspace\dsh-soul-main` 的 `src/host-runner.js` 用的是**嵌套
+  //   `D:\workspace\another-plugin-main` 的 `src/host-runner.js` 用的是**嵌套
   //   `request: { parent, prompt, ... }` 写法**，而交接单 §2.2 说扁平 spec 才对。
   //   两说必有一错，**但已不重要** —— 本插件不再用子代理，
   //   这条分歧不该再花时间验。留在这里只为让下一个人别重复排查。
@@ -10174,6 +10704,18 @@ export function apply(ctx, rawConfig = {}) {
    * `Set` 保序，丢第一个就是丢最旧的。
    */
   const BACKFILL_DONE_LIMIT = 500
+
+  /**
+   * 补记失败重试的次数上限与间隔（2026-12-14，B1）。
+   *
+   * 「可重试」原来只释放 key：任务早已 shift 出队，而同一 `${sid}:${turn}` 的
+   * turn/end 只来一次，这条任务在进程生命周期内**永久丢失**（硬约束 15 = 该记没记）。
+   * 现在可重试失败会重新入队并延迟再泵（见 `scheduleBackfillRetry`）；
+   * 最多重试 `BACKFILL_RETRY_MAX` 次，超过就 `backfill-gave-up` 放弃 ——
+   * 上限同时保证既不会无限循环、也不会把队列撑到无限增长。
+   */
+  const BACKFILL_RETRY_MAX = 2
+  const BACKFILL_RETRY_DELAY_MS = 60000
 
   /** 正在跑的数量。并发上限 1 —— 不与用户正常对话抢模型配额。 */
   let backfillBusy = false
@@ -10432,6 +10974,8 @@ export function apply(ctx, rawConfig = {}) {
       // ★ 2026-11-20：模型那一步的失败要分「临时」与「永久」。
       //
       //   · 超时 / 流中断 / provider 抖 → **可重试**（隔一轮再来多半就好）
+      //     （2026-12-14 B1：这句从今天起是真的 —— 可重试失败会重新入队、
+      //       延迟 60s 再泵、最多 2 次；修复前只释放 key，任务永久丢失）
       //   · 空回复 / 没有可用模型 / 根本没有 prepareCall → **不可重试**
       //     （重试一万次结果一样，且会在日志里刷屏）
       //
@@ -10554,6 +11098,10 @@ export function apply(ctx, rawConfig = {}) {
    * 现实里最常失败的是「模型调用超时 / 网络抖一下 / 服务端刚重启路由还没注册」，
    * 这些恰恰是重试一次就能好的。永久放弃等于把它们全当成数据丢失。
    *
+   * 2026-12-14 B1：释放之后紧接着会有 `scheduleBackfillRetry` 重新入队 ——
+   * 调用顺序必须是「先释放、后重入队」，反了会被 `enqueueBackfill`
+   * 的幂等检查（`backfillDone.has`）拦住，重试就永远不会发生。
+   *
    * ⚠️ 定义必须放在 `pumpBackfill` **之前**：它在 pump 的 catch 里被调用。
    *    `const` 的 TDZ 是运行时才抛，`node --check` 查不出来（2026-11-18 实踩）。
    */
@@ -10574,27 +11122,76 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
+  /**
+   * 把一条可重试的失败任务重新入队并延迟再泵（2026-12-14，B1）。
+   *
+   * ## 为什么需要它
+   *
+   * `pumpBackfill` 是先 `shift` 出队再跑的：跑到失败这一刻，任务**早就不在队列里**，
+   * 「可重试」只做了 `releaseBackfillKey`（允许重来），却没有任何东西会再来 ——
+   * 同一 `${sid}:${turn}` 的 turn/end 只来一次，这条任务在进程生命周期内永久丢失。
+   * 注释里承诺的「隔一轮再来多半就好」在 B1 之前从来没有兑现过。
+   *
+   * ## 规则（用户已确认的方案）
+   *
+   *   · 调用方必须先 `releaseBackfillKey`、再调这里（顺序反了会被幂等检查拦住）；
+   *   · 最多重试 `BACKFILL_RETRY_MAX` 次：attempts 达到上限 → `backfill-gave-up`，
+   *     既不无限循环，也不让队列无限增长；
+   *   · 重入队的任务带 `notBefore`，未到点前 `pumpBackfill` 不碰它 ——
+   *     否则 pump 末尾那个队尾 kick（`setTimeout(pumpBackfill, 0)`）会在重入队后
+   *     几毫秒内把它再泵出来，`BACKFILL_RETRY_DELAY_MS` 的「延迟再泵」完全落空；
+   *   · 真正的再泵由这里安排的延迟 kick 负责，`.unref?.()` 不阻塞进程退出。
+   *
+   * ⚠️ 它引用的 `pumpBackfill` / `enqueueBackfill` 都定义在它**之后** ——
+   *    `const` 的 TDZ 只在「定义执行前真的被调用」时才抛，而它只在 pump
+   *    运行中被调用，那时全部定义早已就位（与 `releaseBackfillKey` 同一判据）。
+   *
+   * @param {{key: string, attempts?: number}} task 失败的那条任务（attempts 尚未加一）
+   */
+  const scheduleBackfillRetry = (task) => {
+    if ((task.attempts ?? 0) < BACKFILL_RETRY_MAX) {
+      const attempts = (task.attempts ?? 0) + 1
+      enqueueBackfill({ ...task, attempts, notBefore: Date.now() + BACKFILL_RETRY_DELAY_MS })
+      diag('backfill-retry', { key: task.key, attempts, delay: BACKFILL_RETRY_DELAY_MS })
+      const kick = setTimeout(pumpBackfill, BACKFILL_RETRY_DELAY_MS)
+      kick.unref?.()
+    } else {
+      diag('backfill-gave-up', { key: task.key, attempts: task.attempts ?? 0 })
+    }
+  }
+
   /** 串行泵：同一时刻只跑一条，避免和用户正常对话抢模型配额。 */
   const pumpBackfill = async () => {
     if (backfillBusy) return
     if (backfillQueue.length === 0) return
+    // ★ 2026-12-14（B1）：队头若是还没到点的重试任务，这次泵空手而回。
+    //
+    //   重试任务重新入队后，队尾 kick（下面那个 `setTimeout(pumpBackfill, 0)`）
+    //   和 turn/end 的 kick 都会在几毫秒内把它再泵出来 —— 那等于把
+    //   `BACKFILL_RETRY_DELAY_MS` 的「延迟再泵」整个绕过，三次尝试挤在一起，
+    //   provider 的抖动多半还没恢复。真正的再泵由 `scheduleBackfillRetry`
+    //   安排的延迟 kick 负责，到点之后这里自然放行。
+    const head = backfillQueue[0]
+    if (typeof head?.notBefore === 'number' && head.notBefore > Date.now()) return
     backfillBusy = true
     const task = backfillQueue.shift()
     try {
       const outcome = await runBackfillTask(task)
       if (outcome.ok) diag('backfill-done', { key: task.key, ...outcome.detail })
       else diag('backfill-failed', { key: task.key, ...outcome.detail })
-      // ③ 失败可重试：见下面 `backfillDone.delete` 那段
+      // ③ 失败可重试：先放 key，再重新入队（2026-12-14 B1，见 `scheduleBackfillRetry`）
       if (!outcome.ok && outcome.retryable === true) {
         releaseBackfillKey(task.key)
+        scheduleBackfillRetry(task)
       }
     } catch (error) {
       diag('backfill-threw', {
         key: task.key,
         message: String(error?.message ?? error).slice(0, 200),
       })
-      // 抛出来的（含 pump 自身的守卫超时）也允许重试
+      // 抛出来的（含 pump 自身的守卫超时）也允许重试 —— 2026-12-14 B1 起是真的重试
       releaseBackfillKey(task.key)
+      scheduleBackfillRetry(task)
     } finally {
       // ★ 2026-11-20：`backfillBusy` 必须无条件放开。
       //
@@ -10661,6 +11258,8 @@ export function apply(ctx, rawConfig = {}) {
 
       if (sid === null) return
 
+      // C6（2026-12-14）：闸门读点都是「与当前 turn ===」比较、跨轮必不命中 —— turn/end 清掉本会话键，下轮 set 重建；置于 turnIsInt 之前，非整数 turn 收尾也清。
+      fatfishSteerGuard.delete(`${FATFISH_STEER_GUARD_KEY}:${sid}`)
       if (!turnIsInt) {
         diag('turn-end-skip-noint-turn', {
           sid: sid.slice(0, 12),
@@ -10818,7 +11417,22 @@ export function interpretRequestBody(buffer, maxBytes = MAX_REQUEST_BODY_BYTES) 
   } catch (e) {
     throw new Error(`请求体不是合法 JSON：${String(e?.message ?? e)}`)
   }
-  if (parsed === null || typeof parsed !== 'object') throw new Error('请求体必须是 JSON 对象')
+  // ⚠️ 2026-12-14（Y7）：**数组也要拒**。
+  //
+  // 原判据只有 `typeof parsed !== 'object'`，而 `typeof [] === 'object'`，
+  // 于是 `[]` / `[1,2,3]` 被当成合法请求体放行（攻击测试实测）。
+  //
+  // 为什么必须补这一刀，而不是「反正打不出东西就算了」：
+  // 放行后各路由读字段全都得到 `undefined`，于是走「缺参数」分支 ——
+  // 表面上都被 400 拦住了，但那是**每个 handler 各自凑巧兜住**，
+  // 不是闸门在拦。哪天某条路由加了「字段缺失时用默认值」的便利写法，
+  // 数组就会变成一条真实的绕过路径。**判据要守在自己该守的那一层**。
+  //
+  // 判据：合法请求体只有两种形态 —— `{}` 或 `{"k":v,...}`。
+  // 数组、字符串、数字、布尔、null 一律拒（它们都不是「对象」的语义）。
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('请求体必须是 JSON 对象')
+  }
   return parsed
 }
 

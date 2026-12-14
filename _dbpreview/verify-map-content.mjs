@@ -127,7 +127,7 @@ let wrong = 0
 for (let i = 0; i < mapLines.length; i++) {
   const line = mapLines[i]
   if (/^##\s+/.test(line)) sec = secFile(line)
-  for (const m of line.matchAll(/`([A-Za-z_$][\w$]{2,}(?:\.[a-zA-Z]+)?)`\s*[（(]\s*\*{0,2}L(\d{3,4})/g)) {
+  for (const m of line.matchAll(/`([A-Za-z_$][\w$]{2,}(?:\.[a-zA-Z]+)?)`\s*[（(]\s*\*{0,2}L(\d{3,5})/g)) {
     const sym = m[1]
     if (NOT_SYMBOL.test(sym)) continue
     const no = Number(m[2])

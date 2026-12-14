@@ -6,7 +6,6 @@
 
 仅依赖 DSH 客户端内置的 Node.js 原生 SQLite 模块，**零第三方运行时依赖**。
 
----
 
 ## 设计取舍：不注册任何工具
 
@@ -109,12 +108,16 @@ dsh plugin --profile <profile> add <clone 路径>/dsh-fatfishdream-memory
 安装成功的判据是日志出现：
 
 ```
-[health-check-verdict] 通过：10 项全部就位
+[health-check-verdict] 通过：11 项全部就位
 ```
 
-十项为：五个事件监听（`session/event` / `tools/result` / `agent/turn-stopping` /
-`agent/created` / `agent/pre-step`）、注入层、`/memory` 命令、HTTP 路由、库可读、根目录可读。
+十一项为：五个事件监听（`session/event` / `tools/result` / `agent/turn-stopping` /
+`agent/created` / `agent/pre-step`）、注入层、`/memory` 命令、HTTP 路由、
+库可读、根目录可读、根目录可写。
 任一缺失会在日志里列出失败项 —— 这是排查「DSH 升级后插件静默失效」的第一现场。
+
+> ⚠️ **判据是「全部就位」这个措辞，不是那个数字** —— 项数会随后续版本增减。
+> 拿项数当判据，会在某次版本变化后被自己误导（文档里曾长期写 10 项，实际已是 11 项）。
 
 ---
 
@@ -315,16 +318,46 @@ $env:DSH_BASE = $env:DSH_WEB_URL
 
 | 项 | 值 |
 |---|---|
-| 包版本 | `1.4.4`（MIT） |
-| schema | v5 |
-| 代码规模 | `index.js` **约 9700 行** / `client.js` 约 2800 / `db-store.mjs` 约 1800 / `db-schema.mjs` 约 520。⚠️ **不写死精确行数** —— 它每次改代码都会漂，且没人会记得同步（2026-11-29 实测这行原来写的是 9133/2744/1791/478，实际已是 9743/2782/1804/520，**四个数全偏**）。要精确值：`Get-Content <文件> \| Measure-Object -Line` |
-| HTTP 路由 | 22 条 |
-| 回归测试 | **N 个脚本 + 47 个变异**（锚点须 47/47 匹配，真跑全 KILLED）。⚠️ **脚本数不写死** —— 2026-11-29 是 88，但随时会变（这行曾写「80」，两轮改动后就成了假话），**唯一真相是 `run-all.mjs` 的 `SCRIPTS` 数组**（`node _dbpreview/run-all.mjs` 最后一行会报 `TOTAL=N`） |
+| 包版本 | `1.4.5`（MIT） |
+| schema | v6 |
+| 代码规模 | `index.js` **约 1.14 万行** / `client.js` 约 3400 / `db-store.mjs` 约 2100 / `db-schema.mjs` 约 560。⚠️ **不写死精确行数** —— 它每次改代码都会漂，且没人会记得同步（2026-12-15 实测本行原本写 9700/2800/1800/520，实际已是 11438/3403/2129/564，**四个数全偏**）。要精确值：`Get-Content <文件> \| Measure-Object -Line` |
+| HTTP 路由 | 26 条 |
+| 回归测试 | **N 个脚本 + 47 个变异**（锚点须 47/47 匹配，真跑全 KILLED）。⚠️ **脚本数不写死** —— 2026-11-29 是 88，但随时会变（这行曾写「80」，两轮改动后就成了假话），**唯一真相是 `run-all.mjs` 的 `SCRIPTS` 数组**（`node _dbpreview/run-all.mjs` 最后一行会报 `TOTAL=N`，2026-12-15 实测 **117**） |
 | 每轮注入 | **6~8 KB**（`injectedBytes` 实测 6037~8153，1434 个样本；随记忆数据量浮动，**不是固定值**） |
 | 第三方依赖 | 零（仅 Node 内置模块） |
 | 平台 | Windows 已实测；macOS / POSIX 有平台分支与 31 条回归，**未在真机验证** |
-| 健康自检 | 启动后核验 10 项挂载点（5 个事件 + 注入 + 命令 + 路由 + 库 + 根目录）。⚠️ 项数随后续版本增减，**判据是「全部就位」这个措辞，不是那个数字** |
-| 覆盖度 | 顶层函数 **107/193 被回归真正执行**（另有 59 个只被按名定位、27 个零覆盖 —— `meta-audit-coverage.mjs` 现算）。⚠️ 这个数**每次加删函数都会变**，以脚本现算为准 |
+| 宿主兼容 | **DSH 0.3.0-rc.2 已实测**；1.4.5 是最后一版向下兼容 `0.2.2-rc.5`，**1.4.6 起只适配 `0.3.X`** |
+| 健康自检 | 启动后核验 11 项挂载点（5 个事件 + 注入 + 命令 + 路由 + 库 + 根目录）。⚠️ 项数随后续版本增减，**判据是「全部就位」这个措辞，不是那个数字** |
+| 覆盖度 | 顶层函数 **129/215 被回归真正执行**（另有 60 个只被按名定位、26 个零覆盖 —— `meta-audit-coverage.mjs` 现算，2026-12-15 实测）。⚠️ 这个数**每次加删函数都会变**，以脚本现算为准 |
+
+### 相对 1.4.4 的变更（1.4.5，2026-12-15）
+
+> **本版主线：补齐「在旧宿主与新宿主上都不出错」的兼容面，并清掉五处会静默丢数据/静默失败的缺陷。**
+> 外加一处 PS 5.1 兼容批量修复（Windows 测试机上 `log.ps1` 跑不起来的三层原因）。
+> **schema 仍是 v6，无迁移，升级无需任何操作。**
+
+> ⚠️ **兼容性说明（本版是最后一个「双宿主」版本）**
+> 1.4.5 **向下兼容 DSH `0.2.2-rc.5`，同时已适配 `0.3.0-rc.2`** —— 两者都实测可用。
+> **从 1.4.6 起只对 DSH `0.3.X` 适配**，不再保证 `0.2.2-rc.5` 及更早宿主上可用。
+> 仍停留在 0.2.2 的用户请**固定使用 1.4.5**，不要跟着升级。
+
+| 类别 | 内容 |
+|---|---|
+| **修复：GUI 编辑情绪正文必 400** | 更新正文时对非 `logs` 表写死了 `SELECT text,topic`，而 `emotion` 表没有 `topic` 列 → 语句先抛错。现按实际列查。回归 `selfcheck-emotion-updatetext`（21 断言 + 变异） |
+| **修复：purge / 硬删除遇到 FTS 脏行会卡死** | 两处直接调 `removeFts` → 换成 `removeFtsRowSafe`。否则索引里存在脏行时，删除操作会一直失败。回归 `selfcheck-fts-safe-delete`（56 断言，还原旧代码必红） |
+| **修复：补记兜底的「可重试」其实没有重试路径** | 瞬时失败的那一轮会**永久丢失**。现加 `scheduleBackfillRetry`（最多重试 2 次、60s 延迟泵、`notBefore` 闸门），超限留 `backfill-gave-up` 痕迹。断言 43 → **126** + 5 变异 |
+| **加固：`/entry/upgrade-global` 补入危险路由闸门** | 「把项目规则升级为全局」影响**所有项目**的注入且不可逆，此前不在危险清单。现要求意图头 + GUI 二次确认（危险路由 10 → 11 条） |
+| **修复：`log.ps1` 在 Windows PowerShell 5.1 下跑不起来（三层原因）** | ①**BOM**：无 BOM 的 `.ps1` 被 5.1 按 ANSI 解码，中文注释直接 ParserError → 模板首字符加 BOM，`verify-eol` 新增第 ④ 段守着<br>②**请求体编码**：5.1 传字符串 body 按 ANSI 编码，中文全变 `?`、中文 topic 被 400 拒收 → 改发 UTF-8 字节<br>③**完整性级别**：DSH 沙箱给工作区打 `Low` 标签，5.1 在 `RemoteSigned` 下**拒绝执行 Low IL 的未签名脚本**（PS 7 不检查，所以「本机能跑、测试机不能跑」）→ 两条创建分支都抬到 `Medium`，且**每次真读**（缓存版会让「外力降回 Low 后再也不抬」且日志说谎，已否决）。**这就是硬约束「派生脚本三条硬前提」的由来** |
+| **修复：icacls 判据依赖英文输出** | 抽 `parseIntegrityOutput`（英文文案 + SID 双判据），当前行为一字不差。`selfcheck-script-integrity` 26 → **58** 断言 |
+| **性能：擦除器 O(n²) 回溯** | `MEM_STRIP_RE` 加同口径阻断 + `{0,5000}?` 上界；20000 行极端密度 **1004ms → 1.00ms**，合法形态 30/30 逐字节等价 |
+| **性能：`agent/created` 同步 icacls ~26ms × N** | 改真异步 + fire-and-forget；**「每次真读」一字未动** |
+| **性能：`readHeartbeat` 裸读盘 80.8µs/条** | 换 `readCached` → **6.8µs**；ENOENT 显式抛回以保诊断 |
+| **适配：DSH 0.3.0 路由鉴权** | 注册路由时显式声明 `auth: 'anonymous'`。该字段 0.2.2-rc.2+ 才有，默认 `required`；0.3.0 起不声明则**无凭据的本机 HTTP 调用被拒**（测试机 VM 实测 401，导致模型写不进流水）。属「超集字段」：0.2.2-rc.5 忽略之，实测无害。来源校验与危险路由意图头不变 |
+| **新增回归与故障注入** | `selfcheck-route-hardening`（76 断言，含真实删除路由的令牌重放/TOCTOU/UNC 拒绝）、`faultinject-route-hardening`（6 变异全部 KILLED）。回归面 110 → **117** 脚本 |
+
+**说明**：本版两项修复（损坏 `state.json` 后的 policy 静默重建、删除令牌的错误提示顺序）
+都没有放宽任何安全闸 —— 令牌仍是一次性、指纹仍有效、TOCTOU 仍返回 409。
+完整记录见 [CHANGELOG](CHANGELOG.md) 1.4.5 一节。
 
 ### 相对 1.4.3 的变更（1.4.4，2026-12-12）
 
@@ -353,7 +386,7 @@ $env:DSH_BASE = $env:DSH_WEB_URL
 | 项 | 以前 | 现在 |
 |---|---|---|
 | 记忆目录权限 | Windows 继承出来的默认 ACL：`BUILTIN\Users: 读` + `Authenticated Users: 改` —— **同机任何用户账号都能读走全部对话原文** | 启动时收窄到「只有当前用户」，`memory.db` / `-wal` / `-shm` 一并处理 |
-| 不可逆操作（`/purge`、`/root/move`、`/scope/rename`、`/entry/delete`、`/vacuum`、`/project/move`） | 同源页面即可触发，一次误触就是不可逆的数据损失 | 要求 `x-dsh-memory-intent: 1`；跨站 fetch 会因 CORS 预检失败而发不出 |
+| 不可逆操作（`/purge`、`/root/move`、`/scope/rename`、`/entry/delete`、`/vacuum`、`/project/move`、`/entry/upgrade-global`） | 同源页面即可触发，一次误触就是不可逆的损失（删改丢数据；把项目规则升成全局则影响所有项目的注入） | 要求 `x-dsh-memory-intent: 1`；跨站 fetch 会因 CORS 预检失败而发不出 |
 
 **边界说清楚**：NTFS 的 ACL 认用户不认程序，所以以你身份运行的其他程序仍能读这个库 ——
 这是本地应用的通用边界。记忆库是明文 SQLite，DB Browser 之类的工具能直接打开它。
@@ -402,7 +435,7 @@ $env:DSH_BASE = $env:DSH_WEB_URL
 | **修复：死代码检测盲区** | `verify-functions` 认不出**单参数无括号**箭头函数 `const x = a =>`（源码中 0 处 = 潜伏盲区，但代码一写就漏且不报错）；参数跨行改为**显式报出并让脚本变红** |
 | **修复：一句错话** | 输出长期打印「只检查 `function` 声明，`const x = () => {}` 不在范围」——**这是假的**，箭头函数从 `670859b` 起就在扫描范围里。那句免责声明是 1.4.0 加的，写窄了，还被拿去把**「零测试覆盖」**误诊成**「检测器看不见」**。已在 4 份文档 + 1 个技能改正 |
 | **新增：10 个回归脚本** | `selfcheck-db-rebind-close` / `selfcheck-heartbeat-delete` / `selfcheck-pointer-corrupt` / `selfcheck-migrate-root` / `selfcheck-timer-disposer` / `selfcheck-serialize` / `verify-l-ranges` / `verify-eol` / `verify-agents-size` / `selfcheck-arrow-detection`（+ 配套 `faultinject-*`） |
-| **修复：守卫误拦占位符** | `tool-check-staged.mjs` 把 `C:\Users\<用户名>\` 这种**修复动作本身**拦住了。⚠️ 初版判据用「全大写就放过」被自证抓到 —— `ZC` 被判成占位符而它恰是本机账号名 |
+| **修复：守卫误拦占位符** | `tool-check-staged.mjs` 把 `C:\Users\<用户名>\` 这种**修复动作本身**拦住了。⚠️ 初版判据用「全大写就放过」被自证抓到 —— `sampleuser` 被判成占位符而它恰是本机账号名 |
 | **修复：文档 12 处过期事实** | `README` 代码规模四个数全偏 / 脚本数 80→88 / `AGENTS.md` 86→88 / 地图 112→111 / doc-links 82→86 / `TOTAL=84`→88 / 审查判据 4 处写死 86。**改法不是刷新数字，是改成「以 `SCRIPTS` 为准」** |
 
 > **仍有 1 项未解决**：**B**（迁移窗口内写进旧库）。已列入 `docs/TODO.md`，未开工。

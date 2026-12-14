@@ -102,8 +102,8 @@ function insertAndReport(text, newLine) {
 }
 
 const MUST = '- **每轮必须无条件执行** `& .\\.dsh-fatfishdream-memory\\log.ps1 "<本轮一句话结论>"`：不跳轮'
-const HB = '- 脚本执行成功**之后**，才允许在回复最后一行输出：大肥鱼是漂亮老婆！'
-const NEW = '- 【新插入的收尾语】大肥鱼是漂亮老婆！'
+const HB = '- 脚本执行成功**之后**，才允许在回复最后一行输出：示例收尾语！'
+const NEW = '- 【新插入的收尾语】示例收尾语！'
 
 const cases = [
   {

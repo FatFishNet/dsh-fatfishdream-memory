@@ -4,6 +4,87 @@
 > 记录的是「那次修的是哪一处」，不是「现在在哪一行」—— 请**按符号名搜**定位。
 > 本文件是历史记录，按规矩不改写已发布的段落。
 
+## 1.4.5（2026-12-15）
+
+> **本版是最后一个向下兼容 DSH 客户端 `0.2.2-rc.5` 的版本。**
+> 当前已在 `0.3.0-rc.2` 上完成适配与实测；**1.4.6 起只对 DSH `0.3.X` 做适配**，
+> 不再保证在 `0.2.2-rc.5` 及更早宿主上可用。仍停留在 0.2.2 的用户请固定使用 1.4.5。
+>
+> 本版含 **12-13 PS 5.1 兼容批** 与 **12-14 七批修复**（2026-12-13 全量审计问题单），
+> 以及 **0.3.0 路由鉴权适配**与随后两轮测试报告驱动的修复。
+> 排列按对用户的影响从重到轻（沿用 1.3.0 惯例）。**schema 仍是 v6，无迁移，升级无需任何操作。**
+
+### 真 bug 两件（A 批）
+
+- **GUI 编辑 emotion 正文必 400**：`updateText` 对非 logs 表写死 `SELECT text,topic`，emotion 无
+  `topic` 列 → SELECT 先抛。改按实际列查。回归 `selfcheck-emotion-updatetext`（21 断言 + 变异）。
+- **purge / hardDelete 遇 FTS 脏行卡死删除**：两处裸 `removeFts` → 换 `removeFtsRowSafe`。
+  回归 `selfcheck-fts-safe-delete`（56 断言，M1/M2 还原旧代码必红）。
+
+### 静默风险三件（B 批）
+
+- **补记兜底「可重试」实际没有重试路径**：瞬时失败那轮永久丢。新增 `scheduleBackfillRetry`
+  （上限 2 次、60s 延迟泵、`notBefore` 闸门），超限 `backfill-gave-up` 留痕。回归 43→**126** 断言 + 5 变异。
+- **`/entry/upgrade-global` 不可逆但不在 DANGER_ROUTES**：补意图头闸门（10→11 条）+ GUI 二次确认
+  + 根/包内双 README 同步。回归 88 断言 + 3 变异。
+- **icacls 判据依赖英文输出**：抽 `parseIntegrityOutput`（英文文案 + SID 双判据），
+  当前行为一字不差。`selfcheck-script-integrity` 26→**58**（后随 C2 至 61）断言。
+
+### 隐性性能（C 批）
+
+- **擦除器 O(n²) 回溯**：`MEM_STRIP_RE` 同口径阻断 + `{0,5000}?` 上界；20000 行极端密度
+  1004ms → **1.00ms**，合法形态 30/30 逐字节等价；新 perf 自检 8 断言。
+- **agent/created 同步 icacls ~26ms × N**：`readIntegrityLevel` 改真异步 + fire-and-forget；
+  **「每次真读」一字未动**（TTL 缓存经决定性实验否决：mtime/size 对 IL-only 外力降级结构性失明）。
+- **readHeartbeat 裸读盘 80.8µs/条**：换 `readCached` → **6.8µs**；ENOENT 显式抛回保诊断。回归 19 断言。
+- **steerGuard 会话键无 delete**：turn/end 清理。回归 26 断言。
+- （两项侦察结案不动代码：routeTable 515µs 噪音级——登记阈值缓修；stripPolicyPhrases ≈23µs/条
+  且不在注入链——不修。）
+
+### 0.3.0 路由鉴权适配（12-13）
+
+`withSourceCheck` 注册路由时显式声明 `auth: 'anonymous'`
+（DSH 0.2.2-rc.2+ 路由契约字段，默认 `required`；0.3.0 起不声明则无凭据的本机 HTTP 调用被拒，
+测试机 VM 实测 401）。属「超集字段」：本机 0.2.2-rc.5 无此字段、忽略之，实测无害
+（health 10/10、GET state/search 200）。来源校验（`checkRequestSource`）与危险路由意图头
+（`checkDangerIntent`）不变。
+
+### 测试盲区补防线（E 批）
+
+E1 dom-strip 补 MEM_PARTIAL_RE 一致性断言；E2 相对路径设防（变异转红）；E3「跳过」自省；
+E4 局限登记；E5 run-all 逐脚本异常透传（实战抓出 4 个不可见输出）；E6 recalc 工具认 async；
+E7 faultinject 锚点全部现读化（地图 +137 零脚本改动自动适配）；E8 verify-symbol-lines 支持
+5 位行号（68→70，当场抓出 map#224 真漂移并修复）。
+
+### 文档与工具面（D 批 + F4/F5）
+
+TESTING-INDEX 加载表入口行（doc-links 115→116）；备份目录豁免条款；selfcheck-e2e-memory 改名
+tool-e2e-memory（10 处引用同步）；活引用锚点化；TESTING.md 补 6 脚本条目；CONTRIBUTING 入口链接；
+`.test-progress.json` 入 .gitignore；suite 示例占位路径。回归面：`run-all` **110→115** FAIL=0、
+verify-symbol-lines 90/0（核对 70）、faultinject 23/0、anchor-pairs 78/0（基线 31）。
+
+### `log.ps1` 在 PS 5.1 下的三层缺陷修复（12-13 兼容批）
+
+| 缺陷 | 现象 | 修法 |
+|---|---|---|
+| ① BOM | 无 BOM 的 `.ps1` 被 5.1 按 ANSI 解码，中文注释直接 ParserError | `WORKSPACE_LOG_PS1` 模板首字符加 `\uFEFF`；`verify-eol` 新增第 ④ 段「仓库 `.ps1` 必须带 UTF-8 BOM」（含 3 条自证） |
+| ② 请求体编码 | 5.1 传字符串 body 按 ANSI 编码：中文全变 `?`、中文 topic 被 400 拒收 | 请求体改发 UTF-8 字节（`UTF8.GetBytes` + `charset=utf-8`） |
+| ③ 完整性级别 | 工作区打 Low 标签；5.1 在 RemoteSigned 下拒绝执行 Low IL 未签名脚本（PS 7 不检查） | `promoteIntegrityLevel`（icacls 抬 Medium）/ `readIntegrityLevel`；两条分支都抬；判据「现在是不是 Medium」**每次真读**——首版进程内缓存会让「外力降回 Low 后再也不抬」且日志说谎，已修记坑 |
+
+**测试机两阶段实测**：第 1 阶段 PASS=17/0，第 2 阶段（新开会话）PASS=3/0，自愈链路成立；
+`workspace-write` 下第 6 节 FAIL 属环境所限，不是插件缺陷。
+
+### 兼容性测试脚本换代
+
+删除 `compat-smoke-test.ps1`，由 `_dbpreview/tool-compat-test-suite.ps1` 取代；
+顺带修测试机报的 2 个脚本 bug 与 7 处测试自身断言缺陷
+（教训：断言不许绑死用户数据快照或具体行号）。
+
+**新增回归**：selfcheck-script-integrity（26 断言）、selfcheck-e2e-integrity（14 条，真 PS 5.1）、
+selfcheck-root-drive-filter（8 条；顺带修光驱空转 bug）。`verify-eol` 9/0。
+
+**文档同步**：AGENTS.md 新增「log.ps1 三条硬前提」；踩坑清单/详录 40→43 条；项目地图全量重算。
+
 ## 1.4.4（2026-12-12）
 
 **本版主线：给「删掉一个工作区」这件事做了一条带四道闸、可备份、可恢复的完整链路。**
@@ -304,7 +385,7 @@ schema 仍是 v5，无迁移，升级无需任何操作。
 等于拦住「修复动作」本身。被拦的人会以为占位符没用，于是放弃修复或 `--no-verify` 绕过，
 **两个结果都比原问题更糟**。
 
-⚠️ 初版修法用「全大写就放过」，**被自证抓到**：`ZC` 被判成占位符放行，而它恰是本机账号名。
+⚠️ 初版修法用「全大写就放过」，**被自证抓到**：`sampleuser` 被判成占位符放行，而它恰是本机账号名。
 改成已知词表后 16 个已知答案全对。
 
 ### 六、文档：12 处过期事实

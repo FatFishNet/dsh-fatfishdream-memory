@@ -31,7 +31,7 @@ function ownerOf(lineNo) {
 let n = 0
 mapLines.forEach((line, i) => {
   const owner = ownerOf(i + 1)
-  for (const m of line.matchAll(/\bL(\d{3,4})\b/g)) {
+  for (const m of line.matchAll(/\bL(\d{3,5})\b/g)) {
     const num = +m[1]
     const src = owner ? files[owner] : null
     const actual = src ? (src[num - 1] || '越界').trim().slice(0, 70) : '?'

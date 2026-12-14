@@ -46,7 +46,7 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, unlinkSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, unlinkSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -88,12 +88,12 @@ function findGit() {
   // ① 先试裸名（hook 场景最常见）
   if (canRun('git')) return 'git'
 
-  // ② 再试本机已知位置（VS 自带）
-  const candidates = [
-    'D:/Microsoft Visual Studio/18/Community/Common7/IDE/CommonExtensions/Microsoft/TeamFoundation/Team Explorer/Git/cmd/git.exe',
-    'C:/Program Files/Git/cmd/git.exe',
-    'C:/Program Files (x86)/Git/cmd/git.exe',
-  ]
+  // ② 再试本机已知位置（VS 自带的版本号**通配发现**，不写死安装版本；+ 两条通用路径）
+  const candidates = []
+  for (const drive of ['D:', 'C:']) {
+    try { for (const ver of readdirSync(`${drive}/Microsoft Visual Studio`)) candidates.push(`${drive}/Microsoft Visual Studio/${ver}/Community/Common7/IDE/CommonExtensions/Microsoft/TeamFoundation/Team Explorer/Git/cmd/git.exe`) } catch { /* 该盘没装 VS：正常，继续试通用路径 */ }
+  }
+  candidates.push('C:/Program Files/Git/cmd/git.exe', 'C:/Program Files (x86)/Git/cmd/git.exe')
   for (const c of candidates) if (existsSync(c) && canRun(c)) return c
   return null
 }
@@ -216,8 +216,8 @@ function stagedSize(git, path) {
  *
  * ## ⚠️ 第一版判据写宽了，被自证抓到
  *
- * 第一版用的是「全大写就放过」。自证喂了 11 个已知答案，**`ZC` 被判成占位符放行了**
- * —— 而 `ZC` 恰恰是本机真实账号名。
+ * 第一版用的是「全大写就放过」。自证喂了 11 个已知答案，**`sampleuser` 被判成占位符放行了**
+ * —— 而 `sampleuser` 恰恰是本机真实账号名。
  *
  * 教训：全大写**不等于**占位符。很多真实账号名就是全大写（缩写用户名、公司规范）。
  * 所以改成**已知词表**，不用「形状」猜。词表之外一律当真实名 —— 方向是**多拦**，
@@ -228,7 +228,7 @@ function stagedSize(git, path) {
  * | `<用户名>` / `<user>` | 占位 | 尖括号在 Windows 文件名里非法 |
  * | `%USERPROFILE%` / `%USER%` | 占位 | 百分号同理 |
  * | `USER` / `USERNAME` / `PUBLIC` / `YOU` | 占位 | **词表内**惯例词 |
- * | `ZC` / `duowan` / `Administrator` | **真名** | 形状像真名；不在词表 |
+ * | `sampleuser` / `testacct` / `Administrator` | **真名** | 形状像真名；不在词表 |
  *
  * ⚠️ `Administrator` 是**真实存在的默认账号名**，必须算真名 ——
  *    别因为「看着像通用词」就放过，很多机器真的就叫这个。

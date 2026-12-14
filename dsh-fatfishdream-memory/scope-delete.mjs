@@ -189,8 +189,8 @@ export function deriveEffectiveScope(entry, key) {
 /**
  * 找出所有「有效 scope === target」的项目登记。
  *
- * 为什么需要：实测 `大白饭` 的 scope 是 `SoftTest`，而 `SoftTest` 自己也是
- * `SoftTest` —— 两个目录共用同一个 scope。按项目名删会误删两个项目，
+ * 为什么需要：实测 `proj-cn` 的 scope 是 `proj-new`，而 `proj-new` 自己也是
+ * `proj-new` —— 两个目录共用同一个 scope。按项目名删会误删两个项目，
  * 所以 GUI 必须按 scope 操作，并把「共用」标红。
  *
  * @param {Record<string, any>} projects

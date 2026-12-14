@@ -21,10 +21,21 @@
 >
 > | 脚本 | 断言 | 守什么 |
 > |---|---|---|
-> | `selfcheck-backfill-hidden-bugs` | 43 | 补记链六处隐性缺陷的回归信号：`logRouteHits` 清理位置、POST 超时、失败可重试、`retryable` 被读、显式 `scope` |
+> | `selfcheck-backfill-hidden-bugs` | 126 | 补记链七处隐性缺陷的回归信号：`logRouteHits` 清理位置、POST 超时、失败可重试、`retryable` 被读、显式 `scope`、**可重试失败真的重试（2026-12-14 B1：源码级 + 行为级 + 5 变异全红）** |
 > | `selfcheck-log-heartbeat-in-text` | 21 | 收尾语混进流水正文时**留痕**（只记录不拦截）。⚠️ 含一条反直觉断言：现场样本的 `hits` 必须 **=0**（正文写的是无感叹号的版本），那个 0 是正确行为 |
 >
 > 两者都从源码抽函数体执行，都带反向自证。
+>
+> ### 📌 2026-12-13 批新增的六个脚本（断言数 2026-12-14 实跑重填，抄自各自汇总行）
+>
+> | 脚本 | 断言 | 守什么 |
+> |---|---|---|
+> | `selfcheck-script-integrity` | 61 | `log.ps1` 的完整性级别（IL）必须被抬到 Medium：`parseIntegrityOutput` 双判据解析（合成样本，不碰 icacls）+ 故障注入（解析函数变异必须红；临时目录副本，不碰仓库文件） |
+> | `selfcheck-e2e-integrity` | 16 | 真跑 `ensureWorkspaceScripts()` 的端到端 IL 链路：真读已是 Medium → 跳过不重复抬；故障注入自证：摘掉抬升后文件必须回落 Low |
+> | `selfcheck-root-drive-filter` | 8 | 非系统盘候选必须排除「0 字节可用的只读盘（光驱）」（2026-12-13 修）；自证：删掉 `free>0` 过滤后光驱必须重新出现 |
+> | `verify-hard-constraints` | 9 | 硬约束 #1–#5 的**程序化静态校验**（不注册工具 / `parseJson` / 不得直写 `memory.db` 等，扫 4 文件） |
+> | `faultinject-hard-constraints` | 16 | 逐条证明上面五条判据**真的会红**（注入违规 → 校验器 exit=1 → 变红的确实是那一条） |
+> | `scripts-list` | — | 脚本索引生成器 / 新鲜度检查：`TESTING-INDEX.md` 必须与 `run-all.mjs` 的 `SCRIPTS` 一致（数量以 `SCRIPTS` 为准，不在这里写死；它不打印断言计数） |
 >
 > **本文件不是脚本总表** —— 完整清单只有一处真相：`_dbpreview/run-all.mjs` 的 `SCRIPTS` 数组。
 > 下面按「改了什么 → 验证哪一步」组织，新脚本在相关章节里提，不逐条登记。
@@ -129,7 +140,8 @@ $env:DSH_BASE = 'http://127.0.0.1:<当前端口>'   # 端口每重启都变，�
 | `selfcheck-isolation` | 18 | 检索按项目隔离（**自建 3 个项目种子**）；含 4 项「emotion 不在检索池」断言 |
 | `selfcheck-paging` | 15 | 流水页分页（**需 `DSH_BASE`**；流水 <130 条时整脚本跳过）。**2026-11-15 修**：原来断言「最多的项目 total === 100」，等于要求库里必有项目超过 100 条 —— 数据掉下来就红。现在先查真实条数再断言 `total === min(真实, 100)`，与数据量解耦 |
 | `selfcheck-marker-hardened` | 37（正则 + 源码级 + 按轮计数） | 标记正则行首锚点；**D 段断言解析失败必须记账**（`markerMatched`/`markerWritten`/`marker-unmatched`/`marker-dropped`/`empty-body`）；**E 段**区分「写错标记」与「只是提到标记」；**F 段**写入失败提醒；**G 段** `writeFailStreak` 按轮计数（不是按条） |
-| `selfcheck-dom-strip` | 48 | 界面擦除正则（含「别吃掉说明文字」）。**2026-11-28 补 10 条**：标记正文含反引号时必须擦净、其后正文必须保留、`skipPartial:true` 快擦路径对照、`COMPLETE_MARKER_HINT` 闸门三条 —— 旧代码下其中 4 条变红（原来这两个数字 22/17 也早就和实测不符） |
+| `selfcheck-dom-strip` | 54 | 界面擦除正则（含「别吃掉说明文字」）。**2026-11-28 补 10 条**：标记正文含反引号时必须擦净、其后正文必须保留、`skipPartial:true` 快擦路径对照、`COMPLETE_MARKER_HINT` 闸门三条 —— 旧代码下其中 4 条变红（原来这两个数字 22/17 也早就和实测不符）。**2026-12-14 补 6 条（C1/E1 批 4）**：新惰性体等价锚点 5 条（正文嵌行首 `<!-- 讲解 -->` 不漏擦、行首 `<!--` 无箭头不阻断、缩进起点、2580 字符上界内、未闭合+完整连写的已知边界）+ `MEM_PARTIAL_RE` 源码一致性第三条 |
+| `selfcheck-eraser-backtrack` | 8 | **`MEM_STRIP_RE` 的 O(n²) 回溯阈值守卫**（2026-12-14 C1 批 4）。旧惰性体在「未闭合起点 × 长正文」下 20000 行实测 125-1004ms；新惰性体（遇下一个起点终止 + 5000 上界）实测 <2.5ms。阈值 50ms 给足余量；脚本内行为锚点防「为过阈值改坏语义」。从 client.js 源码抽真跑，换回旧形态必红（变异 M1 已验证） |
 | `selfcheck-scrubber-loop` | **20** | **擦除器调度（第五代：静止窗口 + 第六代：完整标记同步快擦）**：连续变化只在安静后扫一次、一直不安静时有兜底上限、无变化不扫；**段 5 守第六代**（`hasCompleteMarker` 判据、`fastStrip` 只擦完整标记、接线在 `addedNodes`、未闭合仍走延迟、`characterData` 不抢跑、异常退回 `schedule`），共 10 条 |
 | `selfcheck-ts-sort` | 10（+真实库段） | 流水排序（锁定「三种按时间排的写法全错」；真实库段在空库时跳过） |
 | `selfcheck-migrate-order` | 9 | 迁移时全局按时间排序 |
@@ -192,11 +204,15 @@ $env:DSH_BASE = 'http://127.0.0.1:<当前端口>'   # 端口每重启都变，�
 | **`selfcheck-scope-delete`** | **62** | **工作区清理（scope 物理删除）**（2026-12-12 新增）。这是全系统唯一能删 `archive` 原文的入口，不可逆。第 1 段纯逻辑：env 门、禁止空（保留值只认精确 `__global__`；`all`/`ALL`/`__GLOBAL__` 与各国文字/标点/emoji 都当合法工作区名）、**撞名避让（`__global__` → `__GLOBAL__`）**、行数指纹（同值相同、改值不同）、双确认（名称/合计条数）、**输入加固（confirmCount 只收整数/纯数字字符串，拒数组/布尔/带空格/小数）**、一次性令牌（过期/重放/指纹不符）、**解锁门 TTL**（默认锁定 / 按钮开启 / 10 分钟超时自动锁 / 手动关）、共用 scope 归集（大白饭→SoftTest）、备份命名（只替换 OS 非法字符、保留其余）。第 2 段**真实临时库**：`dryRun` 报数不删；真删后三表归零、备份文件可打开且行数吻合、`manifest.jsonl` 存在、**删后 FTS 无孤立索引**（直接数 `archive_fts` 里 rowid 不在主表的行 —— 只验 `listArchive` 会漏，因为主表删了 JOIN 回来也是 0）、**profile/emotion 一行未动**、全局规则仍可检索。 |
 | **`faultinject-scope-delete`** | **15** | 上面那个的故障注入（2026-12-12）。变异：**M1** 去掉 `__global__` 保护 / **M2** 指纹漏掉 `archive` / **M3** 令牌用后不消耗 / **M3b** 指纹丢掉 id 范围（审计 M-2 的修复）/ **M4** 删除时不做 `removeFts` / **M5** 不生成备份文件 / **M6** 解锁门永不过期 —— 每个都必须让 `selfcheck-scope-delete` 变红；每次跑完按 sha256 逐字节还原，最后再跑一次确认回绿。<br>⚠️ 它改真实 `scope-delete.mjs` 与 `db-store.mjs`，**跑时别并行改代码**。 |
 | **`faultinject-scope-delete-guards`** | **9** | H1/H2 修复守卫的故障注入（2026-12-12，审计后补）。拆 **M7** 事务内行数再校验 / **M8** 脏行保护 / **M9** `hookError` 透出 / **M10** `vacuum` 上报，四处都必须让 selfcheck 第 3 段变红。<br>⚠️ 它存在的理由：审计实测「把备份校验整段删掉，selfcheck 仍 62/62 全绿」—— 补了断言不等于补了防线，必须证明它会红。 |
-| **`selfcheck-restore-scope`** | **18** | **从备份恢复单个工作区**（2026-12-12 新增）。守「删 → 恢复 → FTS 同步 → 幂等」整条链：A 基线删除归零 / B dry-run 只报数不写库 / C `--apply` 后行数正确**且已进 FTS**（只写主表 = 搜不到）/ D 三表无孤立索引 / F 恢复后 `id` 是新分配的（不复制主键）/ E 幂等（再跑全部跳过）/ G 三种错误路径非 0 退出（缺参数、不存在的 scope、**目标库与备份同文件 → 拒绝执行**）。<br>⚠️ 跑**真实子进程**（工具末尾有 `process.exit`，import 会终止测试进程）；依赖仓库里的备份样本，找不到就**判失败**而不是跳过。 |
+| **`selfcheck-restore-scope`** | **18** | **从备份恢复单个工作区**（2026-12-12 新增）。守「删 → 恢复 → FTS 同步 → 幂等」整条链：A 基线删除归零 / B dry-run 只报数不写库 / C `--apply` 后行数正确**且已进 FTS**（只写主表 = 搜不到）/ D 三表无孤立索引 / F 恢复后 `id` 是新分配的（不复制主键）/ E 幂等（再跑全部跳过）/ G 三种错误路径非 0 退出（缺参数、不存在的 scope、**目标库与备份同文件 → 拒绝执行**）。<br>⚠️ 跑**真实子进程**（工具末尾有 `process.exit`，import 会终止测试进程）；样本库由脚本用 `createDbStore` **现造**（schema v6：`desktop` 4 条 logs + `otherscope` 提供高 id），造不出来就**判失败**而不是跳过（2026-12-14 前它读本机真实备份，已解耦）。 |
 | **`faultinject-restore-scope`** | **9** | 上面那个的故障注入。拆 **M1** `syncFts` / **M2** 真写 / **M3** 幂等（**两层都拆**：计划阶段 `existingKeys` + 写入前 SQL 查重）/ **M4** 同文件保护，四处都必须让 selfcheck 变红。<br>⚠️ M3 的教训：只拆一层时另一层会兜住，测试照常绿 —— 那不是断言没测到，是变异不完整。 |
+| **`selfcheck-emotion-updatetext`** | **21** | **updateText 对 emotion 表可写**（A1，2026-12-13 新增）。emotion 是四张表里**唯一没有 topic 列**的（profile/rules/logs 都有），`updateText` 的通用分支硬查 `SELECT text,topic` 必抛 `no such column: topic` → 路由 catch 返 400，GUI 编辑情绪正文**每次必失败**。修法照 `setTopic`「按表实际列查」：emotion 分支只 SELECT text。三段：① `:memory:` 全链路（改正文、`review='edited'`、FTS 旧词移除/新词命中 —— 证明旧值反查删除的 topic 口径与 insert 路径一致，contentless FTS 的 delete 值不匹配会静默失败、profile 通用分支不被误伤）② 前提自证（emotion 无 topic、profile/rules 有 —— 防 schema 漂移后空转）③ 故障注入在**系统临时目录拷贝**源码（不碰真实源码、不碰真实库）：**M1** 撤掉 emotion 分支（= 修复前代码）必抛 `no such column: topic` 且核心断言红、**M2** 跳过 emotion 的 `syncFts` 证明 FTS 断言不恒真。①③共用同一份 `coreAssertions` —— 断言只有一份，「变异体下它会红」才是 ① 的证明。不需要 DSH 在跑。 |
+| **`selfcheck-fts-safe-delete`** | **56** | **purgeByStatus / hardDeleteOne 复用 removeFtsRowSafe（A2，2026-12-14 新增）**。contentless FTS 对「主表有、FTS 无索引」的历史脏行执行 'delete' 必抛 `database disk image is malformed`（库本身 quick_check: ok）——修复前这两个删除入口裸调 `removeFts`，待删集合里只要有一条脏行**整批删除失败**，报错还把人引向「库坏了」死路（`deleteScope` 早已用 `removeFtsRowSafe` 防住，审计 H2）。三段：① `:memory:` 造脏行（直接 SQL 绕过 syncFts 插主表 = 历史脏行的形成方式）+ 干净行（INSERT 后手动 syncFts），两条路径全覆盖——purgeByStatus（rules/logs）与 hardDeleteOne（profile/rules/emotion/logs），断言脏行在场删除仍成功、干净行照常删且 FTS 旧词移除、删后 FTS 无孤立索引、重复删除幂等 ② 前提自证内联（脏行确实缺索引、干净行确实有——防造行方式漂移后空转）③ 故障注入在**系统临时目录拷贝**源码（不碰真实源码、不碰真实库）：M1/M2 把两处 removeFtsRowSafe 换回 removeFts（= 修复前代码），必抛 malformed 且核心断言红。①③共用同一份场景函数。不需要 DSH 在跑。 |
+| **`selfcheck-heartbeat-readcached`** | **19** | **`readHeartbeat` 必须走 `readCached` 缓存（批 3 / C3，2026-12-14 新增）**。它在 apply 消息管线里每条 assistant 消息都跑，原来是裸 `readFileSync`（审计实测 187µs/次），换同文件现成的 `readCached`（`statSync` + mtimeMs/size 双校验，`policyTextSync` 已在用；本机复测 80.8µs → 6.8µs，2048 字节热缓存）。三段：① 源码级（符号锚点切片）：`readHeartbeat` 体内必须调 `readCached(store.paths.policy)`、不得有裸 `readFileSync(`、**ENOENT 等价处理必须在位** —— `readCached` 对 ENOENT 返回 `undefined` 而非抛错，替换处显式抛回走原 catch，否则「policy.md 消失」返回值虽等价（都是 `''`）但诊断消失、静默化 ② 行为级（真实源码切片 `syncCache`/`readCached`/三个 HEARTBEAT 常量/`parseHeartbeatFromPolicy`/`readHeartbeat` + 假 fs）：首读真读盘（reads=1）、二读命中缓存（reads 仍 =1）、stat 双校验未变信缓存、mtime 单独变 / size 单独变各自失效重读、ENOENT 诊断留痕、EACCES 原样重抛走原 catch、无收尾语行不留诊断、格式坏留 `line-found-but-empty` ③ 自带故障注入（系统临时目录拷贝，不碰仓库源码）：修复回滚成裸 `readFileSync` 后子进程重跑自身（输出走临时文件 fd，本机沙箱 `stdio:'pipe'` 会 EPERM），**8 通过 / 7 失败**——源码级 3 条 + 缓存 4 条全红；ENOENT/EACCES/解析段保持绿 = 与旧行为逐点等价的自证。不需要 DSH 在跑 |
+| **`selfcheck-c6-steerguard-cleanup`** | **26** | **fatfishSteerGuard 会话键必须在 turn/end 清理（批 4 / C6，2026-12-14 新增）**。防无限循环闸门以会话为键 set「上次提醒的 turn 号」，修复前全文件无 delete —— 长驻进程每个会话永久留一条（审计判定：影响轻微、可删）。修法：补记 turn/end 监听器内、sid 判空之后加 `fatfishSteerGuard.delete()`（index.js +2 行）。删除安全的依据（脚本头部有完整推导）：两个读点都是「与**当前** turn ===」比较（turn-stopping 防循环 `=== bpTurn`、归档剥离 C1-A `=== payload.turn`），跨轮旧值必不命中；DSH steer 契约保证补记步消息先于本轮 turn/end 到达，同轮读不丢；值是单整数、被 set 覆盖，无跨轮累积。三段：① 源码级（符号锚点）：delete 全文件唯一、键模板与 set 侧同构（同一前缀常量 + 会话标识）、清理位于 turn/end 判定 → sid 判空 → 清理 → turnIsInt 之前（非整数 turn 收尾也清）、带 C6 注释锚点 ② 行为级（真实源码切片 + 假 Map 容器）：两轮模拟 —— 第 1 轮 set → 同轮读命中（归档剥离判据成立）→ turn/end 后键消失 → 第 2 轮 set 重建 + 同轮判重仍生效；另断言「删 vs 残留」对下一轮闸门/归档判定结果逐点一致（删除不改变对外行为）、清理不误删其他会话的键 ③ 自带故障注入（系统临时目录拷贝，不碰仓库源码）：M1 拆掉清理调用 → 子进程重跑自身必红（源码级 + turn/end 清理断言）且 set 断言不误伤；M2 set 值偏移 +1 → set/重建断言必红且清理断言不误伤（子进程输出走临时文件 fd，沙箱 `stdio:'pipe'` 会 EPERM）。⚠️ 生产里 `WRITE_FAIL_NUDGE_ENABLED = false`（用户关闭兜底），行为段以启用态喂参才能走 set→清→重建完整路径。不需要 DSH 在跑 |
 
 > **哪些不需要 DSH**（2026-11-15 实测：清空 `DSH_BASE` / `DSH_WEB_URL` 后全跑，
-> 只有 3 个失败）：**硬依赖只有 `selfcheck-e2e-memory` / `selfcheck-entry-by-id` /
+> 只有 3 个失败）：**硬依赖只有 `tool-e2e-memory` / `selfcheck-entry-by-id` /
 > `selfcheck-paging` 这 3 个**。另外 4 个会读环境变量但缺省时自动跳过 HTTP 段、以 0 退出：
 > `selfcheck-archive`（存储层 36 项照跑，加 `--no-http` 效果相同）、
 > `selfcheck-breakdown`（存储层 18 项）、`verify-injection-consistency`（纯源码文本断言）、
@@ -512,6 +528,20 @@ $env:DSH_BASE = 'http://127.0.0.1:<当前端口>'   # 端口每重启都变，�
 > 而块注释 `/** … */` 里有两处说明性引用 → **假红一条**。
 > 修成 `stripComments()` 同时处理块注释，并给剥离函数本身加了自证段。
 
+> **2026-12-14 B1：补记兜底「可重试」实际没有重试路径**（硬约束 15，数据丢失口径）。
+> 可重试失败只释放了 key —— 任务早已 `shift` 出队，而同一 `${sid}:${turn}` 的 turn/end
+> 只来一次 → 进程生命周期内**永久丢失**，注释承诺的「隔一轮再来」从未存在。
+> 修法：重入队 + 延迟再泵（`BACKFILL_RETRY_MAX=2` / `BACKFILL_RETRY_DELAY_MS=60000`，
+> 超上限 `backfill-gave-up`）。`selfcheck-backfill-hidden-bugs` 由 43 扩到 **126 断言**，
+> 新增 ⑧ 段（源码级 20 + 行为级/前提 42：整段抽取补记机制，假 ctx/假 fetch/假 timer/
+> 假时钟跑「重入队 → 延迟再泵 → 上限 → gave-up」全流程）与 ⑨ 段（5 变异，
+> **系统临时目录拷贝**、不碰仓库文件：M1/M2 剥两处重入队、M3 拆上限、M4 拆
+> `notBefore` 闸门、M5 延迟 kick 变立即 kick，分别红 19/5/9/6/13 条）。
+>
+> ⚠️ 实现时撞到一个方案没覆盖的坑：**pump 末尾的队尾 kick 会在重入队后 0ms 把任务
+> 再泵出来**，「延迟再泵」完全落空。所以 pump 入口加了 `notBefore` 闸门（未到点直接
+> return，不占并发位），变异 M4 证明缺了它测试会红。
+
 ### `verify-functions` 的死代码检测修过一个盲区（2026-11-20）
 
 `usageOf` 原来只跳过**定义那一行**。于是**在函数体内递归调用自己**的函数
@@ -708,9 +738,13 @@ D:\dsh-fatfishdream-memory\logs\YYYY-MM-DD.log
 [tools-none]       不注册工具（记忆靠注入 + 现有工具）
 [apply-complete]   {"tools":"none"}
 [command-registered]
-[route-registered]  ×14
-[health-check-verdict]  通过：10 项全部就位
+[route-registered] ×26（每条路由一行，不是汇总行）
+[health-check-verdict]  通过：11 项全部就位
 ```
+
+> ⚠️ **`[health-check-verdict]` 的判据是「全部就位」这个措辞，不是那个数字** ——
+> 项数随后续版本增减（本文曾长期写 10，2026-12-15 实测已是 11：新增 `root:writable`）。
+> 同理 `[route-registered]` 的条数会随路由增减变化，2026-12-15 实测为 26 条。
 
 **没有 `[tools-none]`** → 说明又在注册工具了，立刻停下检查
 （见 `DECISIONS.md` 坑 1）。
@@ -897,7 +931,8 @@ case "html": return r.omitHtml ? null : e.value;   // omitHtml 默认 false
 ```powershell
 # 本机 node 不在 PATH，用 DSH 自带运行时（路径按你的安装位置替换）
 $node = "<DSH 安装目录>\dsh\node_modules\@deepseek-ai\dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe"
-& $node _dbpreview\selfcheck-dom-strip.mjs        # 48 项（以脚本输出为准）
+& $node _dbpreview\selfcheck-dom-strip.mjs        # 54 项（以脚本输出为准）
+& $node _dbpreview\selfcheck-eraser-backtrack.mjs # 8 项：O(n²) 回溯阈值 + 行为锚点（以脚本输出为准）
 & $node _dbpreview\selfcheck-scrubber-loop.mjs    # 20 项（以脚本输出为准）
 ```
 
@@ -1084,13 +1119,13 @@ Invoke-WebRequest "$env:DSH_WEB_URL/api/dsh-memory/search?q=沙箱&scope=dsh-fat
 2. 跑：
 
 ```powershell
-& $node _dbpreview\selfcheck-e2e-memory.mjs E2E5A1 E2E5A1-BODY   # 25 项
+& $node _dbpreview\tool-e2e-memory.mjs E2E5A1 E2E5A1-BODY   # 25 项
 ```
 
 覆盖：entries 落库、topic/summary/keywords 齐全、摘要检索返回 keywords、
 摘要不返回正文、全文检索可读正文、scope 隔离、`all=1` 跨项目、缺 scope 返回 400、
 今天时间范围包含 / 未来范围排除、`limit=1` 分页、软删不在 active 列表、
-中文 2 字词可检索、schema=v5、健康自检 10 项。
+中文 2 字词可检索、schema 为当前版本（v6）、健康自检全部就位。
 
 > ⚠️ **测试脚本取日期必须用本地时间**：库里 `ts` 是无时区的本地时间，
 > `new Date().toISOString()` 在东八区凌晨会给出前一天，时间范围断言会假失败
@@ -1222,7 +1257,7 @@ foreach ($q in '爱意','用户表达','高置信','喜欢') {
    - `CREATE VIRTUAL TABLE logs_fts USING fts5(summary, keywords, text, topic, seg, content='', tokenize='unicode61')`
    - `COMMIT` → `VACUUM`
 4. 校验：`logs=0`、`logs_fts=0`、profile / rules / emotion 条数不变、`integrity_check=ok`；
-5. 重新启用插件，确认日志 `health-check-verdict 通过：10 项全部就位`，
+5. 重新启用插件，确认日志 `health-check-verdict 通过：N 项全部就位`（N 以实测为准，2026-12-15 是 11），
    注入里的「记忆索引」仍在（只剩 rules 的 topic 计数）。
 
 > **不要逐行 `DELETE` + FTS `'delete'`**：整表清空时 DROP 重建更简单，也不会留残索引。

@@ -25,6 +25,14 @@
  * ⚠️ 第 2 条是刻意的：地图里有些行首条目写的是描述（「注入层」「标记写入监听」），
  *    不是符号名，自动核对不了。把它们判红会制造大量噪音，人就开始忽略整个脚本
  *    —— 那正是 AGENTS.md 里「会随时间自然变红的断言等于没有断言」的同一个病。
+ *
+ * ## 跳过自省（2026-12-14 批 7 E3）
+ *
+ * 第 2 条的代价是「跳过」这一类行**既不升也不查** —— 若哪天出现新的跳过形态
+ * （有人加了新分支、或归因正则被改坏），没人会知道。所以输出段对每一条跳过
+ * 做**归因核对**：必须能归进现有跳过逻辑的实际模式（B? 行首非符号词 /
+ * E 加粗行号 / I? 非行号数字），且**内容也要对得上**（不只看 form 字段）；
+ * 归不进去 → 响亮失败。新跳过形态必须先在分类器里登记归因，再放行。
  */
 import { readFileSync, existsSync } from 'node:fs'
 
@@ -39,6 +47,10 @@ const sources = {}
 for (const [k, p] of Object.entries(FILES)) {
   sources[k] = existsSync(p) ? readFileSync(p, 'utf8').split('\n') : []
 }
+
+// 源码行数上界（2026-12-14 E3 从形态 I 分支提升到模块级：
+// 「跳过自省」分类器要按同一把尺子复核 I? 的归因）。文件缺失时该文件是空数组。
+const MAX_SOURCE_LINES = Math.max(...Object.values(sources).map((ls) => ls.length))
 
 /**
  * 按符号名找定义行（1-based）。返回 { file, line, count } 或 null。
@@ -133,9 +145,9 @@ const lines = readFileSync(MAP, 'utf8').split('\n')
 const results = []
 
 // ── 形态 A：| `符号` | L#### | ──
-const RE_TABLE_L = /^\|\s*`([^`]+)`\s*\|\s*L(\d{3,4})\s*\|/
+const RE_TABLE_L = /^\|\s*`([^`]+)`\s*\|\s*L(\d{3,5})\s*\|/
 // ── 形态 B：行首 L####  符号名 ──
-const RE_LEAD_L = /^L(\d{3,4})\s{2,}([^\s（(←]+)/
+const RE_LEAD_L = /^L(\d{3,5})\s{2,}([^\s（(←]+)/
 // ── 形态 C：| 数字 | `符号` | ──
 const RE_BARE_NUM = /^\|\s*(\d{2,4})\s*\|\s*`([^`]+)`\s*\|/
 // ── 形态 D：任意位置 `符号`（L####）—— 覆盖正文里的自由引用 ──
@@ -144,7 +156,7 @@ const RE_BARE_NUM = /^\|\s*(\d{2,4})\s*\|\s*`([^`]+)`\s*\|/
 //    ⚠️ 2026-11-17 修：原来的字符类 `[\w$/.-]` 不含 `()`，
 //    于是 `\`overview()\`（L1640）` 这种**带空调用括号**的写法整条漏掉。
 //    现在把 `()` 纳入，并在取到后**去掉尾部的 `()`** 再当符号名查找。
-const RE_INLINE_SYM_L = /`([A-Za-z_$][\w$/.-]*(?:\(\))?)`\s*[（(]\s*L(\d{3,4})/g
+const RE_INLINE_SYM_L = /`([A-Za-z_$][\w$/.-]*(?:\(\))?)`\s*[（(]\s*L(\d{3,5})/g
 // ── 形态 F：正文里「`符号` 声明 L####」这种**符号在前、行号在后但中间有字** ──
 //    例如：「`dbPath` 声明 L2074」。跨距限定 20 字符，避免跨到别的句子。
 //
@@ -156,25 +168,33 @@ const RE_INLINE_SYM_L = /`([A-Za-z_$][\w$/.-]*(?:\(\))?)`\s*[（(]\s*L(\d{3,4})/
 //    这是一个**真规则的缺陷**，不是文档错。修法：**只配对同一对反引号+紧邻行号**，
 //    跨距压到 12 字符，并且**要求行号紧跟在符号之后**（中间只能是
 //    「声明/定义/常量在/在」这类短词），不允许跨过另一个符号或斜杠分隔。
-const RE_INLINE_SYM_SPACED = /`([A-Za-z_$][\w$.]*)`\s*(?:声明|定义|常量在|在|是)?\s*L(\d{3,4})\b/g
+const RE_INLINE_SYM_SPACED = /`([A-Za-z_$][\w$.]*)`\s*(?:声明|定义|常量在|在|是)?\s*L(\d{3,5})\b/g
 // ── 形态 G：「L#### `符号`」—— 行号在前、符号在后（L290 那种）──
 //    ⚠️ 关键：这里也要**按顺序配对**，不能复用上面的捕获组顺序。
-const RE_L_THEN_SYM = /L(\d{3,4})\s*`([A-Za-z_$][\w$.]*)`/g
+const RE_L_THEN_SYM = /L(\d{3,5})\s*`([A-Za-z_$][\w$.]*)`/g
 // ── 形态 E：**L####**（加粗行号，前面有描述性文字）──
 //    这类无法从行号反推符号名（描述是中文），只做「该行非空」的弱检查，
 //    单独统计，不计入失败 —— 但要把数量如实报出来，避免制造「全都覆盖了」的错觉。
-const RE_BOLD_L = /\*\*L(\d{3,4})\*\*/g
+const RE_BOLD_L = /\*\*L(\d{3,5})\*\*/g
+
+// 形态 B 的「非符号词」表（2026-12-14 E3 从 forEach 内提升到模块级：
+// 输出段的「跳过自省」分类器要按同一张表复核 B? 的归因 —— 两处必须共用一份，
+// 分裂成两份早晚会漂）。
+const NOT_SYMBOLS = new Set([
+  'let', 'const', 'var', 'function', 'class', 'return', 'if', 'else',
+  'HTTP', 'GET', 'POST', 'SQLite', 'JSON', 'API', 'GUI', 'CSS', 'DOM',
+])
 
 // ── 形态 H：§11 HTTP 路由表 —— `| 方法 | `/api/dsh-memory/xxx` | 行号 | ...` ──
 //    ⚠️ 2026-11-17 加：这张表原来 **20 行全部错位**（偏差 +762 ~ +941），
 //    而三个既有脚本都看不见它（表格列形态、且 `path:` 行不在符号定义里）。
 //    判据很直接：按路径字符串在 index.js 里找 `path: '<路径>'` 的真实行号。
-const RE_ROUTE_ROW = /^\|\s*[A-Z/]+\s*\|\s*\*{0,2}`(\/api\/dsh-memory\/[^`]+)`\*{0,2}\s*\|\s*\*{0,2}(\d{3,4})\*{0,2}\s*\|/
+const RE_ROUTE_ROW = /^\|\s*[A-Z/]+\s*\|\s*\*{0,2}`(\/api\/dsh-memory\/[^`]+)`\*{0,2}\s*\|\s*\*{0,2}(\d{3,5})\*{0,2}\s*\|/
 
 // ── 形态 I：| `符号(参数)` | 裸数字 | —— §5 db-store.mjs 表 ──
 //    符号可能带参数列表（如 `appendLog(project, content, {...})`）或为空（`routeTable`）。
 const RE_SYM_CALL_BARE =
-  /^\|\s*\*{0,2}`([A-Za-z_$][\w$]*)\s*(?:\([^`]*\))?`\*{0,2}\s*\|\s*\*{0,2}(\d{3,4})\*{0,2}\s*\|/
+  /^\|\s*\*{0,2}`([A-Za-z_$][\w$]*)\s*(?:\([^`]*\))?`\*{0,2}\s*\|\s*\*{0,2}(\d{3,5})\*{0,2}\s*\|/
 
 // ── 形态 J：行首 L#### + `类型:锚点` —— §3.3「apply 内部」代码块 ──
 //
@@ -199,7 +219,7 @@ const RE_SYM_CALL_BARE =
 //       —— 因为地图是 CRLF，`split('\n')` 后每行尾部带 `\r`，而 `.`/`$` 在 `\r` 前不成立。
 //       （`\s` 本身包含 `\r`，所以 `\s{2,}` 能过；但 `$` 不能。）改用 `(?:\s{2,}|\r?$)`。
 //       这个 bug 是「盲区护栏」自己抓到的：它报「未带锚点 9 条」，而那 9 行明明有锚点。
-const RE_FORM_J = /^L(\d{3,4})\s{2,}(fn|decl|call|lit):(\S+?)(?:\s{2,}|\r?$)/
+const RE_FORM_J = /^L(\d{3,5})\s{2,}(fn|decl|call|lit):(\S+?)(?:\s{2,}|\r?$)/
 // 「跳过」护栏：§3.3 代码块里**未带锚点**的行数上限。当前约定为 0。
 const FORM_J_MAX_UNANCHORED = 0
 
@@ -237,10 +257,7 @@ lines.forEach((text, idx) => {
     //   实测被误抓的：`let`（"L2655  let dbPath / ..."）、`HTTP`（"L4541  HTTP 路由…"）
     //   —— 它们是英文单词，不是符号。
     //   判据加强：必须是标识符形态，**且不能是 JS 关键字或常见描述词**。
-    const NOT_SYMBOLS = new Set([
-      'let', 'const', 'var', 'function', 'class', 'return', 'if', 'else',
-      'HTTP', 'GET', 'POST', 'SQLite', 'JSON', 'API', 'GUI', 'CSS', 'DOM',
-    ])
+    //   （NOT_SYMBOLS 在文件前部模块级定义 —— 跳过自省的分类器要用同一张表。）
     if (/^[A-Za-z_$][\w$]*$/.test(sym) && !NOT_SYMBOLS.has(sym)) {
       results.push({ form: 'B', mapLine, sym, claimed: Number(m[1]), raw: text.trim() })
     } else {
@@ -305,7 +322,7 @@ lines.forEach((text, idx) => {
     //  或该数字明显超出源码行数上界（5843），就判定为「非行号」，不进核对。
     //  这里用**两条互补的判据**（任一命中即排除），避免依赖表头位置。
     const n = Number(m[2])
-    const MAX_SOURCE_LINES = Math.max(...Object.values(sources).map((ls) => ls.length))
+    // （MAX_SOURCE_LINES 在文件前部模块级定义 —— 跳过自省的分类器要用同一把尺子。）
     const looksLikeBudget = n > MAX_SOURCE_LINES
     const rowMentionsBytes = /bytes|预算|patch\.yml/i.test(text)
     if (looksLikeBudget || rowMentionsBytes) {
@@ -362,7 +379,7 @@ const formJUnanchoredLines = []
     if (/^```/.test(l.trim())) { inFence = !inFence; return }
     if (!inFence) return
     // 代码块里形如 `L####  描述` 的行
-    if (!/^L\d{3,4}\s{2,}/.test(l)) return
+    if (!/^L\d{3,5}\s{2,}/.test(l)) return
     if (!RE_FORM_J.test(l)) formJUnanchoredLines.push({ mapLine: i + 1, text: l.trim() })
   })
 }
@@ -543,8 +560,65 @@ console.log(`\n  §11 路由：表里 ${mapRouteCount} 条 / 源码 ${ROUTE_DECL
 if (mapRouteCount !== ROUTE_DECLS.length) {
   console.log(`  ⚠️ 条数不一致 —— 表里可能漏列或多列了路由`)
 }
-console.log(`  跳过（行首是中文描述 / 加粗行号无符号名）：${skipped}`)
+console.log(`  跳过（无符号名、设计上不核对；归因构成见下面「跳过自省」）：${skipped}`)
 console.log(`  无法自动核对（符号定位不到）：${unknown}`)
+
+// ── 跳过自省（2026-12-14 批 7 E3）──
+//
+// 病：跳过的行此前静默通过 —— 若哪天出现新的跳过形态（新分支、归因正则被
+// 改坏），没人会知道。这里把每一条跳过按**现有跳过逻辑的实际归因模式**分类
+// 核对（不只看 form 字段，内容也要对得上），归不进去 → 响亮失败：
+// 新跳过形态必须先在 SKIP_CLASS_DEFS 里登记归因，再放行。
+const SKIP_CLASS_DEFS = [
+  {
+    id: 'B?',
+    label: '行首 L#### + 非符号词（中文描述 / let·HTTP 等描述词）',
+    match(r) {
+      return (
+        r.form === 'B?' &&
+        /^L\d{3,5}\s{2,}/.test(r.raw) &&
+        (typeof r.sym !== 'string' || !/^[A-Za-z_$][\w$]*$/.test(r.sym) || NOT_SYMBOLS.has(r.sym))
+      )
+    },
+  },
+  {
+    id: 'E',
+    label: '加粗行号 **L####**（无符号名，设计上只记不查）',
+    match(r) {
+      return r.form === 'E' && /\*\*L\d{3,5}\*\*/.test(r.raw)
+    },
+  },
+  {
+    id: 'I?',
+    label: '裸数字表判为「非行号」（预算 / bytes 表）',
+    match(r) {
+      return r.form === 'I?' && (/bytes|预算|patch\.yml/i.test(r.raw) || r.claimed > MAX_SOURCE_LINES)
+    },
+  },
+]
+const skipClassCounts = new Map()
+const unclassifiedSkips = []
+for (const r of results) {
+  if (!r.skip) continue
+  const cls = SKIP_CLASS_DEFS.find((c) => c.match(r))
+  if (cls === undefined) {
+    unclassifiedSkips.push(r)
+    continue
+  }
+  skipClassCounts.set(cls.id, (skipClassCounts.get(cls.id) ?? 0) + 1)
+}
+console.log('  跳过自省（E3）：每条跳过必须归进已知模式，未知形态 → 红：')
+for (const c of SKIP_CLASS_DEFS) {
+  console.log(`    ${c.id}（${c.label}）：${skipClassCounts.get(c.id) ?? 0}`)
+}
+console.log(`    未知形态：${unclassifiedSkips.length}`)
+if (unclassifiedSkips.length > 0) {
+  fail++
+  console.log('  ❌ 下面这些跳过归不进任何已知模式 —— 新跳过形态必须先登记归因再放行：')
+  for (const u of unclassifiedSkips) {
+    console.log(`     地图 L${u.mapLine} [形态${u.form}] ${u.raw.slice(0, 90)}`)
+  }
+}
 
 // 形态 J 的盲区护栏
 const formJCount = results.filter((r) => r.form === 'J').length

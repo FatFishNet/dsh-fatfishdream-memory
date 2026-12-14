@@ -136,6 +136,12 @@ export const SCRIPTS = [
   'selfcheck-paging',
   'selfcheck-marker-hardened',
   'selfcheck-dom-strip',
+  // ★ 2026-12-14 新增：MEM_STRIP_RE 的 O(n²) 回溯阈值守卫（批 4 C1）。
+  //   旧惰性体在「未闭合起点 × 长正文」下 20000 行实测 125-1004ms；
+  //   新惰性体（遇下一个起点终止 + 5000 上界）实测 <2ms。
+  //   有人换回旧 O(n²) 形态 → B1/B2/B5 必须红（变异 M1 已验证）；
+  //   为过阈值改坏语义 → 脚本内行为锚点红。
+  'selfcheck-eraser-backtrack',
   'selfcheck-scrubber-loop',
   'selfcheck-collapse-guard',
   'selfcheck-ts-sort',
@@ -157,6 +163,10 @@ export const SCRIPTS = [
   'selfcheck-archive',
   'selfcheck-breakdown',
   'selfcheck-dir-name',
+  // ★ 2026-12-13 修（单盘/光驱 bug）：候选数据盘必须 free>0，
+  //   否则 VirtualBox 的 0 字节只读光驱(D:) 会被当数据盘、首次安装写库失败且不回落。
+  //   回归抽取真实 listCandidateDrives() 用假磁盘跑，并自证「去掉过滤就漏」。
+  'selfcheck-root-drive-filter',
   'verify-no-self-trigger',
   'verify-final',
   'verify-doc-links',
@@ -560,6 +570,29 @@ export const SCRIPTS = [
   // 全程在系统临时目录，不碰用户的 .dsh-fatfishdream-memory/。
   // 自带反向自证：把内容比对换成恒等 → 旧内容不再被覆盖 → 断言变红。
   'selfcheck-workspace-script-sync',
+  // ★ 2026-12-13 新增：`log.ps1` 的完整性级别（IL）必须被抬到 Medium。
+  //
+  // 为什么补（2026-12-13 在 PS 5.1 机器上实测出来的**数据丢失级**缺陷）：
+  //   DSH 沙箱给工作区目录打 `Low` 完整性标签，其下新建文件继承 `Low(I)`；
+  //   而 PS 5.1 在 RemoteSigned 下**拒绝执行 Low IL 的未签名脚本**。
+  //   `log.ps1` 是写记忆的主通道 —— 跑不起来 = 该工作区流水一条都写不进。
+  //
+  // 测四层：源码契约（两条分支都要调）/ 导出契约 / 降级不抛 / 真机 PS 5.1 实跑。
+  // 自带故障注入：跳过真正的 icacls 后，「PS 5.1 能直接执行」那条必须变红
+  //（实测注入后 19→16，失败 3 条，其中包含决定性那条）。
+  'selfcheck-script-integrity',
+  // ★ 2026-12-13 新增：IL 提升的**端到端接线**验证。
+  //
+  // `selfcheck-script-integrity` 验的是两件分开的事（源码契约 + 函数行为），
+  // 但「① 真的连到 ②」是第三件事。本脚本把两者拼起来真跑：
+  //   从源码抽 `ensureWorkspaceScripts` 的完整函数体，注入**真实的**
+  //   `promoteIntegrityLevel`（不是替身），在临时目录造「沙箱工作区」
+  //   （目录打 Low、脚本继承 Low），然后断言：
+  //     · 全新工作区 → 文件变成 Medium → PS 5.1 真能跑
+  //     · 内容已一致但仍是 Low → 也必须抬（最容易漏的分支）
+  //     · 重复调用不重复跑 icacls
+  //     · 故障注入：摘掉抬升后文件回落 Low、PS 5.1 真拒跑（对照组）
+  'selfcheck-e2e-integrity',
   // ★ 2026-11-20 新增：收尾语解析器 + 文件替换的**行为**回归（两段）。
   //
   // 为什么补（2026-11-20 用覆盖扫描查出来的两个真空白）：
@@ -821,8 +854,10 @@ export const SCRIPTS = [
   //
   // ⚠️ 它跑的是**真实子进程**（`tool-restore-scope.mjs` 末尾有 process.exit，
   //    import 会终止测试进程），参数与用户手敲的完全一致。
-  // ⚠️ 依赖仓库里的备份样本 `_scope-delete-backups\...desktop...db`；
-  //    找不到会**明确判失败**（不是跳过 —— 跳过等于 0 断言 0 失败，是假绿）。
+  // ⚠️ 样本库由脚本用 `createDbStore` **现造**（schema v6：`desktop` 4 条 logs
+  //    + `otherscope` 提供高 id，用来验「恢复后 id 是新分配的」）；
+  //    造不出来会**明确判失败**（不是跳过 —— 跳过等于 0 断言 0 失败，是假绿）。
+  //    （2026-12-14 前它读的是本机真实备份 `_scope-delete-backups\...desktop...db`，已解耦。）
   // ⚠️ 配套 faultinject 拆 4 处（syncFts / 真写 / 幂等两层 / 同文件保护），
   //    每个都必须让 selfcheck 变红。
   'selfcheck-restore-scope',
@@ -833,7 +868,61 @@ export const SCRIPTS = [
   'verify-hard-constraints',
   //   配套故障注入：临时目录拷贝注入（不碰真实 index.js），5 个注入各证明对应判据会红。
   'faultinject-hard-constraints',
-  // ★ 2026-12-13 批 5：脚本索引生成物新鲜度检查。生成 docs/TESTING-INDEX.md；
+  // ★ 2026-12-13 新增（A1）：updateText 对 emotion 表可写。
+  //   emotion 是四张表里唯一没有 topic 列的（profile/rules/logs 都有），
+  //   updateText 的通用分支硬查 `SELECT text,topic` 必抛
+  //   `no such column: topic` → 路由 catch 返 400，GUI 编辑情绪正文每次必失败。
+  //   自带故障注入（系统临时目录拷贝，不碰真实源码）：M1 撤掉 emotion 分支
+  //   （= 修复前代码）断言必红；M2 跳过 emotion 的 syncFts 证明 FTS 断言不恒真。
+  'selfcheck-emotion-updatetext',
+  // ★ 2026-12-14 新增（A2）：purgeByStatus / hardDeleteOne 复用 removeFtsRowSafe。
+  //   contentless FTS 对「主表有、FTS 无索引」的历史脏行执行 'delete' 会抛
+  //   `database disk image is malformed`——待删集合里只要有一条脏行，整批
+  //   删除失败，报错还把人引向「库坏了」死路。deleteScope 早已防住（审计 H2），
+  //   A2 补齐另外两个删除入口。自带故障注入（系统临时目录拷贝，不碰真实源码）：
+  //   M1/M2 把两处换回 removeFts（= 修复前代码），断言必红。
+  'selfcheck-fts-safe-delete',
+  // ★ 2026-12-14 批 3（C3）：readHeartbeat 必须走 readCached（mtime+size 双校验缓存），不许裸 readFileSync。
+  //   它每条 assistant 消息都跑，审计实测 187µs/次 vs readCached 6µs；readCached 对 ENOENT
+  //   返回 undefined 而非抛错，替换处显式抛回走原 catch 的诊断路径（「policy.md 消失」不静默）。
+  //   行为级用真实源码切片注入假 fs（首读真读 / 二读走缓存 / mtime 或 size 单独变化失效重读）。
+  //   自带故障注入（系统临时目录拷贝，不碰真实源码）：修复回滚成裸 readFileSync，断言必须红。
+  'selfcheck-heartbeat-readcached',
+  // ★ 2026-12-14 批 4（C6）：fatfishSteerGuard 会话键必须在 turn/end 清理。
+  //   防循环闸门以会话为键 set「上次提醒的 turn 号」，修复前全文件无 delete —— 长驻进程
+  //   每会话永久留一条。审计判定可删：两个读点（turn-stopping 防循环 / 归档剥离 C1-A）
+  //   都是「与当前 turn ===」比较，跨轮必不命中；steer 契约保证补记步消息先于本轮
+  //   turn/end 到达。行为级用真实源码切片 + 假 Map 跑两轮（set → turn/end 清 → 键消失
+  //   → 下轮 set 重建 + 同轮判重），并断言「删 vs 残留」对下一轮判定结果逐点一致。
+  //   自带故障注入（系统临时目录拷贝，不碰真实源码）：M1 拆掉清理调用、M2 set 值偏移，
+  //   各自子进程重跑自身必红且不误伤指定绿断言。
+  'selfcheck-c6-steerguard-cleanup',
+  // ★ 2026-12-15 新增：三项修复（J2×J3 判据 / 删除令牌顺序 / UNC 拒收）的**行为级**回归。
+  //
+  // 为什么不能塞进现有脚本：
+  //   · `selfcheck-policy-sync` 只覆盖 ensureLayout 的覆盖行为，没有
+  //     「坏 state 被 readState 隔离后缺 policy.md」这条叠加场景 ——
+  //     那正是「曾经初始化过，却被误判成全新空根」的那个洞；
+  //   · `selfcheck-scope-delete` 测的是**纯逻辑 + deleteScope**，路由层
+  //     （令牌检查时机 → 错误码）从来没有被执行过。重放旧令牌得到的是
+  //     「确认条数与当前合计行数不一致（当前 0 行）」而不是「令牌已使用」，
+  //     用户会以为自己数错了 —— 只有真发一次重复请求才看得见；
+  //   · `selfcheck-migrate-root` 真调 migrateRoot，但没有 `/root/move` 路由层的
+  //     UNC 拒收断言；而 UNC 只要漏过校验就会去 mkdir 网络共享。
+  //
+  // 做法：临时根 + 假 ctx 调**真实** `apply()`，从 `webServer.register` 捕获
+  // 真实 handler，构造带 headers 的 req（可被 `for await` 读取）与 mock res。
+  // ⚠️ 进 apply **之前**把 USERPROFILE/HOME 指到临时目录（apply 会 writePointer，
+  //    不改环境变量就覆盖用户真实 `~/.dsh/memory-root.json`）；
+  // ⚠️ UNC 探针固定用 `\\\\127.0.0.1\\<不存在的共享名>`，即使变异后真的走到
+  //    migrateRoot 也必然失败（实测 ~7ms），不碰任何真实共享。
+  'selfcheck-route-hardening',
+  //   配套故障注入：6 个变异（判据退回 / 隔离前缀失效 / 前置检查删除 /
+  //   前置检查挪回 validate 之后 / 拦下指纹不符 / UNC 守卫删除），每个都必须让
+  //   selfcheck 变红，且**指定对照组仍绿**（防止「红只是碰巧」）。
+  //   ⚠️ 它改真实 index.js（跑完 sha256 逐字节还原），跑时不要并行改代码。
+  'faultinject-route-hardening',
+  // ★ 2026-12-15 批 5：脚本索引生成物新鲜度检查。生成 docs/TESTING-INDEX.md；
   //   SCRIPTS 或脚本首行注释变了却没 `--write`，这里就会红（生成物只能由生成器产出）。
   'scripts-list',
 ]
@@ -866,6 +955,48 @@ const failed = []   // 真的跑了且 exit≠0
 const errored = []  // 压根没跑起来
 const details = []
 const captureModes = new Set()
+// 逐脚本异常透传（2026-12-14 E5）：全绿 ≠ 没话说 —— 单脚本的 ⚠️ / SKIP / stderr
+// 此前只活在子进程输出里，汇总只有 FAIL 数，绿着的时候就没人看得见。
+const anomalies = [] // [{ name, lines: [去重后的异常行] }]
+
+/**
+ * 抽一个脚本输出里的异常行：行首 ⚠️/⏭ 的行 + 含独立 SKIP 词的行 + stderr 行。
+ *
+ * 判据为什么这么窄（防「异常明细」变噪音源）：
+ *   · 行首 ⚠️/⏭：脚本约定用它们开头打警告/跳过；夹在句中的 ⚠️ 是散文引用，不算。
+ *   · `\bSKIP\b`：带词边界的独立 SKIP 词；`SKIPPED`（dir-perms 的断言标签）
+ *     不会被它命中 —— 那是正常输出，不是跳过标记。
+ *   · stderr 整行透传（pipe 模式）；file 模式下两股输出合流无法区分，
+ *     如实标注，不假装看见了（lib-spawn-capture 的既有边界）。
+ */
+function collectAnomalyLines(out, stderr, captureMode) {
+  const collected = []
+  const seen = new Set()
+  const add = (t) => {
+    if (!t || seen.has(t)) return
+    seen.add(t)
+    collected.push(t)
+  }
+  for (const l of String(out).split(/\r?\n/)) {
+    const t = l.trim()
+    if (!t) continue
+    if (/^[⚠⏭]/.test(t) || /\bSKIP\b/.test(t)) add(t)
+  }
+  if (captureMode === 'pipe') {
+    for (const l of String(stderr || '').split(/\r?\n/)) {
+      const t = l.trim()
+      if (t && !seen.has(t)) add(`[stderr] ${t}`)
+    }
+  } else if (String(stderr || '').trim() !== '') {
+    add('[stderr] （file 捕获模式下 stderr 与 stdout 合流，无法单独区分）')
+  }
+  // 单脚本最多透传 8 行，防止话痨脚本把汇总撑爆；多的折叠成一行计数。
+  if (collected.length > 8) {
+    const rest = collected.length - 8
+    return [...collected.slice(0, 8), `（…还有 ${rest} 行未列出）`]
+  }
+  return collected
+}
 
 for (const name of list) {
   const file = path.join(HERE, `${name}.mjs`)
@@ -884,6 +1015,10 @@ for (const name of list) {
   captureModes.add(r.captureMode)
 
   const out = `${r.stdout || ''}${r.stderr || ''}`
+  {
+    const lines = collectAnomalyLines(out, r.stderr, r.captureMode)
+    if (lines.length > 0) anomalies.push({ name, lines })
+  }
 
   if (r.status === null) {
     // 连临时文件退路都失败了 —— 这是基础设施问题，不是测试结论
@@ -926,6 +1061,25 @@ if (failed.length > 0 || errored.length > 0) {
   // 只在真走临时文件退路时提示，避免每次都说一句噪音
   if (captureModes.has('file')) {
     console.log('   （输出经临时文件捕获：受限沙箱不允许命名管道，属正常降级）')
+  }
+}
+
+// ---- 逐脚本异常透传（2026-12-14 E5）----
+// 位置纪律：打印在 TOTAL 行**之前** —— 文件头约定「最后一行固定为 TOTAL=…」，
+// meta-mutation-test.mjs 等消费方正则解析 TOTAL，末行位置不许变。
+// 语义纪律：这里只加可见性；SCRIPTS 清单、FAIL/ERROR 计数与退出码一概不动。
+{
+  const green = failed.length === 0 && errored.length === 0
+  if (anomalies.length > 0) {
+    console.log('')
+    console.log(`── 逐脚本异常透传（⚠️ / SKIP / stderr，涉及 ${anomalies.length} 个脚本）──`)
+    for (const a of anomalies) {
+      console.log(`  ${a.name}:`)
+      for (const l of a.lines) console.log(`    ${l}`)
+    }
+  } else if (green) {
+    console.log('')
+    console.log('── 逐脚本异常透传：无异常明细（全绿，无 ⚠️ / SKIP / stderr 输出）──')
   }
 }
 

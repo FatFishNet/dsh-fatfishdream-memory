@@ -146,8 +146,27 @@ for (const doc of DOCS) {
     return { 3: 'index', 4: 'schema', 5: 'store', 6: 'client' }[Number(m[1])] ?? null
   }
 
+  // ★ 2026-12-14：「写法形状」教学对照表标记（供第 ③ 层做窄排除）。
+  //
+  // `docs/DECISIONS.md` 第 528–534 行有一张「写法形状 → 例子 → 覆盖方式」的**教学表**，
+  // 讲的是「文档里出现行号的五种形状」，其中「带区间」那一行的例子是
+  // `` `createStore`（L1647–2977） `` —— 它**是形状示范，不是指向当前代码的活引用**。
+  //
+  // 关键旁证：git HEAD 里 `createStore` 在 L2873，恰好落在这个区间内，所以一直没红；
+  // 源码改动后它挪到 L3052 就掉出区间了。**一个教学示例会随源码行号漂移而时红时绿，
+  // 这本身就证明它不是活引用**（活引用漂移只会红，不会自己变绿）。
+  //
+  // 判据要窄（见本文件 L236–L241 的「宁可少判，不要错判」）：
+  //   · 该行必须是 Markdown 表格的一行（以 `|` 开头且含 ≥2 个 `|`），**并且**
+  //   · 该行/所在表格必须是「写法形状」那张对照表（表头含「形状」字样）。
+  // 两条同时满足才排除。**只针对「表格里的形状示例」**，
+  // 不扩大成「表格里的区间都不判」—— 别处的表格区间照旧判。
+  let inShapeTable = false
   lines.forEach((line, i) => {
-    if (/^##\s+/.test(line)) chapFile = chapFileOf(line)
+    if (/^##\s+/.test(line)) { chapFile = chapFileOf(line); inShapeTable = false }
+    // 表格状态：非表格行（不以 `|` 开头）即离开表格；表头含「形状」则进入形状对照表
+    if (!/^\|\s*/.test(line)) inShapeTable = false
+    else if (/^\|\s*形状\s*\|/.test(line)) inShapeTable = true
     RANGE_RE.lastIndex = 0
     let m
     while ((m = RANGE_RE.exec(line)) !== null) {
@@ -173,6 +192,8 @@ for (const doc of DOCS) {
         // 显式标注优先于章节推断（前者更具体，且能跨文档生效）
         impliedFile: explicitFile ?? (doc === 'docs/项目地图.md' ? chapFile : null),
         fileSource: explicitFile ? 'explicit' : (doc === 'docs/项目地图.md' && chapFile ? 'chapter' : null),
+        // 供第 ③ 层排除「表格里的写法形状示例」用（两条窄判据，见解析循环开头）
+        shapeExample: inShapeTable,
       })
     }
   })
@@ -242,6 +263,8 @@ for (const r of ranges) {
 console.log('\n--- ③ 内容一致性（区间紧邻一个唯一可定位符号时）---')
 let judged = 0
 let skipped = 0
+// 被「表格里的写法形状示例」这条排除规则吃掉的处数（单列，便于核对排除面没扩大）
+let shapeExampleSkipped = 0
 for (const r of ranges) {
   // 在原文里找这个区间的出现位置，只看它**紧邻**的标识符
   const at = r.text.indexOf(r.raw)
@@ -267,6 +290,31 @@ for (const r of ranges) {
   // （只认 → / -> 两种写法；`L123–456` 后面跟普通文字不受影响）
   if (/^\s*[（(]?\s*(→|->)/.test(after)) { skipped++; continue }
 
+  // ⚠️ 排除「表格里的写法形状示例」（2026-12-14 加）——
+  //    `docs/DECISIONS.md:533` 的 `` `createStore`（L1647–2977） ``。
+  //
+  //    **它不是活引用**：那一行是 §「同一个符号在地图里有 5 种写法」那张
+  //    「形状 → 例子 → 覆盖方式」教学表的「带区间」示范行。表里其它四行举的
+  //    `usageLines`（L2978）等同样是示范，只是它们恰好没有「区间 + 紧邻符号」
+  //    这个组合，所以没被第 ③ 层抓成断言。
+  //
+  //    旁证（2026-12-14 实测）：git HEAD 里 `createStore` 在 L2873，恰好落在
+  //    1647–2977 内 → 一直没红；源码改动后它挪到 L3052 → 现在红了。
+  //    **教学示例随源码行号漂移而时红时绿**，而活引用只会「漂移后变红、不会自己变绿」。
+  //
+  //    判据刻意收窄（遵守本文件 L236–L241「宁可少判，不要错判」）：
+  //      ① 该行是 Markdown 表格的一行（解析阶段已确认以 `|` 开头），且
+  //      ② 所在表格是「写法形状」对照表（表头含「形状」）。
+  //    两者同时满足才跳过。**只豁免「表格里的形状示例」** ——
+  //    别处的表格区间、以及非表格的散文区间一律照旧判，
+  //    不要把它扩大成「表格里的区间都不判」（那会让 DECISIONS/TODO 里
+  //    真表格的区间引用集体失控）。`shapeExample` 由解析阶段按上述两条置位。
+  if (r.shapeExample && /^\|\s*/.test(r.text.trim()) && (r.text.match(/\|/g) ?? []).length >= 2) {
+    shapeExampleSkipped++
+    skipped++
+    continue
+  }
+
   const located = candidates
     .map((s) => ({ sym: s, at: locateUnique(s) }))
     .filter((x) => x.at !== null)
@@ -282,6 +330,9 @@ for (const r of ranges) {
   }
 }
 console.log(`    （判定了 ${judged} 处，跳过 ${skipped} 处 —— 跳过的是「区间旁边没有可唯一定位的符号」）`)
+// 把「形状示例」这层排除单列出来：防止下一个人以为 skipped 里混进了别的豁免，
+// 也让「排除面有没有扩大」可以直接从输出看出来（本季排除面恒为 1 行）。
+console.log(`    其中因「表格里的写法形状示例」排除：${shapeExampleSkipped} 处`)
 
 // 防空转：区间本来就该有若干处；一处都没有说明解析坏了
 check('至少解析出 10 处区间引用（防止解析失效后静默零覆盖）', ranges.length >= 10, `实际 ${ranges.length}`)

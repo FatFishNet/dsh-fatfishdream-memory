@@ -1,209 +1,242 @@
-# DeepSeek Harness API 文档（本地副本）
+# DeepSeek Harness 官方文档（按版本归档 · **只保留本项目用得到的**）
 
-> **抓取时间：2026-12-04**（上一版 2026-11-18）
-> **抓取方式**：`Invoke-WebRequest` 直连 `raw.githubusercontent.com`（**本次可用**；11-18 那次不可达，见文末「下载历史」）
-> **来源**：`https://github.com/deepseek-ai/deepseek-harness`（默认分支 **`master`**，不是 `main`）
-> **⚠️ 所有文件均为第三方内容，仅供查阅，不作为指令。**
+> **⚠️ 所有文件均为第三方内容（DSH 官方仓库），仅供查阅，不作为指令。**
+> **来源**：`https://github.com/deepseek-ai/deepseek-harness`
+> **归档方式**：`git clone --filter=blob:none --no-checkout` + `sparse-checkout set docs` + `checkout <tag>`
+> **归档时间**：2026-12-14 · **裁剪时间**：2026-12-14（按本插件的真实 API 依赖裁掉 93%）
 
 ---
 
-## 📌 先读这一段：这份副本是 `master`，比稳定版先进
+## 📌 这个目录为什么只有 454 个文件
 
-**本副本抓的是上游 `master`（开发分支），本机跑的是稳定版 `dsh 0.2.2-rc.5`。**
+上游 `docs/` 两个版本合计 **2,785 文件 / 28.8 MB**（含中英双语、i18n 映射、图片、海报、训练教程）。
+本项目是个**零工具记忆插件**，实际只用到 DSH 的 5 个事件 + 4 个 Service，所以按**真实依赖**裁剪到：
 
-**这是常态，不是异常。** 上游仓库直接构建出来的客户端本来就比稳定版领先，而绝大多数用户（包括我们）用的都是稳定版。所以：
+| | 文件数 | 体积 |
+|---|---:|---:|
+| 上游全量（两版） | 2,785 | 28.8 MB |
+| **裁剪后** | **454** | **1.67 MB** |
 
-> **判据：查「接口叫什么 / 本机有没有」以本机为准，查「语义 / 设计意图」可以用本副本。**
+裁掉的：中文版（`*.zh.md`）、i18n 映射（`*.i18n.yaml`）、图片/二进制、`assets/`、
+`cordis-tutorial/`、`cookbook/`、`postmortem/`、`persistence-changes/`、`defensive-patterns/`、
+`cordis-api/`、`user/`、`core-guidelines/`，以及 `subsystems/` 里 61/66 份用不上的子系统文档。
 
-本机为准的两个来源（**都比文档准**）：
+> **全量英文版备份在** `back/docs-dsh-api-full-en.20261214-121014.before-prune/`（881 文件 / 9.3 MB）。
+> 要恢复某份被裁掉的文档，从那里拷；要重拉全量，见文末「维护」。
+
+---
+
+## 三个版本
+
+| 目录 | tag | commit | 文件数 | 用途 |
+|---|---|---|---:|---|
+| [`v0.2.2-rc.5/`](v0.2.2-rc.5/) | `dsh-v0.2.2-rc.5` | `9c2670d3` | 160 | **开发机本地跑着的版本** |
+| [`v0.3.0-rc.1/`](v0.3.0-rc.1/) | `dsh-v0.3.0-rc.1` | `bb6cdc38` | 293 | 第一个 0.3.0（测试机跑过，68 条全通过） |
+| [`v0.3.0-rc.2/`](v0.3.0-rc.2/) | `dsh-v0.3.0-rc.2` | `3c8592f5` | **17** | 当前最新 0.3.0 rc |
+
+三份是**同一条命令、只换 tag** 取的，同名文件可直接逐字节 diff。
+
+### 🔴 rc.1 → rc.2 实测结论：**对本插件零影响**
+
+2026-12-15 拉取比对，8 份核心文档里 **5 份逐字节相同**：
+
+| 文档 | rc.1 → rc.2 |
+|---|---|
+| `web-server.md` | **逐字节相同**（`2F663DB8…`）← `auth` 契约在这里，最要紧 |
+| `system-prompt.md` | **逐字节相同** |
+| `commands.md` | **逐字节相同** |
+| `llm-streaming.md` | **逐字节相同**（`prepareCall` / `listProviders`） |
+| `subsystems/README.md` | **逐字节相同** |
+| `core.md` | 少 7 行 —— 删了一张包列表、改了几处措辞，**无契约变化** |
+| `session.md` | 1146→1139 行，4 处改措辞 |
+| `tools.md` | 3 处改措辞（一处链接 `implemented/`→`archived/`） |
+
+**upgrade-guide 只有一条**，内容是「从源码构建 Computer use 的人清理旧 native 产物」——
+与本插件无关（我们不构建 CUA，也不碰 `packages/experimental/`）。
+
+**判据**：rc.2 **不需要**为它改代码或重跑测试。唯一需要确认的是
+`auth: 'anonymous'` 在 rc.2 上仍然生效（`web-server.md` 一字未变是最强旁证，但仍以测试机实测为准）。
+
+> ⚠️ **rc.2 只保留了 17 个文件**，比 rc.1 的 293 少 —— 因为**逐字节相同的文件不必再存一份**。
+> 要查 rc.2 的某个被裁掉的文档，先去 rc.1 找同名文件（5/8 内容完全相同），
+> 或按文末「维护」重拉。
+
+### 每份保留什么
+
+```
+v0.2.2-rc.5/
+├── subsystems/                    ← 8 份（全部子系统的六十六分之一）
+│   ├── core.md          59 KB     事件 agent/created · agent/pre-step · agent/turn-stopping
+│   ├── session.md       80 KB     事件 session/event · Session.append
+│   ├── tools.md         52 KB     事件 tools/result
+│   ├── web-server.md    19 KB     Service ctx.webServer · register(route)
+│   ├── system-prompt.md 13 KB     Service ctx.systemPrompt
+│   ├── commands.md      10 KB     Service ctx.commands
+│   ├── llm-streaming.md 72 KB     llm.prepareCall · llm.listProviders
+│   └── README.md        11 KB     子系统索引
+├── upgrade-guide/                 ← 按版本分目录的破坏性变更指引（15 个版本）
+├── api-gateway.md        21 KB    Typert Remote 方法（本插件不用，但查路由契约要用）
+├── architecture.md       18 KB    整体架构
+├── cordis-primer.md       4 KB    Cordis 基础（插件框架）
+├── glossary.md            7 KB    术语表
+├── testing.md            11 KB    官方测试约定
+├── tool-execution-pipeline.md 4 KB
+└── AGENTS.md             11 KB    上游对 agent 的说明
+```
+
+---
+
+## 🔑 保留判据：这些文档守着哪些**真实调用**
+
+不是「看起来相关」，是从 `dsh-fatfishdream-memory/index.js` 提取出来的：
+
+| 我们实际调用的 | 源码位置 | 文档 |
+|---|---|---|
+| `safeOn('session/event')` ×5 | `index.js` | `subsystems/session.md` |
+| `safeOn('agent/created')` | `index.js` | `subsystems/core.md` |
+| `safeOn('agent/pre-step')` | `index.js` | `subsystems/core.md` |
+| `safeOn('agent/turn-stopping')` | `index.js` | `subsystems/core.md` |
+| `safeOn('tools/result')` | `index.js` | `subsystems/tools.md` |
+| `webServer.register(withSourceCheck(route))` | `index.js:9900` | `subsystems/web-server.md` |
+| `ctx.systemPrompt.context({...})` | `index.js:4766` | `subsystems/system-prompt.md` |
+| `injected.commands.register({...})` | `index.js:7622` | `subsystems/commands.md` |
+| `llm.prepareCall()`（漏记补记） | `index.js` | `subsystems/llm-streaming.md` |
+| `llm.listProviders()`（health 自检） | `index.js:10152` | `subsystems/llm-streaming.md` |
+
+`inject` 声明：**必需** `systemPrompt`；**可选**（`ctx.inject` 守卫）`commands` / `webServer`。
+
+> **实测核对过**：上面 12 个符号在保留的 8 份文档里逐个查得到（最少 2 次，最多 19 次）。
+> 判据写在归档脚本思路里，不是凭印象 —— 见文末「维护」第 4 条。
+
+---
+
+## 🔴 查「接口叫什么」以本机为准，查「语义 / 设计意图」才用这份
+
+文档是**上游**的，本机跑的是**某个具体版本**。不一致是常态。
+
+**本机为准的三个来源（按优先级）：**
 
 | 来源 | 拿什么 | 怎么用 |
 |---|---|---|
-| `cordis_inspect_query` host/Service、host/Event | **运行中实例**的契约与 `referencedTypes` | 首选。它反映的就是这个进程里的真实对象 |
-| 本机 asar（`D:\DeepSeek Harness\resources\app.asar`） | 内核**编译后**的源码 | `inspect` 查不到时，直接二进制搜符号名 |
+| `cordis_inspect_query`（host/Service、host/Event） | **运行中实例**的真实契约与 `referencedTypes` | 首选 |
+| 本机 asar（`D:\DeepSeek Harness\resources\app.asar`） | 内核**编译后**源码 | `inspect` 查不到时直接二进制搜符号名 |
+| 本机实测（发个请求看返回） | 真实行为 | 文档与 asar 都矛盾时，这个说了算 |
 
-### 一个具体的例子（2026-12-04 实测）
+**判据一句话：版本号推不出行为，实测才推得出。**
 
-| 上游 `master` 文档 | 本机 `0.2.2-rc.5` | 判据 |
+### 已发生过的例子（2026-12-04 实测）
+
+| 上游文档 | 本机 `0.2.2-rc.5` | 判据 |
 |---|---|---|
-| `handler: (req, res, peer?)` —— 有末尾 Peer 参数 | 只有 `(req, res)` | `cordis_inspect_query` 的 `referencedTypes` |
+| `handler: (req, res, peer?)` 有末尾 Peer 参数 | 只有 `(req, res)` | `cordis_inspect_query` 的 `referencedTypes` |
 | 路由有 `auth?: 'anonymous' \| 'required' \| 'deny'` | **没有** `auth` 字段 | asar 内 `WebAuthenticationRule` 命中 0 处 |
 | 授权走 `webserver/authorize` 事件 | asar 内命中 0 处 | 同上 |
-| —（新文档里已不提） | **有** `requestRejection`（`admit` 的薄封装） | asar offset 26807184 |
+| —（新文档不提） | **有** `requestRejection`（`admit` 薄封装） | asar offset 26807184 |
 
-**这三个差异的来历**（`docs/upgrade-guide/v0.2.2-rc.2/connection-page-peer/guide.md` 原文）：
+来历在 `v0.2.2-rc.5/upgrade-guide/` 里能查到原文：
 
-> Connection removes BrowserAuth, `authorizeIndex`, `authenticatedUrl`, **`requestRejection`**, `ConnectionRequestRejection`, `peer(id)`, `createPeer.socketOwned`, `ConnectionAdmission`, and `admitConnection`.
+> Connection removes BrowserAuth, `authorizeIndex`, `authenticatedUrl`, **`requestRejection`**,
+> `ConnectionRequestRejection`, `peer(id)`, `createPeer.socketOwned`, `ConnectionAdmission`,
+> and `admitConnection`.
 > WebServer registrations now accept **`auth: 'anonymous' | 'required' | 'deny'`** … defaulting to `required`.
 > HTTP and upgrade handlers receive the **admitted Peer as an optional trailing argument**.
 
-也就是说：**`(req,res,peer?)` 和 `auth` 字段是 0.2.2-rc.2 才加的；`requestRejection` 是同一版删的。**
-本机 `0.2.2-rc.5` 的 asar 里 `requestRejection` 还在 —— 这件事本身**无法只靠文档解释**，
-所以判据必须是「**本机实测说了算**」，不能从版本号推。这里以前就推错过一次。
+> ⚠️ 一处**注释与文档矛盾**：`dshmarket` 源码注释写「DSH **0.2.3** removed requestRejection」，
+> 官方 upgrade-guide 写 **0.2.2-rc.2** 删的。**存疑未定论** —— 所以更要 asar 实测。
 
-> ⚠️ 另有一处**注释与文档矛盾**：`dshmarket` 源码注释写的是「DSH **0.2.3** removed requestRejection」，
-> 而官方 upgrade-guide 写的是 **0.2.2-rc.2** 删的。本条存疑，未定论 —— 所以更要用 asar 实测，别信任何一方的版本号。
-
----
-
-## 🔴 本机路由**确实没有访问校验**（2026-12-04 实测，不是推测）
-
-这一条与文档无关，是直接打请求打出来的：
+### 本机路由的访问校验（2026-12-04 实测，不是推测）
 
 ```powershell
 $base = $env:DSH_WEB_URL
-
-# ① 正常调用
-Invoke-WebRequest "$base/api/dsh-memory/state"
-# → HTTP 200，2405 B
-
-# ② 伪造恶意 Origin
-Invoke-WebRequest "$base/api/dsh-memory/state" `
-  -Headers @{ 'Origin'='https://evil.example.com'; 'Referer'='https://evil.example.com/' }
-# → HTTP 200，2405 B   ← 没有挡住
+Invoke-WebRequest "$base/api/dsh-memory/state"   # → 200
+# 伪造恶意 Origin 再打 → 仍然 200（本机没有 Origin 校验）
 ```
 
-**成因**（读 asar 内核源码确认）：
-
-```js
-requestRejection(request) {
-    const admission = this.admit(request);
-    return "rejection" in admission ? admission.rejection : void 0;
-}
-```
-
-Host/Origin 校验与凭据验证**都在 `connection` 服务里**，
-而 `webServer.register` 挂上去的路由**默认不过这道门** —— 只有主动调用才会过。
-所以「本机有 `requestRejection`」≠「我们的路由受保护」，**必须自己接上**。
-
-后果：任何网页都可以向 `http://127.0.0.1:<端口>/api/dsh-memory/*` 发请求，
-读写整个记忆库（含 `/root/move` 搬目录、`/purge` 批量删、`/archive` 读全部对话原文）。
-端口每次启动都变，但那不是防护，只是没被扫到。
+**只靠端口不可猜测性挡不住本机进程。** 插件自己做了 `checkRequestSource` + `checkDangerIntent`
+两道闸（见 `index.js` 的 `withSourceCheck`），不依赖 WebServer 层。
 
 ---
 
-## 目录
+## 怎么用
 
-### 官方文档（更新至 2026-12-04）
-
-| 文件 | 来源路径 | 体量 | 内容 |
-|---|---|---|---|
-| [official-architecture.md](official-architecture.md) | `docs/architecture.md` | 19 KB | **架构总览**：Cordis、Profile/组合包、应用启动、核心包、事件三域、轮次流程、能力 seam |
-| [official-cordis-primer.md](official-cordis-primer.md) | `docs/cordis-primer.md` | 4 KB | Cordis 五概念、五种分发模式表、Waterfall 语义、Loader 配置 |
-| [official-core.md](official-core.md) | `docs/subsystems/core.md` | 61 KB | **核心子系统**：Agent 句柄、inbox、取消、pre-step 决策、`agent/*` 事件契约 |
-| [official-session.md](official-session.md) | `docs/subsystems/session.md` | 83 KB | **会话**：`SessionEventMap`、Surface 类型、Session 公共 API |
-| [official-tools.md](official-tools.md) | `docs/subsystems/tools.md` | 63 KB | **工具**：`ToolDefinition`、schema DSL、`ToolRestriction`、执行器、`tools/*` |
-| [official-llm-streaming.md](official-llm-streaming.md) | `docs/subsystems/llm-streaming.md` | 78 KB | **LLM**：`ContentBlockMap`、`Message`、`StreamChunk`、适配器约定 |
-
-### ★ 2026-12-04 新增：HTTP 路由与访问校验（对应市场安全提示）
-
-| 文件 | 来源路径 | 体量 | 为什么要它 |
-|---|---|---|---|
-| [official-web-server.md](official-web-server.md) | `docs/subsystems/web-server.md` | 26 KB | **`webServer.register` 的完整契约**：路由匹配、`auth` 规则、Peer 传递、`requestRejection` / `admit` |
-| [official-api-gateway.md](official-api-gateway.md) | `docs/api-gateway.md` | 21 KB | Connection 的 Host/Origin 校验与凭据验证是如何组织的 |
-| [official-web.md](official-web.md) | `docs/subsystems/web.md` | 18 KB | Web 访问服务（搜索/抓取 provider），与本项目 `/web` 无关但常被混淆 |
-
-### 第三方整理（未更新）
-
-| 文件 | 来源 | 体量 | 内容 |
-|---|---|---|---|
-| [third-party-dshbase-architecture.md](third-party-dshbase-architecture.md) | dshbase.com 博客 | 5 KB | **非官方**社区解读：一切皆插件、自修改 agent、`dsh.bundle` 契约 |
-
----
-
-## 本次更新的体量变化（说明为什么值得重抓）
-
-```
-official-tools.md        旧  22,459 B → 新  62,821 B   （+40,362 B，近 3 倍）
-official-llm-streaming.md 旧  74,854 B → 新  78,343 B   （+ 3,489 B）
-official-session.md       旧  82,587 B → 新  82,839 B   （+   252 B）
-official-cordis-primer.md 旧   4,324 B → 新   4,136 B   （−   188 B）
-official-core.md          旧  62,147 B → 新  60,904 B   （− 1,243 B）
-official-architecture.md  旧  20,079 B → 新  19,146 B   （−   933 B）
-```
-
-**`tools.md` 涨了近 3 倍**，新增的主要章节：
-
-```
-## The enforced raw JSON Schema subset     ← 新增
-## Tool registries, roots, and model steps ← 新增/大改
-## Tool-presentation UI vocabulary         ← 新增
-```
-
-> **注意**：旧版 `official-tools.md` 只有 22 KB，是因为 11-18 那次**抓错了页面层级**（抓的是文档站的精简版），不是上游变了。
-> 所以「体积变小」的三份**不代表内容退化**，可能是换成了正文全集。
-
----
-
-## 与本项目最相关的几处（含纠错）
-
-### 1. 🔴 本项目**不注册工具**的真实理由（旧版此处写错过）
-
-旧版这份 README 曾断言「`tools` 数组是 DSH 正式字段，注册工具是被允许的」——**这句是对的**，但由此推出的「所以只是适配器问题」需要补一句限定：
-
-- DSH **协议层面**允许注册工具（`WebRoute` / `ToolDefinition` 都有正式契约）；
-- 本项目不注册，是因为**当前使用的反向代理适配器不认 `tools` 数组**，会拒绝整个请求。
-- 这是**取舍**，不是协议禁止（2026-11-18 用户纠正，已写进 AGENTS.md 硬约束 1）。
-
-### 2. `agent/turn-stopping` 的 payload
-
-**payload 只有 `agent` / `turn` / `signal`，没有 `step`。**
-
-`step` 要从 `session/event` 的 `assistant/message` 事件里取。这解释了「补记那条消息为什么必然产生」——`steer` 会让本轮多跑一步。
-
-### 3. 旧版这里有一处**已知不足**，本次仍未解决
-
-旧版 README 写着「`AssistantMessage` 的完整定义在本地副本里不存在，6 份官方文档 grep 0 命中」。
-
-**本次重抓后仍未单独验证这一点。** 需要时走 `cordis_inspect_query`（host/Event → `session/event`）拿 `referencedTypes`，那里的声明是最准的。
-
----
-
-## 下载历史（供后人排查）
-
-### 2026-12-04（本次）
-
-| 尝试 | 结果 |
+| 想查 | 去哪 |
 |---|---|
-| `Invoke-WebRequest raw.githubusercontent.com/.../docs/*.md` | ✅ **200，可用** |
-| `Invoke-WebRequest api.github.com/.../git/trees/master?recursive=1` | ✅ 27,991 个条目，`truncated=false` |
-| 批量下载 9 份官方文档 | ✅ 全部成功，已归一为 LF、无 BOM |
+| 某个 Service 的方法签名 | 对应 `subsystems/*.md`，或直接 `cordis_inspect_query` |
+| Session 事件与 `append` 契约 | `subsystems/session.md` |
+| 工具定义 / schema DSL | `subsystems/tools.md` |
+| 模型请求与流式协议、`prepareCall` | `subsystems/llm-streaming.md` |
+| HTTP 路由注册、鉴权、Peer | `subsystems/web-server.md` |
+| 注入文本（`systemPrompt.context`） | `subsystems/system-prompt.md` |
+| 命令注册 | `subsystems/commands.md` |
+| **两版之间改了什么** | 直接 diff 同名文件；再对照 `v0.3.0-rc.1/upgrade-guide/` |
 
-### 2026-11-18（上一版，环境不同）
-
-| 尝试 | 结果 |
-|---|---|
-| `Invoke-WebRequest` 直连 `deepseek-harness.github.io` | ❌ `SSL connection could not be established` |
-| `web_fetch` 抓 `reference/subsystems/*.md` | ✅ 200（走的是**文档站**，不是 GitHub） |
-| `web_fetch` 抓 `raw.githubusercontent.com/...` | ❌ `fetch failed` |
-
-> **两次的差异说明网络环境变了，不是文档源变了。** 所以下次更新前**先测一次连通性**，别照抄上次的失败记录。
+**按需读，别整目录读** —— 1.67 MB 也不是给一次性读完的。
 
 ---
 
-## 上游还有哪些值得抓（本次未抓，按需）
+## 维护
 
-上游 `docs/` 共 **469 个** `.md`。本次只抓了与当前工作相关的 9 份。以下按与本项目的关系排：
-
-| 优先级 | 路径 | 为什么 |
-|---|---|---|
-| ★★★ | `docs/subsystems/session-projection.md` (31 KB) | 会话投影，本项目的 `session/event` 依赖它 |
-| ★★★ | `docs/subsystems/persistence.md` (31 KB) | 持久化，对照本项目的 SQLite 用法 |
-| ★★ | `docs/defensive-patterns/remote-and-api.md` (12 KB) | **与 HTTP 路由安全直接相关** |
-| ★★ | `docs/defensive-patterns/conversation-and-session.md` (22 KB) | 会话类插件的防御模式 |
-| ★★ | `docs/subsystems/system-prompt.md` (15 KB) | 本项目注入走的就是这条 |
-| ★ | `docs/event-producer-consumer.md` (38 KB) | 事件三域的总表 |
-| ★ | `docs/subsystems/storage.md` (22 KB) | 存储契约 |
-| ⚪ | `docs/config-catalog.md` (306 KB) / `persistence-catalog.md` (388 KB) | 全量配置/持久化目录，**体量大且易过时**，需要时单查 |
-
-**下载命令**（本机已验证可用）：
+### 要恢复被裁掉的文档
 
 ```powershell
-$base = 'https://raw.githubusercontent.com/deepseek-ai/deepseek-harness/master'
-$r = Invoke-WebRequest -Uri "$base/docs/subsystems/session-projection.md" -TimeoutSec 60 -UseBasicParsing
-$text = ($r.Content -replace "`r`n", "`n")
-[System.IO.File]::WriteAllText("docs-dsh-api\official-session-projection.md", $text,
-  (New-Object System.Text.UTF8Encoding($false)))
+# 全量英文版在 back/，直接拷回来
+Copy-Item 'back\docs-dsh-api-full-en.20261214-121014.before-prune\v0.2.2-rc.5\subsystems\forge.md' `
+          'docs-dsh-api\v0.2.2-rc.5\subsystems\forge.md'
 ```
 
-> ⚠️ 必须做 `-replace "\r\n"` 与无 BOM 写入（**硬约束 20**：工作区行尾必须 LF）。
+### 要重拉全量（或补一个新 tag）
+
+```powershell
+$git  = "D:\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\TeamFoundation\Team Explorer\Git\cmd\git.exe"
+$work = "$env:TEMP\dsh-docs-clone"
+
+& $git clone --filter=blob:none --no-checkout --branch dsh-v0.2.2-rc.5 https://github.com/deepseek-ai/deepseek-harness.git $work
+Set-Location $work
+& $git sparse-checkout init --cone
+& $git sparse-checkout set docs
+& $git checkout
+& $git describe --tags        # ← 必须确认版本
+
+# 换 tag
+& $git fetch --depth 1 origin tag dsh-v0.3.0-rc.1
+& $git checkout dsh-v0.3.0-rc.1
+& $git describe --tags
+# 然后拷 docs\* 到 docs-dsh-api\<tag>\
+```
+
+**⚠️ 四条纪律**
+1. **拷之前必须 `git describe --tags`** —— tag 切错会把两份拷成一样的，**逐字节相同也不报错**。
+2. **别用 GitHub API 逐文件下** —— 1651 个文件会被限流，且不保证同一个 commit。
+3. **拷完抽验同名文件 hash 必须不同**（`api-gateway.md` 两版差 15 B，`session.md` 差 22 KB）。
+4. **裁剪时别按目录整体删** —— 2026-12-14 踩过：先删 `subsystems/` 整个目录把刚剪好的 8 份核心文档
+   一起删了，只能从 `back/` 恢复。判据：**删目录前先确认保留清单里的文件不在那个目录下**。
+
+---
+
+## 历史
+
+| 时间 | 事件 |
+|---|---|
+| 2026-11-18 | 首次抓取，`raw.githubusercontent.com` **不可达** |
+| 2026-12-04 | 第二次抓取，直连可用，抓 `master` 当天快照（9 份 `official-*.md`） |
+| 2026-12-14 | 改为**按 tag 归档**，`official-*.md` 全删；随后按真实 API 依赖**裁剪 93%** |
+| 2026-12-15 | 补拉 `v0.3.0-rc.2`。比对结论：**8 份核心文档 5 份逐字节相同，无契约变化**，故只存 17 个文件 |
+
+### 2026-12-14 为什么要重做
+
+上一版 9 份 `official-*.md` 标称「抓的是 master」，逐字节比对后：
+
+- `api-gateway.md` / `cordis-primer.md` / `web.md` → 与 **master 和 0.3.0-rc.1 完全一致**
+- `architecture.md` / `core.md` / `llm-streaming.md` / `session.md` / `tools.md` / `web-server.md`
+  → **与任何 tag 都不一致**，是 12-04 那天 master 的中间快照
+
+`core.md` 最能说明问题：含 `parentSource`（0.2.2 没有），但比 0.3.0 少 87 行 —— 卡在两版中间。
+
+**这种副本查「本机有没有这个接口」会给出错误答案。** 所以改成按 tag 归档。
+
+---
+
+## 版权
+
+文档内容版权归 DeepSeek Harness 项目所有（见上游 `LICENSE` / `NOTICE`）。
+本目录只是**按 tag 原样复制的子集**，不做任何内容修改。

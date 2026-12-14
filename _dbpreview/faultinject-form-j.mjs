@@ -111,7 +111,7 @@ console.log('【基线】')
 // 现在从地图当前内容里按「类型:锚点」查出它声称的行号，
 // 再针对那个行号做篡改。这样脚本**与行号解耦**，只依赖「地图里存在这一条」。
 function claimedOf(kind, anchor) {
-    const re = new RegExp(`^L(\\d{3,4})\\s{2,}${kind}:${escapeRe(anchor)}(?:\\s{2,}|\\r?$)`, 'm')
+    const re = new RegExp(`^L(\\d{3,5})\\s{2,}${kind}:${escapeRe(anchor)}(?:\\s{2,}|\\r?$)`, 'm')
     const m = original.match(re)
     return m ? { n: m[1], text: m[0] } : null
 }
@@ -119,7 +119,7 @@ const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 /** 把地图里某条锚点的行号改成指定值。返回新文本（找不到就原样返回）。 */
 function retarget(kind, anchor, newN) {
-    const re = new RegExp(`^L(\\d{3,4})(\\s{2,}${escapeRe(kind + ':' + anchor)}(?:\\s{2,}|\\r?$))`, 'm')
+    const re = new RegExp(`^L(\\d{3,5})(\\s{2,}${escapeRe(kind + ':' + anchor)}(?:\\s{2,}|\\r?$))`, 'm')
     return original.replace(re, `L${newN}$2`)
 }
 

@@ -1,5 +1,5 @@
 /**
- * 回归守卫：**工作区行尾必须是 LF**，且 git 不许把它转成 CRLF。
+ * 回归守卫：**工作区行尾必须是 LF**（git 不许转成 CRLF）；**仓库里的 `.ps1` 必须带 UTF-8 BOM**。
  *
  * ## 为什么要有这个脚本（2026-11-21 实踩，代价是一整棵树 11 个假红）
  *
@@ -35,6 +35,9 @@
  * ## 覆盖边界（必须写出来，见 AGENTS.md「检测器本身有盲区」）
  *
  *   - 只扫下列扩展名的文本文件；`.db` / 图片 / 二进制不扫（它们本来就可能含 \r\n）
+ *   - `.ps1` 也在扫描范围内：**行尾**参与 ②，**必须有 UTF-8 BOM** 参与 ④
+ *     （PS 5.1 对无 BOM 的 `.ps1` 按 ANSI 解码 → 中文注释变乱码 → ParserError；
+ *     2026-12-13 实测**编辑工具会静默剥掉 BOM**，所以不能只靠人记得）
  *   - 跳过 `.git/`、`node_modules/`、`back/`（备份是历史快照，行尾什么样都得留着）
  *   - **`ignored`（被 .gitignore 忽略）的文件不判红**：它们不进仓库、不参与 clone，
  *     对「别人 clone 下来能否跑通」没有影响。但会把它们的行尾当作信息打印出来，
@@ -64,7 +67,7 @@ function check(name, ok, detail = '') {
 }
 
 // ---- 扫描范围 ----
-const EXTS = new Set(['.js', '.mjs', '.cjs', '.md', '.json', '.yml', '.yaml', '.txt', '.ts', '.sh', '.py', '.svg'])
+const EXTS = new Set(['.js', '.mjs', '.cjs', '.md', '.json', '.yml', '.yaml', '.txt', '.ts', '.sh', '.py', '.svg', '.ps1'])
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'back', '.vs', 'dist', 'build'])
 // ⚠️ 不含 `.vs/` 到 EXTS 的语义里 —— 它单独在 SKIP_DIRS 里挡掉，理由见文件头「覆盖边界」
 
@@ -110,11 +113,11 @@ function countEol(buf) {
 function findGit() {
   if (process.env.DSH_GIT) return process.env.DSH_GIT
   if (canRun('git')) return 'git'
-  const candidates = [
-    'D:/Microsoft Visual Studio/18/Community/Common7/IDE/CommonExtensions/Microsoft/TeamFoundation/Team Explorer/Git/cmd/git.exe',
-    'C:/Program Files/Git/cmd/git.exe',
-    'C:/Program Files (x86)/Git/cmd/git.exe',
-  ]
+  const candidates = [] // ② 先 VS 版本号通配发现（不写死安装版本），再两条通用路径
+  for (const drive of ['D:', 'C:']) {
+    try { for (const ver of fs.readdirSync(`${drive}/Microsoft Visual Studio`)) candidates.push(`${drive}/Microsoft Visual Studio/${ver}/Community/Common7/IDE/CommonExtensions/Microsoft/TeamFoundation/Team Explorer/Git/cmd/git.exe`) } catch { /* 该盘没装 VS：正常，继续试通用路径 */ }
+  }
+  candidates.push('C:/Program Files/Git/cmd/git.exe', 'C:/Program Files (x86)/Git/cmd/git.exe')
   for (const c of candidates) if (fs.existsSync(c) && canRun(c)) return c
   return null
 }
@@ -438,6 +441,90 @@ if (fs.existsSync(FIXTUTES_DIR)) {
 }
 if (fixtureChecked === 0 && !fs.existsSync(FIXTUTES_DIR)) {
   console.log('  ℹ️ 本段不适用：没有 fixtures 目录')
+}
+
+// ============================================================
+console.log('\n=== ④ 仓库里的 .ps1 必须带 UTF-8 BOM（PS 5.1 对无 BOM 的 .ps1 按 ANSI 解码）===\n')
+
+// 为什么这条必须存在（2026-12-13 实测，代价是一次「差点在测试机上 ParserError」）：
+//
+//   Windows PowerShell 5.1 对**无 BOM** 的 .ps1 按 ANSI 解码，文件里的中文注释
+//   直接变乱码 → `ParserError: Missing closing ')'` 之类。
+//   而**编辑/写文件工具会静默把 BOM 剥掉** —— 当天只改 compat-test-suite.ps1
+//   一行，BOM 就没了；当时全仓没有任何脚本发现，直到在 5.1 上跑起来才炸。
+//
+//   所以判据必须按**字节**看 `EF BB BF`，不能靠「我记得另存成带 BOM」。
+const UTF8_BOM = [0xef, 0xbb, 0xbf]
+
+function hasUtf8Bom(buf) {
+  return buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf
+}
+
+/** 在给定的文件列表里找出「缺 BOM」的，返回相对 rootDir 的路径（正斜杠） */
+function findPs1WithoutBom(rootDir, list) {
+  const bad = []
+  for (const abs of list) {
+    let buf
+    try {
+      buf = fs.readFileSync(abs)
+    } catch {
+      continue
+    }
+    if (!hasUtf8Bom(buf)) bad.push(path.relative(rootDir, abs).split(path.sep).join('/'))
+  }
+  return bad
+}
+
+const ps1Files = files.filter((f) => path.extname(f).toLowerCase() === '.ps1')
+const ps1NoBom = findPs1WithoutBom(ROOT, ps1Files)
+
+// 与 ② 同一套「ignored 不判红」规则：被 .gitignore 挡住的（如插件生成的 log.ps1）
+// 不进仓库、不影响 clone，但打印出来。拿不到 git 时**保守当成 tracked**（判红）。
+let ignoredPs1NoBom = []
+let trackedPs1NoBom = ps1NoBom
+if (GIT_OK && ps1NoBom.length > 0) {
+  trackedPs1NoBom = []
+  for (const rel of ps1NoBom) {
+    const ig = runGit(['check-ignore', '-q', rel])
+    if (ig.ok) ignoredPs1NoBom.push(rel)
+    else trackedPs1NoBom.push(rel)
+  }
+}
+
+check(
+  `仓库里的 .ps1 都带 UTF-8 BOM（扫了 ${ps1Files.length} 个）`,
+  trackedPs1NoBom.length === 0,
+  trackedPs1NoBom.length > 0
+    ? `${trackedPs1NoBom.length} 个缺 BOM：${trackedPs1NoBom.slice(0, 8).join(', ')}` +
+      `${trackedPs1NoBom.length > 8 ? ` …等 ${trackedPs1NoBom.length} 个` : ''}` +
+      ' —— 修复：另存为「UTF-8 带 BOM」；无 BOM 时 PS 5.1 会把中文注释解成乱码'
+    : '',
+)
+
+// 自证：同一段扫描逻辑，对「无 BOM」必须判红、对「带 BOM」必须判绿。
+// 不做这个自证，上面那条只能证明「今天没红」，不能证明它真的会红。
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ps1-bom-'))
+  try {
+    const noBom = path.join(tmp, 'no-bom.ps1')
+    const withBom = path.join(tmp, 'with-bom.ps1')
+    fs.writeFileSync(noBom, 'param()\n# 中文注释\n')
+    fs.writeFileSync(withBom, Buffer.concat([Buffer.from(UTF8_BOM), Buffer.from('param()\n# 中文注释\n')]))
+    const got = findPs1WithoutBom(tmp, walk(tmp))
+    check('自证：无 BOM 的 .ps1 会被这条判红', got.includes('no-bom.ps1'), `实际命中：${JSON.stringify(got)}`)
+    check('自证：带 BOM 的 .ps1 不会被误判', !got.includes('with-bom.ps1'), `实际命中：${JSON.stringify(got)}`)
+    check(
+      '自证：不足 3 字节不越界（空文件 / 只 1 字节都判 false）',
+      hasUtf8Bom(Buffer.alloc(0)) === false && hasUtf8Bom(Buffer.from([0xef])) === false,
+    )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+}
+
+if (ignoredPs1NoBom.length > 0) {
+  console.log(`\n  ℹ️ 另有 ${ignoredPs1NoBom.length} 个**被 .gitignore 忽略**的缺 BOM .ps1，不判红：`)
+  for (const rel of ignoredPs1NoBom.slice(0, 10)) console.log(`    ${rel}`)
 }
 
 // ============================================================

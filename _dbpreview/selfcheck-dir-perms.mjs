@@ -860,7 +860,7 @@ console.log('\n=== 6. 反向验证：证明前面的绿不是白给的 ===\n')
         check(`★ R4 认得出来：${name}`, re.test(text) === true, `没匹配上：${text}`)
       }
       const MUST_MISS = [
-        ['当前用户独占行', `${process.env.USERNAME ?? 'ZC'}:(OI)(CI)(F)`],
+        ['当前用户独占行', `${process.env.USERNAME ?? 'sampleuser'}:(OI)(CI)(F)`],
         ['SYSTEM 行', 'NT AUTHORITY\\SYSTEM:(OI)(CI)(F)'],
         ['Administrators 行', 'BUILTIN\\Administrators:(OI)(CI)(F)'],
       ]

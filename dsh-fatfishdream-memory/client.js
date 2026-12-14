@@ -358,7 +358,9 @@ window.__ModuleLoader__.load({
         headers: {
           'content-type': 'application/json',
           // ★ 2026-12-04：危险路由（purge / root-move / scope-rename / entry-delete /
-          //   vacuum / project-move）要求这个头，见 index.js 的 DANGER_ROUTES。
+          //   vacuum / project-move；2026-12-12 起 scope-delete 四件套、
+          //   2026-12-14 起 entry/upgrade-global 也入列）要求这个头，
+          //   清单见 index.js 的 DANGER_ROUTES。
           //
           //   为什么统一在 post() 里加、而不是逐处判断：这个函数就是 GUI 所有
           //   写操作的**唯一入口**（实测：entry/delete、root/move、scope/rename
@@ -391,9 +393,15 @@ window.__ModuleLoader__.load({
       //   用 ref 存定时器，避免每次 setState 都重建 —— 且不需要触发重渲染。
       const [confirmingDelete, setConfirmingDelete] = React.useState(false)
       const deleteTimer = React.useRef(null)
+      // ★ 2026-12-14（B2）：升级为全局的二次确认态 —— 与上面删除同一套
+      //   「按钮自身二次态」。升级不删数据但伤害面更大：把项目规则**扩散到
+      //   所有项目**且不可逆（全局不提供降级），误点一次改的是全局注入。
+      const [confirmingUpgrade, setConfirmingUpgrade] = React.useState(false)
+      const upgradeTimer = React.useRef(null)
       // 组件卸载 / 换条目时清掉挂起的定时器，否则它会在已卸载的组件上 setState
       React.useEffect(() => () => {
         if (deleteTimer.current) clearTimeout(deleteTimer.current)
+        if (upgradeTimer.current) clearTimeout(upgradeTimer.current)
       }, [])
       const hasSummary = table === 'logs'
         && typeof item.summary === 'string' && item.summary.trim() !== ''
@@ -555,8 +563,31 @@ window.__ModuleLoader__.load({
             { style: S.btn, onClick: toggleActive, disabled: busy },
             item.status === 'active' ? '停用' : '启用',
           ),
+          // ★ 2026-12-14（B2）：升级为全局改为两步确认 —— 完全照下方删除按钮的
+          //   「按钮自身二次态」模式（第一次点变成确认文案，再点才真发请求；
+          //   5 秒不点自动收回；不用 window.confirm 的理由同删除按钮那条注释）。
+          //   文案必须说清两条伤害：影响所有项目注入 + 不可逆（全局无降级）。
           canUpgrade
-            ? h('button', { style: { ...S.btn, ...S.primary }, onClick: upgrade, disabled: busy }, '升级为全局规则')
+            ? h(
+                'button',
+                {
+                  style: { ...S.btn, ...S.primary },
+                  onClick: () => {
+                    if (!confirmingUpgrade) {
+                      setConfirmingUpgrade(true)
+                      // 5 秒内没再点就自动收回，避免「一直亮着等人误点」（同删除）
+                      if (upgradeTimer.current) clearTimeout(upgradeTimer.current)
+                      upgradeTimer.current = setTimeout(() => setConfirmingUpgrade(false), 5000)
+                      return
+                    }
+                    if (upgradeTimer.current) clearTimeout(upgradeTimer.current)
+                    setConfirmingUpgrade(false)
+                    void upgrade()
+                  },
+                  disabled: busy,
+                },
+                confirmingUpgrade ? '影响所有项目且不可逆，确认升级？' : '升级为全局规则',
+              )
             : null,
           // 删除放在最右且弱化。
           //
@@ -779,7 +810,7 @@ window.__ModuleLoader__.load({
       // 2026-11-18 用户实测报的就是这个（原话：「GUI里目前无法筛选项目规则
       // 并且添加规则时无法指定工作区」）：库里真实有 6 个工作区，下拉框只有
       // `__global__` 和 `dsh-skill-switch-main`（因为只有这俩有规则数据），
-      // 用户自己的工作区 dsh-fatfishdream-memory / SoftTest / ForzaOverlay /
+      // 用户自己的工作区 dsh-fatfishdream-memory / proj-new / proj-other /
       // design 全都选不到。
       //
       // 这是典型的鸡生蛋：数据源取自「已有数据」，而界面正是用来产生数据的。
@@ -1674,7 +1705,7 @@ window.__ModuleLoader__.load({
       /**
        * 工作区页签（第七个，2026-11-15）。
        *
-       * 这个页面解决一个具体事故：用户把工作区 `干杂活` 改名成 `SoftTest`，
+       * 这个页面解决一个具体事故：用户把工作区 `proj-old` 改名成 `proj-new`，
        * 但库里 129 条数据仍挂在旧 scope 上 —— 查新名字一条都查不到。
        * 而「改名」在这套系统里要同时处理三层：数据库 scope、state.json 的键映射、
        * 以及工作区目录名。这一页只做第一层（改数据库 scope），
@@ -2337,7 +2368,7 @@ window.__ModuleLoader__.load({
               // 流水页的项目下拉：与时间筛选同一行，因为两者都是「缩小范围」的操作。
               //
               // 选项**不带条数**：这里是看流水，不是看规则。带了数字反而会让人
-              // 以为那是规则数（尤其「干杂活」有 19 条流水但 0 条规则），
+              // 以为那是规则数（尤其「proj-old」有 19 条流水但 0 条规则），
               // 而真正需要的是「挑一个项目」这个动作本身。
               // 筛完之后的条数由下方「共 N 条」统一显示，不必在每个选项里重复。
               tab === 'log'
@@ -2581,15 +2612,48 @@ window.__ModuleLoader__.load({
      *    等于所有流水标记都不再被擦，比原 bug 严重得多。
      * 安全边界仍然是「独占行首」：行内代码那句 `写法是 `<!--mem-log` …``
      * 不在行首（前面有「写法是 」），照旧不动。
+     *
+     * ⚠️ 2026-12-14 C1 修（O(n²) 回溯，批 4）：惰性体 `[\s\S]*?` 在「未闭合标记
+     *    起点 × 长正文」下，每个行首 `<!--mem-` 起点都要把惰性体扫到文本末尾
+     *    才确认失败 —— g 模式下有 k 个起点就付 k 遍 O(n)。
+     *    实测（20000 行）：2000 个未闭合起点 125ms；极端密度（每行都是起点）
+     *    1004ms —— 一次延迟擦除就卡住主线程一秒。单起点只要 0.12ms，
+     *    病根是「多起点重复付全额」，不是单次扫描本身。
+     *
+     * 新惰性体两层约束（等价性论证见下）：
+     *   ① `(?!^[ \t]*<!--mem-)`：扫描遇到「下一个潜在标记起点」立即终止，
+     *      不再扫到文本末尾。断言与**本正则自己的起点模式逐字同口径**
+     *      （含 `[ \t]*`）—— 2026-12-14 实测教训：少写 `[ \t]*` 时缩进起点
+     *      漏挡，缩进极端密度样本从 1.2ms 退化到 337ms。
+     *   ② `{0,5000}?`：没有下一个起点时（纯长正文）扫描上界 5000 字符。
+     *      仍是惰性量词，扩展顺序 0→5000 与 `*?` 完全相同，
+     *      「第一个 `-->` 行尾」的语义不变。
+     *
+     * 等价性（2026-12-14，24 种形态 corpus 逐字节比对 replace 结果 + match 计数）：
+     *   · 合法标记全部逐字节等价：流水正文纪律 ≤150 字/5 行，标记体数百字符，
+     *     `{0,5000}?` 给 16 倍余量；正文含反引号 / 多行跨行 / 连写多条 /
+     *     正文里嵌行首 `<!-- 讲解 -->`（等价性最脆弱的形态，N 内全保）全绿。
+     *   · 已知边界（病态输入才触界，如实记录）：同一文本节点内「未闭合 x 之后
+     *     又出现行首 `<!--mem-` 起点且 x 自己的 `-->` 更远」—— 旧版把 x 擦到
+     *     y 的 `-->`（与解析器「第一个 `-->` 截断」一致），新版 x 在 y 行首
+     *     阻断失败、y 独立擦除、x 由 MEM_PARTIAL_RE 吞到末尾 → y 箭头之后的
+     *     「尾段」显没（数据无损，y 正文已随 x 入库；真实流水一条消息一条
+     *     标记，此形态趋零）。
+     *   · 标记体超 5000 字符（正文 4900+ 字）会漏擦 → MEM_PARTIAL_RE 兜底。
+     *     阈值守卫：selfcheck-eraser-backtrack.mjs；行为锚点：selfcheck-dom-strip.mjs。
+     *
+     * ⚠️ 起头 `^[ \t]*<!--mem-(?:log|fact|note|fix)\b`、收尾 `-->[ \t]*$`、
+     *    g/m 标志、无捕获组 —— 全部逐字节保持。改这些 = 改「擦什么」，
+     *    必须连闸门四处一起对齐（见上面 2026-11-28 的教训）。
      */
-    const MEM_STRIP_RE = /^[ \t]*<!--mem-(?:log|fact|note|fix)\b[\s\S]*?-->[ \t]*$/gm
+    const MEM_STRIP_RE = /^[ \t]*<!--mem-(?:log|fact|note|fix)\b(?:(?!^[ \t]*<!--mem-)[\s\S]){0,5000}?-->[ \t]*$/gm
 
     /**
      * 「**假装是标记的命令式注释**」—— 2026-11-21 用户实报。
      *
      * ## 现场
      *
-     * 另一个工作区（ForzaOverlay）的模型把「写记忆」写成了**一段 HTML 注释里的命令**：
+     * 另一个工作区（proj-other）的模型把「写记忆」写成了**一段 HTML 注释里的命令**：
      *
      *     <!-- 记忆写入命令：& .\.dsh-fatfishdream-memory\log.ps1 "正文" "闲聊" -->
      *

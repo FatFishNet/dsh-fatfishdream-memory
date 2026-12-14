@@ -68,6 +68,20 @@ check('MAX_REQUEST_BODY_BYTES === 8 MB', MAX_REQUEST_BODY_BYTES === 8 * 1024 * 1
   check('null JSON → 抛「必须是 JSON 对象」', t.ok, t.detail)
 }
 {
+  // ★ 2026-12-14（Y7，攻击测试发现）：**数组必须被拒**。
+  //
+  // 补这条之前，判据只有 `typeof parsed !== 'object'`，而 `typeof [] === 'object'`，
+  // 所以 `[]` / `[1,2,3]` 被当成合法请求体放行 —— 攻击测试实测确认。
+  //
+  // ⚠️ 这条断言的判据不能只写「抛错就行」：空数组 `[]` 与对象 `{}` 在
+  // JSON 里只差一个符号，若哪天有人把判据写成「长度 > 0 才拒」，
+  // 空数组会重新漏过去。所以**两种都要测**。
+  for (const raw of ['[]', '[1,2,3]', '[{"k":"v"}]']) {
+    const t = throwsWith(() => interpretRequestBody(Buffer.from(raw, 'utf8')), '必须是 JSON 对象')
+    check(`数组 JSON ${raw} → 抛「必须是 JSON 对象」`, t.ok, t.detail)
+  }
+}
+{
   const t = throwsWith(() => interpretRequestBody(Buffer.from('{"x":1}', 'utf8'), 5), '请求体过大')
   check('超过 maxBytes（自定义 5）→ 抛「请求体过大」', t.ok, t.detail)
 }

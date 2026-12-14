@@ -632,9 +632,15 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     assertTable(table) // 同 setStatus：table 拼进 SQL
     const d = open()
     // logs 多两列（v3）。其他表没有，硬查会抛 no such column。
+    // 2026-12-13 修（A1）：emotion 连 topic 列也没有（见 db-schema 的 CREATE_EMOTION，
+    // 它只有 cls/quote/evidence/confidence/score 这些情绪专属列）——走通用分支
+    // 必抛 `no such column: topic`，GUI 里编辑情绪正文每次都 400。
+    // 照 setTopic「按表实际列查」的写法，emotion 只查 text。
     const row = table === 'logs'
       ? d.prepare(`SELECT text,topic,summary,keywords FROM logs WHERE id=?`).get(id)
-      : d.prepare(`SELECT text,topic FROM ${table} WHERE id=?`).get(id)
+      : table === 'emotion'
+        ? d.prepare(`SELECT text FROM emotion WHERE id=?`).get(id)
+        : d.prepare(`SELECT text,topic FROM ${table} WHERE id=?`).get(id)
     if (!row) throw new Error('条目不存在')
     const persona = checkPersona(text)
 
@@ -676,6 +682,9 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     //（contentless FTS 用旧值 delete 时若值不匹配会**静默失败**，见 syncFts 注释）。
     withFtsTransaction((dd) => {
       dd.prepare(`UPDATE ${table} SET ${sets.join(', ')} WHERE id=?`).run(...params)
+      // emotion 没有 topic 列 → row.topic 是 undefined，ftsValues 归一成 ''——
+      // 与 insert 路径同口径（recordEmotion → insertInto 对 emotion 不传 topic）。
+      // 第 5 参旧值 row 同理：只含 text，delete 反查用的 topic('')/seg 与插入时一致。
       syncFts(dd, table, id,
         { text, topic: row.topic, summary: nextSummary, keywords: row.keywords }, row)
     })
@@ -758,7 +767,7 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     d.exec('BEGIN')
     try {
       for (const row of rows) {
-        if (ftsTable) removeFts(d, table, row.id, row)
+        if (ftsTable) removeFtsRowSafe(d, table, row.id, row)
         d.prepare(`DELETE FROM ${table} WHERE id=?`).run(row.id)
         deleted += 1
       }
@@ -823,7 +832,7 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     const ftsTable = FTS_TABLE[table]
     d.exec('BEGIN')
     try {
-      if (ftsTable) removeFts(d, table, id, row)
+      if (ftsTable) removeFtsRowSafe(d, table, id, row)
       d.prepare(`DELETE FROM ${table} WHERE id=?`).run(id)
       d.exec('COMMIT')
     } catch (error) {
@@ -1152,7 +1161,7 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
    *
    * ## 为什么给两套数字（all / active）
    *
-   * 同一个 scope 在不同入口能读出三个数（2026-11-15 实测 SoftTest：
+   * 同一个 scope 在不同入口能读出三个数（2026-11-15 实测 proj-new：
    * `dryRun` 说 162、`/state` 的 byScope 说 42、`listScopes('rules')` 说没有）：
    *   - `countScope` 原来不按 status 过滤 → 把已删条目也算进去
    *   - `byScope` 只数 active 的 rules + logs
@@ -1215,7 +1224,7 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
   /**
    * 把一个 scope 的全部数据改名成另一个（工作区改名用）。
    *
-   * 2026-11-15 加：用户把工作区 `干杂活` 改名成 `SoftTest`，
+   * 2026-11-15 加：用户把工作区 `proj-old` 改名成 `proj-new`，
    * 但库里 129 条数据仍挂在旧 scope 上 —— 查新名字一条都查不到。
    *
    * **为什么只 UPDATE 就够了（不需要同步 FTS）**：
@@ -1233,8 +1242,8 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
    *
    * 用户原话：「这里允许合并，新建工作区然后再去迁移记忆的情况是很常见的」。
    *
-   * 场景：用户先建了工作区「大白饭」，在里面聊了几句（产生了原文），
-   * 然后想把旧工作区「SoftTest」的记忆并进来。此时目标区域**必然非空**，
+   * 场景：用户先建了工作区「proj-cn」，在里面聊了几句（产生了原文），
+   * 然后想把旧工作区「proj-new」的记忆并进来。此时目标区域**必然非空**，
    * 如果一律拒绝，这条路就走不通。
    *
    * 所以：
@@ -1453,7 +1462,7 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
    * 「其他项目的记忆看多了会出现 AI 幻觉」。
    *
    * 为什么这不是过度保守：别的项目的经验往往是**看起来能用、实际不适用**，
-   * 比如 ForzaOverlay 的 HUD 坐标常量被拿去套 FatFishDream 的布局。
+   * 比如 proj-other 的 HUD 坐标常量被拿去套 FatFishDream 的布局。
    * 那比「没搜到」更糟 —— 模型会自信地用错知识，且无从察觉。
    *
    * 隔离边界：
@@ -1949,8 +1958,8 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
    * 而点进去只有 4 条，用户会以为丢了数据。
    *
    * 2026-11-13 补充 `table` 参数：记忆流水页要按**项目**筛，但两边 scope 并不一致 ——
-   * 实测 `干杂活` 有 19 条流水、0 条规则；`__global__` 有规则、无流水。
-   * 若流水页复用 rules 的统计，下拉框会**漏掉干杂活**，用户以为那个项目的流水没了。
+   * 实测 `proj-old` 有 19 条流水、0 条规则；`__global__` 有规则、无流水。
+   * 若流水页复用 rules 的统计，下拉框会**漏掉 proj-old**，用户以为那个项目的流水没了。
    * 所以按页签传对应的表。
    */
   function listScopes(table = 'rules') {

@@ -29,8 +29,12 @@
  * 4. 按结论决定要不要继续
  */
 import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const SRC = process.argv[2] ?? 'D:\\workspace\\dsh-fatfishdream-memory\\dsh-fatfishdream-memory\\index.js'
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+const SRC = process.argv[2] ?? path.join(REPO, 'dsh-fatfishdream-memory', 'index.js')
 
 // 这个脚本不执行源码，只报告「如果要插探针，应该插在哪、插什么」
 const src = fs.readFileSync(SRC, 'utf8').split('\n')
@@ -62,15 +66,32 @@ if (appends.length === 0) {
 }
 
 // 4) 官方契约里 append 的约束
-const doc = 'D:\\workspace\\dsh-fatfishdream-memory\\docs-dsh-api\\official-session.md'
-if (fs.existsSync(doc)) {
+//
+// ⚠️ 2026-12-14：`docs-dsh-api/` 改成按 tag 归档后，原路径 `official-session.md` 不存在了。
+// 这里的 `if (fs.existsSync(doc))` 守卫**必须**配合下面的「找不到就显式报错」，
+// 否则本段会**静默跳过**而脚本仍 exit 0 —— 那正是本项目反复记的「看起来在查、实际没查」。
+// 判据：这条守卫在路径写错/文件被挪走时，必须让使用者**看得见**，不能当无事发生。
+const docCandidates = [
+  'docs-dsh-api\\v0.2.2-rc.5\\subsystems\\session.md', // 本机在跑的版本
+  'docs-dsh-api\\v0.3.0-rc.1\\subsystems\\session.md', // 下一版
+].map((p) => path.join(REPO, p))
+
+const doc = docCandidates.find((p) => fs.existsSync(p))
+if (doc) {
   const d = fs.readFileSync(doc, 'utf8').split('\n')
-  console.log('\n=== 官方契约（append 相关）===')
+  console.log(`\n=== 官方契约（append 相关）· ${path.basename(path.dirname(path.dirname(doc)))} ===`)
   for (let i = 0; i < d.length; i++) {
     if (/append\(|surfaceOp controls|SurfaceOp|replaceGeneration/.test(d[i])) {
       console.log(`  L${i + 1}: ${d[i].trim().slice(0, 120)}`)
     }
   }
+} else {
+  // 找不到就是**缺件**，明确说出来，不许静默跳过。
+  console.log('\n❌ 找不到官方 session 文档 —— 本段（官方契约）未能核对：')
+  for (const p of docCandidates) console.log(`   期望：${p}`)
+  console.log('   处置：补上 docs-dsh-api 的版本目录，或更新本脚本的候选路径。')
+  console.log('   ⚠️ 下面的「结论」第 3 条依赖这段，缺了它那条结论就是没根据的。')
+  process.exitCode = 1
 }
 
 console.log('\n=== 结论 ===')

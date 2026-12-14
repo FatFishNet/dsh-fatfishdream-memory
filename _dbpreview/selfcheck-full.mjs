@@ -199,8 +199,8 @@ for (const t of ['profile', 'rules', 'emotion', 'logs', 'archive']) {  let total
 
 console.log('\n=== D. 中文检索仍然可用 ===')
 // 依赖「历史关键词在流水里」：流水被清空/只剩几条时这些词自然 0 条，
-// 断言没意义。检索能力由 selfcheck-e2e-memory（真实写入+检索）与
-// selfcheck-cap（自建种子）覆盖。
+// 断言没意义。检索能力由 tool-e2e-memory（真实写入+检索，2026-12-14 D3 由
+// selfcheck-e2e-memory 改名）与 selfcheck-cap（自建种子）覆盖。
 if (counts.logs < 50) {
   console.log(`  （跳过：流水只有 ${counts.logs} 条，不做历史关键词断言）`)
 } else {

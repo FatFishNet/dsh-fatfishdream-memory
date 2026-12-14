@@ -109,9 +109,15 @@ const fnSrc = extractAsyncFn('ensureWorkspaceScripts')
 const ensureWorkspaceScripts = new Function(
   'join', 'mkdir', 'readFile', 'writeFile', 'createHash',
   'WORKSPACE_DIR_NAME', 'WORKSPACE_LOG_PS1', 'WORKSPACE_README_TXT',
+  'promoteScriptIntegrity',
   `return ${fnSrc}`,
 )(path.join, mkdir, readFile, writeFile, createHash,
-  WORKSPACE_DIR_NAME, WORKSPACE_LOG_PS1, WORKSPACE_README_TXT)
+  WORKSPACE_DIR_NAME, WORKSPACE_LOG_PS1, WORKSPACE_README_TXT,
+  // 2026-12-13：函数多了第二个参数 `log`，并且会调 `promoteScriptIntegrity`。
+  // 这里注入一个**只记录、不做 IO** 的替身 —— 本脚本测的是「写哪个文件、写什么」，
+  // 不是 icacls（那是 `selfcheck-script-integrity.mjs` 的职责）。
+  // 注入替身而不是真实现，是为了让本回归在 Linux/CI 上也能跑。
+  async () => {})
 
 const scriptOf = (d) => path.join(d, WORKSPACE_DIR_NAME, 'log.ps1')
 const readmeOf = (d) => path.join(d, WORKSPACE_DIR_NAME, 'README.txt')
@@ -225,9 +231,11 @@ try {
       const broken = new Function(
         'join', 'mkdir', 'readFile', 'writeFile', 'createHash',
         'WORKSPACE_DIR_NAME', 'WORKSPACE_LOG_PS1', 'WORKSPACE_README_TXT',
+        'promoteScriptIntegrity',
         `return ${brokenSrc}`,
       )(path.join, mkdir, readFile, writeFile, createHash,
-        WORKSPACE_DIR_NAME, WORKSPACE_LOG_PS1, WORKSPACE_README_TXT)
+        WORKSPACE_DIR_NAME, WORKSPACE_LOG_PS1, WORKSPACE_README_TXT,
+        async () => {})
 
       const d = path.join(TMP, 'selfproof')
       fs.mkdirSync(path.join(d, WORKSPACE_DIR_NAME), { recursive: true })

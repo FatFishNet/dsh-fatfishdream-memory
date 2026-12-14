@@ -80,7 +80,7 @@ for (let i = startIdx + 1; i < mapLines.length; i++) {
 const rows = []
 for (let i = startIdx; i < endIdx; i++) {
   const line = mapLines[i]
-  const rowMatch = line.match(/^\|\s*(\d{2,4})(?:[–-](\d{2,4}))?(?:\s*\/\s*(\d{2,4})(?:[–-](\d{2,4}))?)?\s*\|\s*`([A-Za-z_$][\w$]*)`/)
+  const rowMatch = line.match(/^\|\s*(\d{2,5})(?:[–-](\d{2,5}))?(?:\s*\/\s*(\d{2,5})(?:[–-](\d{2,5}))?)?\s*\|\s*`([A-Za-z_$][\w$]*)`/)
   if (!rowMatch) continue
 
   const headNo = Number(rowMatch[1])
@@ -88,7 +88,7 @@ for (let i = startIdx; i < endIdx; i++) {
   rows.push({ mapLine: i + 1, no: headNo, sym: headSym, kind: 'head' })
 
   // 行内所有 `符号`(行号)
-  for (const m of line.matchAll(/`([A-Za-z_$][\w$]*)`\s*[（(]\s*(\d{2,4})\s*[）)]/g)) {
+  for (const m of line.matchAll(/`([A-Za-z_$][\w$]*)`\s*[（(]\s*(\d{2,5})\s*[）)]/g)) {
     rows.push({ mapLine: i + 1, no: Number(m[2]), sym: m[1], kind: 'inline' })
   }
 }
@@ -141,18 +141,18 @@ console.log('\n=== 范围列（下界–上界）核对 ===\n')
     //   是我自己再查一遍才发现的。
     //   **教训：解析器写窄了，比不写更危险 —— 它会让覆盖数看起来还行。**
     const ranges = []
-    const headM = line.match(/^\|\s*(\d{2,4})(?:[–-](\d{2,4}))?/)
+    const headM = line.match(/^\|\s*(\d{2,5})(?:[–-](\d{2,5}))?/)
     if (headM) {
       if (headM[2] !== undefined) ranges.push({ lo: Number(headM[1]), hi: Number(headM[2]) })
     }
     // `/` 分隔的后续区间（混合写法）
-    for (const rm of line.matchAll(/\d{2,4}\s*\/\s*(\d{2,4})[–-](\d{2,4})/g)) {
+    for (const rm of line.matchAll(/\d{2,5}\s*\/\s*(\d{2,5})[–-](\d{2,5})/g)) {
       ranges.push({ lo: Number(rm[1]), hi: Number(rm[2]) })
     }
     if (ranges.length === 0) continue   // 纯单行号行，没有范围要判
 
     // 本行列出的全部「`符号`(行号)」
-    const listed = [...line.matchAll(/`([A-Za-z_$][\w$]*)`\s*[（(]\s*(\d{2,4})\s*[）)]/g)]
+    const listed = [...line.matchAll(/`([A-Za-z_$][\w$]*)`\s*[（(]\s*(\d{2,5})\s*[）)]/g)]
       .map((x) => ({ sym: x[1], no: Number(x[2]) }))
     if (listed.length === 0) continue   // 没有括号符号，范围无从判断
 

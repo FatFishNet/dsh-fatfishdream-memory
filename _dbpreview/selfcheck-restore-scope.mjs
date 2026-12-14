@@ -17,6 +17,10 @@
  * 与用户手敲的命令**完全同一条路径**（也顺带覆盖了参数解析与退出码）。
  *
  * ## 断言清单
+ *
+ * 样本库**本脚本现造**（`createDbStore` 在临时目录建 schema v6，见下方常量处注释），
+ * 不再依赖本机那份真实备份 —— 换机器 / CI 也能跑。
+ *
  *   A. 删除后该 scope 归零（基线可信）
  *   B. dry-run 报「将插入 N」且**不写库**
  *   C. `--apply` 后行数 = N，且 FTS 里也有 N 条（不是只写主表）
@@ -41,10 +45,43 @@ const REPO = path.resolve(HERE, '..')
 const TOOL = path.join(HERE, 'tool-restore-scope.mjs')
 
 /**
- * 备份样本：优先用仓库里真实产生的那份（有 `desktop` 4 行 logs，足够验证）。
- * 找不到就**明确判失败**，不要静默跳过 —— 跳过等于 0 断言 0 失败，那是假绿。
+ * 备份样本：**本脚本自己现造**（2026-12-14 起），不再依赖本机那份真实备份。
+ *
+ * 旧写法写死了本机记忆根下 `_scope-delete-backups/` 里某一份**真实备份的文件名**，
+ * 两处硬伤：① 路径里带着**真实记忆根 + 真实备份名**；② 换机器 / CI 上那个目录可能是空的，
+ * 脚本直接红。现在走生产写入路径 `createDbStore`（打开即升到 schema v6）在临时目录现造。
+ *
+ * 样本构成照原样本：`desktop` **4 条 logs**（原备份里 desktop 就是 4 行 logs），
+ * 外加另一个 scope 若干行 —— 后者**不能省**：断言 F 要求「恢复出来的 id 与备份里的
+ * 不同」，库里得有比 desktop 更高的 id，才能把「复制 id」和「新分配 id」区分开。
+ *
+ * 造不出来或造出来不合要求就**明确判失败**，不要静默跳过 ——
+ * 跳过等于 0 断言 0 失败，那是假绿。
  */
-const BACKUP = 'D:\\dsh-fatfishdream-memory\\_scope-delete-backups\\20261212-035631-desktop-02d3.db'
+const SCOPE = 'desktop'
+/** 样本里 desktop 应有的 logs 行数（原备份实测就是 4）。 */
+const FIXTURE_LOGS = 4
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-restore-check-'))
+const fixture = path.join(tmp, 'fixture.db')
+const backupCopy = path.join(tmp, 'backup.db')
+const targetCopy = path.join(tmp, 'target.db')
+
+/** 用生产写入路径现造样本库（自动建 v6 schema、同步 FTS）。 */
+function buildFixture(dbPath) {
+  const store = createDbStore(dbPath, {}, () => {})
+  try {
+    for (let i = 1; i <= FIXTURE_LOGS; i++) {
+      store.appendLog(SCOPE, `样本流水 ${i}：用来验证恢复`, { topic: '开发日志' })
+    }
+    // 别的 scope：制造更高的 id（断言 F 需要），也是真实快照的常态
+    for (let i = 1; i <= 6; i++) store.appendLog('otherscope', `别的项目流水 ${i}`, { topic: '开发日志' })
+    store.appendProjectNote('otherscope', '别的项目规则', 'pref')
+    store.appendArchive({ scope: 'otherscope', role: 'user', text: '别的项目原文', sessionId: 's1', turn: 1, step: 1 })
+  } finally {
+    try { store.close() } catch { /* 关不掉不影响样本本身 */ }
+  }
+}
 
 let pass = 0
 let fail = 0
@@ -54,16 +91,27 @@ const check = (name, ok, detail) => {
   console.log(`${ok ? '✅' : '❌'} ${name}${ok || !detail ? '' : '  ← ' + detail}`)
 }
 
-if (!fs.existsSync(BACKUP)) {
-  console.log(`❌ 找不到备份样本，后续断言无法建立 —— 本脚本视为失败`)
-  console.log(`   期望：${BACKUP}`)
+// 造样本 → 校验它符合「schema v6 + desktop 恰好 FIXTURE_LOGS 条 logs」→ 再复制两份
+let fixtureVersion = 0
+try {
+  buildFixture(fixture)
+  {
+    const d = new DatabaseSync(fixture, { readOnly: true })
+    try {
+      fixtureVersion = Number(d.prepare('PRAGMA user_version').get().user_version ?? 0)
+      const n = Number(d.prepare('SELECT COUNT(*) c FROM logs WHERE scope=?').get(SCOPE)?.c ?? 0)
+      if (n !== FIXTURE_LOGS) throw new Error(`样本的 ${SCOPE} logs 应为 ${FIXTURE_LOGS} 行，实际 ${n}`)
+    } finally {
+      d.close()
+    }
+  }
+  if (fixtureVersion < 6) throw new Error(`样本 schema 版本应为 v6，实际 v${fixtureVersion}`)
+} catch (error) {
+  console.log(`❌ 样本库造不出来，后续断言无法建立 —— 本脚本视为失败`)
+  console.log(`   原因：${String(error?.message ?? error)}`)
+  try { fs.rmSync(tmp, { recursive: true, force: true }) } catch {}
   process.exit(1)
 }
-
-const SCOPE = 'desktop'
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-restore-check-'))
-const backupCopy = path.join(tmp, 'backup.db')
-const targetCopy = path.join(tmp, 'target.db')
 
 const count = (dbPath, table, scope) => {
   const d = new DatabaseSync(dbPath, { readOnly: true })
@@ -101,9 +149,9 @@ const runTool = (args) => runCaptured([TOOL, ...args], { cwd: REPO, timeout: 180
 const outOf = (r) => `${r.stdout ?? ''}\n${r.stderr ?? ''}`
 
 try {
-  // 准备：备份样本复制两份（一份当恢复源，一份当目标库）
-  fs.copyFileSync(BACKUP, backupCopy)
-  fs.copyFileSync(BACKUP, targetCopy)
+  // 准备：刚造好的样本复制两份（一份当恢复源，一份当目标库）
+  fs.copyFileSync(fixture, backupCopy)
+  fs.copyFileSync(fixture, targetCopy)
 
   // ---- A. 先把目标库里的 desktop 删掉（走生产 deleteScope，与真实场景一致）----
   {

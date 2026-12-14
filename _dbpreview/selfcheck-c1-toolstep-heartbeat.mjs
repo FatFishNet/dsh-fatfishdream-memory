@@ -39,7 +39,7 @@
  * 返回应该写进 archive 的正文。
  *
  * **它只改归档那一份，不改会话里已经显示的消息** ——
- * 后者需要 surface replace，已被证实结构上不可能（见 C1-C4 文档）。
+ * 后者需要 surface replace，已被证实结构上不可能（见 `_archive/C1-C4-现有功能说明.md`）。
  */
 import { fileURLToPath } from 'node:url'
 import fs from 'node:fs'

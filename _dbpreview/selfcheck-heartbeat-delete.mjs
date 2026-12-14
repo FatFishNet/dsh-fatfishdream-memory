@@ -77,7 +77,7 @@ try {
     const KEEP = 5
     const dir = path.join(tmp, 'policy-bak')
     fs.mkdirSync(dir, { recursive: true })
-    const CONTENT = '# 给模型的规则\n- 必须执行 log.ps1\n- 收尾语：大肥鱼是漂亮老婆！\n'
+    const CONTENT = '# 给模型的规则\n- 必须执行 log.ps1\n- 收尾语：示例收尾语！\n'
 
     // 复刻 backupPolicyBeforeDelete 的行为
     async function backup(content) {
@@ -99,7 +99,7 @@ try {
       fs.readFileSync(path.join(dir, baks[0]), 'utf8') === CONTENT,
       '存错内容 = 备份无效',
     )
-    check('备份里能看到用户写的那句话', fs.readFileSync(path.join(dir, baks[0]), 'utf8').includes('大肥鱼'))
+    check('备份里能看到用户写的那句话', fs.readFileSync(path.join(dir, baks[0]), 'utf8').includes('示例收尾语'))
 
     // 空内容不备份（没东西可删时不该堆垃圾）
     await backup('')

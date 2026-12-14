@@ -86,8 +86,8 @@ function buildEnv(isPosix) {
   // POSIX 用 path.posix，Windows 用 path.win32 —— 这样 resolve/join 语义才对
   const P = isPosix ? posix : path.win32
 
-  const fakeHome = isPosix ? '/Users/zc' : 'C:\\Users\\ZC'
-  const fakeDshHome = isPosix ? '/Users/zc/.dsh' : 'C:\\Users\\ZC\\.dsh'
+  const fakeHome = isPosix ? '/Users/sampleuser' : 'C:\\Users\\sampleuser'
+  const fakeDshHome = isPosix ? '/Users/sampleuser/.dsh' : 'C:\\Users\\sampleuser\\.dsh'
 
   const fnNames = ['systemDriveLetter', 'isSystemDriveTarget', 'posixFallbackRoot', 'expandRoot', 'listCandidateDrives', 'systemFallbackRoot']
   const bodies = []
@@ -135,7 +135,7 @@ check(
 check('POSIX expandRoot("") 是绝对路径', posixDefault.startsWith('/'), `实际 = ${posixDefault}`)
 check(
   'POSIX expandRoot("") 落在 ~/.dsh 下（与指针同处）',
-  posixDefault.startsWith('/Users/zc/.dsh/'),
+  posixDefault.startsWith('/Users/sampleuser/.dsh/'),
   `实际 = ${posixDefault}`,
 )
 check(
@@ -150,7 +150,7 @@ check('POSIX listCandidateDrives() 返回空数组', Array.isArray(posixDrives) 
 
 check(
   'POSIX systemFallbackRoot() 落 ~/.dsh（不是 ~/Documents）',
-  posixEnv.systemFallbackRoot().startsWith('/Users/zc/.dsh/'),
+  posixEnv.systemFallbackRoot().startsWith('/Users/sampleuser/.dsh/'),
   `实际 = ${posixEnv.systemFallbackRoot()}`,
 )
 check(
@@ -199,10 +199,10 @@ console.log('\n=== 4. 盘符路径防护：配置写 D:\\ 但跑在 POSIX 上 ==
       //   非 Windows 时要求 `isAbsolute(explicit) || startsWith('~')`，
       //   不再用 `looksLikeWindowsDrivePath` 黑名单。假环境必须提供 isAbsolute。
       isAbsolute: posix.isAbsolute,
-      process: { platform: 'darwin', env: { DSH_HOME: '/Users/zc/.dsh' } },
+      process: { platform: 'darwin', env: { DSH_HOME: '/Users/sampleuser/.dsh' } },
       join: P.join,
       resolve: P.resolve,
-      homedir: () => '/Users/zc',
+      homedir: () => '/Users/sampleuser',
       statSync: () => ({ isDirectory: () => false }),
       statfsSync: () => ({ bavail: 0, bsize: 0 }),
       writePointer: (p) => written.push(p),

@@ -39,7 +39,7 @@ function ownerOf(lineNo) {
 
 const rows = []
 mapLines.forEach((line, i) => {
-  for (const m of line.matchAll(/\bL(\d{3,4})\b/g)) {
+  for (const m of line.matchAll(/\bL(\d{3,5})\b/g)) {
     rows.push({ n: +m[1], mapLine: i + 1, owner: ownerOf(i + 1) })
   }
 })

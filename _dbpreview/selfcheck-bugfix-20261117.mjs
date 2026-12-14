@@ -217,7 +217,7 @@ try {
           realJudgement(v, posix.isAbsolute) === false,
         )
       }
-      const mustAccept = ['/Users/zc/mem', '/Volumes/Data/mem', '~/mem', '~']
+      const mustAccept = ['/Users/sampleuser/mem', '/Volumes/Data/mem', '~/mem', '~']
       for (const v of mustAccept) {
         check(`源码判据放行 ${JSON.stringify(v)}`, realJudgement(v, posix.isAbsolute) === true)
       }
@@ -225,7 +225,7 @@ try {
       // 已知限制：~user/x（不带斜杠）会被放行 —— 记录现状，不假装已修
       check(
         '已知限制：`~user/x` 被放行（expandRoot 不展开它，仍会落 cwd）',
-        realJudgement('~zc/x', posix.isAbsolute) === true,
+        realJudgement('~sampleuser/x', posix.isAbsolute) === true,
       )
     }
 

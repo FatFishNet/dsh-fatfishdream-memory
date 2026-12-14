@@ -3,7 +3,8 @@
  *
  * ## 为什么单独一个脚本
  *
- * 现有 `selfcheck-e2e-memory.mjs` 覆盖了「标记 → 落库 → 检索」全链路，
+ * 现有 `tool-e2e-memory.mjs`（2026-12-14 D3 由 selfcheck-e2e-memory.mjs 改名）
+ * 覆盖了「标记 → 落库 → 检索」全链路，
  * 但它**需要人工传 canary 参数**，所以没进 `run-all.mjs` 的 SCRIPTS 清单 ——
  * 等于平时从不运行。
  *

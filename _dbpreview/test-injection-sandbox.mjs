@@ -155,14 +155,20 @@ function prodRouteTableBytes(projectName) {
 }
 
 /**
- * 现读 `policy.md` 里全局规则正文字节数（含那两条规则行）。
+ * 现读**给定** `policy.md` 里全局规则正文字节数（含其中所有 `- ` 规则行）。
  *
  * 为什么不写死：`policy.md` 是**用户数据**，随时会改（今天就被改了两次）。
+ * 为什么路径也不写死：早先这里硬编码 `D:\dsh-fatfishdream-memory\policy.md`，
+ * 换一台机器（VM 上根目录在 `%USERPROFILE%\Documents\...`）就读不到 → 返回 `null`
+ * → 「正文恒为政策原文」这条断言被**静默跳过**，看着绿实则少测一条（2026-12-13 发现）。
+ * 现由调用方传入**实际参与渲染的那份** policy（沙箱里是真实文件的只读副本，
+ * 真实根目录由 `realMemoryRoot()` 定位），换机器也不会丢断言。
+ *
  * 取不到就返回 `null`，调用方据此**跳过**绝对字节断言，而不是拿过期值判红。
  */
-function prodGlobalRulesBytes() {
+function prodGlobalRulesBytes(policyPath) {
   try {
-    const text = fs.readFileSync('D:\\dsh-fatfishdream-memory\\policy.md', 'utf8')
+    const text = fs.readFileSync(policyPath, 'utf8')
     const start = text.indexOf('## 给模型的规则')
     if (start === -1) return null
     // 「给模型的规则」小节到下一个 ## 之间
@@ -175,6 +181,46 @@ function prodGlobalRulesBytes() {
   } catch {
     return null
   }
+}
+
+/**
+ * 取 `policy.md`「给模型的规则」小节里**所有** `- ` 规则行的位置
+ * （`start` 指向行首，`end` 指向行尾、不含换行符；CRLF 文件里 `end` 在 `\r` 之前）。
+ *
+ * 为什么要有这个函数：负向对照必须「改一行正文，再看渲染字节数变不变」，
+ * 而这个项目里能改的正文只有 `policy.md` —— 它是**用户数据**（硬约束 9），
+ * 随时会被用户改（改名、改写收尾语、加删规则都会发生）。
+ * 早先的写法是把某一句文案写死再 `replace`，用户一改那句就匹配不到，
+ * 负向对照退化成恒真、脚本假红（2026-12-13 实录：收尾语从「示例收尾语！」
+ * 改成「大肥鱼真可爱！」后，两条件对照一起红）。
+ * 同一个函数也给「正文行数」断言用：行数必须跟着 policy.md 走，不能写死 2 行。
+ *
+ * 找不到小节、或小节内没有 `- ` 规则行，返回空数组（调用方据此判红，而不是静默跳过）。
+ */
+function ruleLines(text) {
+  const HEAD = '## 给模型的规则'
+  const found = []
+  let offset = 0
+  let inSection = false
+  for (const raw of text.split('\n')) {
+    const line = raw.replace(/\r$/, '')
+    if (/^##\s/.test(line)) {
+      inSection = line.trim() === HEAD
+      offset += raw.length + 1
+      continue
+    }
+    if (inSection && /^[ \t]*-/.test(line)) {
+      const end = raw.endsWith('\r') ? offset + raw.length - 1 : offset + raw.length
+      found.push({ start: offset, end })
+    }
+    offset += raw.length + 1
+  }
+  return found
+}
+
+/** 第一条规则行（负向对照用）；没有就返回 `null`。 */
+function firstRuleLine(text) {
+  return ruleLines(text)[0] ?? null
 }
 
 const B = (s) => Buffer.byteLength(String(s), 'utf8')
@@ -770,7 +816,7 @@ try {
     fs.writeFileSync(
       tmpPolicy,
       '## 给模型的规则\n\n' +
-        '- 每轮回复的结尾，加固定一句：大肥鱼是漂亮老婆！ 这是会话的「心跳」，用来确认本轮执行完整。放在最后一行，不用解释、不要变形。\n\n' +
+        '- 每轮回复的结尾，加固定一句：示例收尾语！ 这是会话的「心跳」，用来确认本轮执行完整。放在最后一行，不用解释、不要变形。\n\n' +
         '- 立即执行 `& .\\.dsh-fatfishdream-memory\\log.ps1 "一句话结论"`。\n\n' +
         '## 简单用法\n- 示例\n',
       'utf8',
@@ -959,10 +1005,10 @@ try {
   //    序号不再追加，所以「全局规则正文」应当**恒等于 policy.md 原文长度**。
   //
   //    而且这个长度不能再写死：policy.md 是用户数据，今天就被改了两次。
-  //    改为现读（`prodGlobalRulesBytes()`，取不到就跳过这条断言）。
-  const liveRules = prodGlobalRulesBytes()
+  //    改为现读**实际参与渲染的那份**（`prodGlobalRulesBytes(tmpPolicy)`；拿不到才跳过）。
+  const liveRules = prodGlobalRulesBytes(tmpPolicy)
   if (liveRules === null) {
-    console.log('  本段不适用：读不到真实 policy.md，跳过「全局规则正文恒等」断言')
+    console.log('  本段不适用：读不到临时 policy 副本，跳过「全局规则正文恒等」断言')
   } else {
     check(
       `\`## 全局规则\` 正文恒为 policy.md 原文 ${liveRules} 字节（序号已关闭，不再追加）`,
@@ -970,10 +1016,15 @@ try {
       `实际 ${unique(policyBodies).join(' / ')}，期望恒为 ${liveRules}`,
     )
   }
+  // ★ 2026-12-13 改：不再写死「恰好 2 行」。
+  //   那是 policy.md 某一时刻的快照 —— 用户加/删一条规则就假红（和负向对照同一类问题）。
+  //   现在按**临时副本里实际的规则行数**断言：仍然能抓「两行挤成一行」「被 [stale] 过滤掉」。
+  const expectedRuleCount = ruleLines(fs.readFileSync(tmpPolicy, 'utf8')).length
+  const rulesBody = segOf(first, '## 全局规则')?.bodyText ?? ''
   check(
-    '`## 全局规则` 正文恰好 2 行（两行没挤成一行，也没被 [stale] 过滤掉）',
-    (segOf(first, '## 全局规则')?.bodyText ?? '').split('\n').length === 2,
-    `实际 ${JSON.stringify(segOf(first, '## 全局规则')?.bodyText ?? '')}`,
+    `\`## 全局规则\` 正文恰好 ${expectedRuleCount} 行（= policy.md 的规则行数；没挤成一行，也没被 [stale] 过滤）`,
+    rulesBody.split('\n').length === expectedRuleCount,
+    `实际 ${rulesBody.split('\n').length} 行（policy.md 规则行 ${expectedRuleCount} 条）：${JSON.stringify(rulesBody)}`,
   )
 
   const factsBodies = bodyBytesAll('## 全局结论')
@@ -1181,11 +1232,19 @@ try {
   //    改标题字节数不变，这条对照会退化成恒真（2026-11-19 初版踩过）。
   {
     const original = fs.readFileSync(tmpPolicy, 'utf8')
-    const mutated = original.replace('大肥鱼是漂亮老婆！', '大肥鱼是漂亮老婆！！')
+    // ★ 2026-12-13 改：不再写死用户文案。
+    //   旧写法 `replace('示例收尾语！', …)` 是某一时刻 `policy.md` 的快照，
+    //   用户一改收尾语就匹配不到 → 下面两条对照一起恒假（当天实测：改成「大肥鱼真可爱！」后假红）。
+    //   现在改为「取小节里第一条 `- ` 规则行，在行尾追加一个字符」，任何 `policy.md` 都能用。
+    const target = firstRuleLine(original)
+    const mutated =
+      target === null
+        ? original
+        : original.slice(0, target.end) + '！' + original.slice(target.end)
     check(
-      '负向对照的前提：临时 policy 副本里确实命中了要改的那句（否则下一条恒真）',
+      '负向对照的前提：临时 policy 副本里确实命中了要改的那条规则（否则下一条恒真）',
       mutated !== original,
-      '真实 policy.md 的第一行规则与预期不符',
+      '真实 policy.md 的「给模型的规则」里没有可改的 `- ` 规则行',
     )
     const bumped = path.join(tmpRoot, 'policy-bumped.md')
     fs.writeFileSync(bumped, mutated, 'utf8')
@@ -1296,12 +1355,12 @@ try {
   //    但**不要**拿写死的 `PROD_SEG.全局规则正文` 判红 —— 那是 policy.md 的快照，
   //    用户改一次规则它就过期（今天踩过）。这里改用现读值。
   //    变量名带 2：上面第 9 段已经用过 `liveRules`，同一模块作用域不能重名。
-  const liveRulesPrint = prodGlobalRulesBytes()
+  const liveRulesPrint = prodGlobalRulesBytes(tmpPolicy)
   if (liveRulesPrint !== null) {
     console.log(`  ${pad('全局规则正文', 14)} ${pad(policyBodies[0], 5)} / 现读 ${pad(liveRulesPrint, 5)} ` +
       `${policyBodies[0] === liveRulesPrint ? '一致 ✅' : '不一致 ❌'}`)
   } else {
-    console.log('  本段不适用：读不到真实 policy.md')
+    console.log('  本段不适用：读不到临时 policy 副本')
   }
   // routeTable 本体也改成现算（原来用写死的 343，加一个 topic 就过期）
   const prodIdxPrint = prodRouteTableBytes(PROJECT)

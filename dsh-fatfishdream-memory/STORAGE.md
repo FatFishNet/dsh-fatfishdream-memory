@@ -183,7 +183,7 @@ console.log('已备份到', dst)
 ```
 
 ```bash
-node backup.mjs "D:/dsh-fatfishdream-memory/memory.db" "D:/backup/memory-20261114.db"
+node backup.mjs "<记忆根>/memory.db" "D:/backup/memory-20261114.db"
 ```
 
 `VACUUM INTO` 会顺带整理碎片，产物是一个干净的单文件，**可以直接拿去恢复**。

@@ -110,26 +110,35 @@ const text = fs.readFileSync(SRC, 'utf8')
 fs.writeFileSync(BAD, text, 'utf8')
 console.log(`  文本方式复制后大小: ${(fs.statSync(BAD).size / 1024).toFixed(1)} KB（原 ${(fs.statSync(SRC).size / 1024).toFixed(1)} KB）`)
 let badOk = false
+let badDb = null
 try {
-  const b = new DatabaseSync(BAD, { readOnly: true })
-  b.prepare('SELECT COUNT(*) c FROM logs').get()
-  b.close()
+  badDb = new DatabaseSync(BAD, { readOnly: true })
+  badDb.prepare('SELECT COUNT(*) c FROM logs').get()
   badOk = true
 } catch (e) {
   console.log('  打开失败：' + e.message.slice(0, 60))
+} finally {
+  // ⚠️ 必须在 finally 里关：`prepare().get()` 对损坏库必抛，
+  //    原来把 close() 写在这行之后 → 永远执行不到 → 句柄泄漏 →
+  //    后面 rmSync 报 EPERM → 临时目录留在 %TEMP%（2026-12-14 实测，
+  //    12-11 起累计 148 个目录 / 36.4 MB）。显式关掉后 rm 一次成功。
+  if (badDb) { try { badDb.close() } catch { /* 已经泄漏不了，关不掉也不算错 */ } }
 }
 check('文本方式复制确实会损坏库（证明必须用 VACUUM INTO）', badOk === false, badOk ? '竟然能打开' : '')
 
 console.log('\n=== 5. 清理 ===\n')
 src.close()
 try {
-  // Windows 上 SQLite 文件句柄释放有延迟，直接 rm 偶发 EPERM，
-  // 用 maxRetries 让它自己重试（不影响断言结论）。
+  // 保留 maxRetries：Windows 上 SQLite 文件句柄释放确实有轻微延迟
+  // （关掉之后立刻 rm 偶发 EPERM），重试能兜住这点抖动。
+  // ⚠️ 但它**不能**兜住「句柄从没关过」——那一种必须靠上面的 finally 修掉，
+  //    2026-12-14 前就是靠 maxRetries 掩盖了真正的泄漏（148 个目录 / 36.4 MB）。
   fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   console.log('  临时目录已删除')
 } catch (e) {
-  console.log('  ⚠️ 临时目录残留（不影响测试结论）：' + TMP)
+  console.log('  ⚠️ 临时目录残留 —— 这是**句柄泄漏的信号**，不是无害噪音：' + TMP)
   console.log('     ' + e.message.slice(0, 80))
+  console.log('     排查方向：有没有哪个 DatabaseSync 没在 finally 里 close()（2026-12-14 已修一处）')
 }
 
 console.log(`\n────────────────\n${pass} 通过 / ${fail} 失败`)

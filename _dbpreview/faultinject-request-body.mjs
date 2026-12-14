@@ -74,8 +74,22 @@ trial(
 
 trial(
   'M2 对象校验改 if(false)',
-  "  if (parsed === null || typeof parsed !== 'object') throw new Error('请求体必须是 JSON 对象')\n",
-  "  if (false) throw new Error('请求体必须是 JSON 对象')\n",
+  "  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {\n",
+  "  if (false) {\n",
+)
+
+// ★ 2026-12-14（Y7）：**只去掉数组那一刀**，其余判据保持 —— 必须变红。
+//
+// 为什么要单独一个变异，而不是并进 M2：
+//   M2 是把整个对象校验短路掉（标量/null/数组全放行）；
+//   这一个只放行数组，标量/null 仍然被拦。
+//   两者的失败面不同：若只有 M2，那么「数组校验被单独删掉」这种回退
+//   **照样是绿的** —— 因为标量用例还在红着，掩盖了数组这一路。
+//   这正是本项目反复记的「断言的对象和你以为要守的对象不是同一个」。
+trial(
+  'M2b 只放行数组（保留标量/null 校验）',
+  " || Array.isArray(parsed)) {\n",
+  ") {\n",
 )
 
 trial(

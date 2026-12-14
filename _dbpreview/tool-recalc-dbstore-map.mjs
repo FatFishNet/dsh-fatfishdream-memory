@@ -28,9 +28,16 @@ const mapLines = fs.readFileSync(MAP, 'utf8').split('\n')
 /** 在 db-store.mjs 里找某个符号的定义行（1-based）。 */
 function findLine(sym) {
   const esc = sym.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  // 函数声明、const 定义、对象属性简写（`appendLog,`）都算
+  // 函数声明（含 `async function`，2026-12-14 E6 补）、const 定义、
+  // 对象属性简写（`appendLog,`）都算。
+  //
+  // ⚠️ E6 的教训：此前三个模式都没有 `async` 前缀，`async function deleteScope`
+  //    （db-store.mjs L918）定位不到，被第 3 条「简写」模式抓去导出对象里的
+  //    `deleteScope,` 那一行 —— 地图 §5 的 918 只好每次手工改回。
+  //    后两个模式没有 async 概念（不存在 `async const` / `async foo,` 这种声明），
+  //    不用动；第一个补可选前缀即可。
   const patterns = [
-    new RegExp(`^\\s*function\\s+${esc}\\s*\\(`),
+    new RegExp(`^\\s*(?:async\\s+)?function\\s+${esc}\\s*\\(`),
     new RegExp(`^\\s*(?:const|let)\\s+${esc}\\s*=`),
     new RegExp(`^\\s*${esc}\\s*,\\s*$`),
   ]

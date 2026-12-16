@@ -9,7 +9,7 @@ DeepSeek Harness 记忆插件（`dsh-fatfishdream-memory`，显示名「大肥�
 | 当你… | 读这个 | 为什么不在本文件 |
 |---|---|---|
 | **要改任何代码** | [`docs/项目地图.md`](docs/项目地图.md) | 函数定位与行号基准，80 KB，每轮加载不值 |
-| **要排障 / 遇到「不报错但行为不对」** | [`docs/踩坑清单.md`](docs/踩坑清单.md)（判据速查，约 9KB）+ [`docs/踩坑详录.md`](docs/踩坑详录.md)（完整案例） | 清单原本 44.8KB「大到没法看」，2026-12-12 拆成「速查 + 案例」两份 |
+| **要排障 / 遇到「不报错但行为不对」** | [`docs/踩坑清单.md`](docs/踩坑清单.md)（判据速查，约 9KB）+ [`docs/踩坑详录.md`](docs/踩坑详录.md)（完整案例） | 体量大，拆成「速查 + 案例」两份 |
 | **要改 `client.js`（客户端 / 擦除器）** | [`docs/维护手册.md`](docs/维护手册.md) §1 | 改动纪律与四代抖动的事故史 |
 | **要改标记正则 / `mem-log`** | [`docs/维护手册.md`](docs/维护手册.md) §2 | 七种写法自检与三类事故 |
 | **要改 schema / 写迁移** | [`docs/维护手册.md`](docs/维护手册.md) §3.1 | 迁移顺序与 HMR 陷阱 |
@@ -19,11 +19,9 @@ DeepSeek Harness 记忆插件（`dsh-fatfishdream-memory`，显示名「大肥�
 | **要知道某个坑的来历 / 为什么这么定** | [`docs/DECISIONS.md`](docs/DECISIONS.md) | 历史决策与事故经过 |
 | **要找还有什么没做** | [`docs/TODO.md`](docs/TODO.md) | 待办与已修清单 |
 | **要整理文档 / 判断文档该放哪** | [`docs/项目文档与Agent指令整理规范.md`](docs/项目文档与Agent指令整理规范.md) | 分层预算与执行流程 |
-| **要去测试机上验插件 / 换 DSH 版本后回归** | [`docs/测试用例-0.3.0-rc.1.md`](docs/测试用例-0.3.0-rc.1.md) | 68 条用例 + 0.3.0 契约变更判据；**按宿主版本另存新文件，别覆盖** |
 | **犹豫时** | `Get-ChildItem docs\*.md` + 搜关键词 | 先搜再读，别猜 |
 
-> **这份表就是本次整理的全部价值**：把内容移出去不难，难的是让**下一个会话的自己
-> 知道去哪找**。所以每个 `docs/` 文件都必须在这里有一行触发条件 —— 新增文档时同步加行。
+> 每个 `docs/` 文件都必须在这里有一行触发条件 —— 新增文档时同步加行。
 
 ## 这个项目是什么
 
@@ -36,7 +34,7 @@ DeepSeek Harness 记忆插件（`dsh-fatfishdream-memory`，显示名「大肥�
 | 写记忆 | 执行工作区脚本 `<cwd>/.dsh-fatfishdream-memory/log.ps1 "一句话"`，插件自动生成；不存在时才退回 `POST /api/dsh-memory/log` |
 | 情绪捕获 | 插件监听 `session/event`，自动写入，模型无感知 |
 | 原文归档 | 原文一条不落进 `archive`（v4），不注入、不进默认 `/search`。**只从 2026-11-14 04:45 起有** |
-| 漏记兜底 | 某轮忘了写流水时，插件在 `turn/end` 后用 `prepareCall` 问模型该记什么再入库。**1.4.0 新增** |
+| 漏记兜底 | 某轮忘了写流水时，插件在 `turn/end` 后用 `prepareCall` 问模型该记什么再入库。 |
 
 **存储**：单库 `memory.db`（SQLite，WAL，schema **v6**）：
 `profile` / `rules` / `emotion`（**不进检索**）/ `logs` / **`archive`**。
@@ -174,7 +172,7 @@ DeepSeek Harness 记忆插件（`dsh-fatfishdream-memory`，显示名「大肥�
 
 ## 标记擦除器与标记通道
 
-正文里的 `mem-log` 标记在界面上是**被 DOM 擦掉的**（不是渲染器隐藏）；**看到标记 ≠ 记忆没写进去**（插件读事件原文，与显示层解耦）。改 `client.js` 擦除器前必读 [`docs/维护手册.md`](docs/维护手册.md) §1。
+正文里的 `mem-log` 标记在界面上是**被 DOM 擦掉的**；**看到标记 ≠ 记忆没写进去**。改 `client.js` 擦除器前必读 [`docs/维护手册.md`](docs/维护手册.md) §1。
 
 标记语法与纪律（参数顺序 `topic`→`summary`→`keywords`、三条禁令、收尾 `-->` 单独一行、topic 14 类、**5 个捕获组**、只认 `mem-log`）见 [`docs/维护手册.md`](docs/维护手册.md) §2。改标记正则前先跑 `_dbpreview/test-marker-forms.mjs`。
 
@@ -184,7 +182,7 @@ DeepSeek Harness 记忆插件（`dsh-fatfishdream-memory`，显示名「大肥�
 
 1. **必须是 UTF-8 带 BOM。** Windows PowerShell 5.1 对无 BOM 的 `.ps1` 按 ANSI 解码，中文注释直接 `ParserError`。别用「无 BOM 另存」修它。
 2. **请求体必须发 UTF-8 字节**（`[System.Text.Encoding]::UTF8.GetBytes(...)`）。5.1 传字符串 body 会按 ANSI 编码，中文全变 `?`，中文 topic 还会被 400 拒收。
-3. **文件的完整性级别（IL）必须抬到 Medium。** DSH 沙箱给工作区目录打 `Low` 标签，其下新文件继承 `Low(I)`；**PS 5.1 在 `RemoteSigned` 下拒绝执行 Low IL 的任何未签名脚本**（PS 7 不检查 —— 这就是「本机能跑、测试机不能跑」的真相）。插件在 `ensureWorkspaceScripts()` 的**两条分支**都调 `promoteIntegrityLevel()`；重建会回落 Low，所以不能只在新建时抬。
+3. **文件的完整性级别（IL）必须抬到 Medium。** DSH 沙箱给工作区目录打 `Low` 标签，其下新文件继承 `Low(I)`；**PS 5.1 在 `RemoteSigned` 下拒绝执行 Low IL 的任何未签名脚本**（PS 7 不检查 —— 这就是「本机能跑、测试机不能跑」的真相）。插件在 `ensureWorkspaceScripts()` 的**两条分支**都调 `promoteScriptIntegrity()`（内部调用 `promoteIntegrityLevel()`）；重建会回落 Low，所以不能只在新建时抬。
 
 判据：报 `not digitally signed` 时先看 `icacls <文件>` 的 `Mandatory Label`，**不要**去改执行策略。
 细节与实测矩阵见 [`docs/踩坑清单.md`](docs/踩坑清单.md) / [`docs/踩坑详录.md`](docs/踩坑详录.md)。
@@ -192,7 +190,7 @@ DeepSeek Harness 记忆插件（`dsh-fatfishdream-memory`，显示名「大肥�
 ## 已知行为与坑
 
 升级 DSH 后先看日志的 `health-check-verdict`：开头是「通过：N 项全部就位」还是
-「发现 N 项异常」—— **只看措辞，别看项数**（项数会随自检项增减）。
+「发现 N 项异常」—— **只看措辞，别看项数**。
 
 43 条「不报错」类坑的**完整清单**见 [`docs/踩坑清单.md`](docs/踩坑清单.md)（判据一句）/
 [`docs/踩坑详录.md`](docs/踩坑详录.md)（完整案例），两份同序、标题一字不差；
@@ -217,11 +215,11 @@ DeepSeek Harness 记忆插件（`dsh-fatfishdream-memory`，显示名「大肥�
 > 本节只讲「**怎么**写」，不讲「什么时候必须写」—— 后者是**每轮注入**
 > （`usageLines`）的职责。本文件会话启动时读一次，对「每轮」没有约束力。
 > `WRITE_FAIL_NUDGE_ENABLED = false`（`steer` 会让本轮多跑一步，表现为「打嗝」约 8 秒），
-> **运行时提醒没了，只靠 1.4.0 的补记兜底**。
+> **运行时提醒没了，只靠补记兜底**。
 
 ## 怎么改这个项目
 
-**动手前先读 [`docs/项目地图.md`](docs/项目地图.md)，完整流程见 [`docs/维护手册.md`](docs/维护手册.md) §4。** 要点：定位→备份 `back/`→改→`node --check`→`run-all`（清单见 [`docs/TESTING.md`](docs/TESTING.md)）→重载看日志→改 `index.js` 按符号名重算地图行号→同步文档。**改注入比改文档更重要**（文档错了没人看，注入错了每轮都错）。
+**动手前先读 [`docs/项目地图.md`](docs/项目地图.md)，完整流程见 [`docs/维护手册.md`](docs/维护手册.md) §4。** 要点：定位→备份 `back/`→改→`node --check`→`run-all`（清单见 [`docs/TESTING.md`](docs/TESTING.md)）→重载看日志→改 `index.js` 按符号名重算地图行号→同步文档。**改注入比改文档更重要**。
 
 ## 卡住的时候：先找现成的，别自己推（2026-11-17 用户定）
 
@@ -229,6 +227,6 @@ DeepSeek Harness 记忆插件（`dsh-fatfishdream-memory`，显示名「大肥�
 
 ## 文档与记忆的边界
 
-每轮要用、删了不失传 → 记忆（`rules`/`profile`，GUI 维护）；偶尔要查但要完整 → `docs/` 与 `AGENTS.md`；只是过程记录 → 流水。⚠️ **跨会话必须一直生效的行为要求，至少要在 `AGENTS.md` 留一份**（`rules` 用户会删，实测 84→7）。
+每轮要用、删了不失传 → 记忆（`rules`/`profile`，GUI 维护）；偶尔要查但要完整 → `docs/` 与 `AGENTS.md`；只是过程记录 → 流水。⚠️ **跨会话必须一直生效的行为要求，至少要在 `AGENTS.md` 留一份**（`rules` 用户会删）。
 
-> **关于「下一个会话的我」**：会话结束后的我不会记得任何事，**「记得」只有一种实现：写下来，没写下的等于没发生过**。收尾前自问「下一个会话的我会在什么情况下需要这条信息」——每轮用→写记忆；改这部分代码才用→写文档；只是过程→写流水。完整讨论见 [`docs/维护手册.md`](docs/维护手册.md) §5。
+> **关于「下一个会话的我」**：会话结束后的我不会记得任何事，**「记得」只有一种实现：写下来，没写下的等于没发生过**。收尾前自问「下一个会话的我会在什么情况下需要这条信息」。完整讨论见 [`docs/维护手册.md`](docs/维护手册.md) §5。

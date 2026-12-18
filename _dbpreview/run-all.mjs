@@ -922,6 +922,11 @@ export const SCRIPTS = [
   //   selfcheck 变红，且**指定对照组仍绿**（防止「红只是碰巧」）。
   //   ⚠️ 它改真实 index.js（跑完 sha256 逐字节还原），跑时不要并行改代码。
   'faultinject-route-hardening',
+  // ★ 2026-12-18 新增：增强功能（第 9 页签 + 工具并发调用提示段）。
+  //   纯逻辑（归一化 / 文案 / 文件缺失与坏 JSON 语义）+ 源码级（装载时闸门、
+  //   parseJson、路由、迁移搬文件、GUI 页签）+ 自带 2 个故障注入。
+  //   ⚠️ 开关「重启后生效」：关闭时连 section 都不注册（零注入），不是注册后返回空串。
+  'selfcheck-enhancements',
   // ★ 2026-12-15 批 5：脚本索引生成物新鲜度检查。生成 docs/TESTING-INDEX.md；
   //   SCRIPTS 或脚本首行注释变了却没 `--write`，这里就会红（生成物只能由生成器产出）。
   'scripts-list',

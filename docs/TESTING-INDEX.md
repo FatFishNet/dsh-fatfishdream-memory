@@ -5,7 +5,7 @@
 > 说明列取自各脚本**源码头部第一行注释**，跟着脚本走、不会另存漂移。
 > 想要「每条脚本完整讲什么、补过哪些盲区」的手工精编说明 → 见 [`TESTING.md`](TESTING.md)。
 
-**当前脚本数：117**
+**当前脚本数：118**
 
 | 脚本 | 种类 | 首行说明 |
 |---|---|---|
@@ -125,4 +125,5 @@
 | `selfcheck-c6-steerguard-cleanup` | 校验/回归 | C6：fatfishSteerGuard 会话键必须在 turn/end 清理（批 4 / C6，2026-12-14 新增）。 |
 | `selfcheck-route-hardening` | 校验/回归 | 2026-12-15 三项修复的**行为级**回归：policy 重建判据 / 删除令牌顺序 / UNC 拒收。 |
 | `faultinject-route-hardening` | 故障注入 | 故障注入：确认 `selfcheck-route-hardening.mjs` 的三段行为断言真的会变红（2026-12-15）。 |
+| `selfcheck-enhancements` | 校验/回归 | 增强功能（第 9 页签 + 工具并发调用提示段）回归（2026-12-18 新增）。 |
 | `scripts-list` | 校验/回归 | 脚本索引生成器 / 新鲜度检查（批 5 精简版，2026-12-13）。 |

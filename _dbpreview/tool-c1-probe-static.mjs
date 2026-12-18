@@ -72,8 +72,7 @@ if (appends.length === 0) {
 // 否则本段会**静默跳过**而脚本仍 exit 0 —— 那正是本项目反复记的「看起来在查、实际没查」。
 // 判据：这条守卫在路径写错/文件被挪走时，必须让使用者**看得见**，不能当无事发生。
 const docCandidates = [
-  'docs-dsh-api\\v0.2.2-rc.5\\subsystems\\session.md', // 本机在跑的版本
-  'docs-dsh-api\\v0.3.0-rc.1\\subsystems\\session.md', // 下一版
+  'docs-dsh-api\\v0.3.0-rc.4\\subsystems\\session.md', // 当前适配版本
 ].map((p) => path.join(REPO, p))
 
 const doc = docCandidates.find((p) => fs.existsSync(p))

@@ -4,6 +4,46 @@
 > 记录的是「那次修的是哪一处」，不是「现在在哪一行」—— 请**按符号名搜**定位。
 > 本文件是历史记录，按规矩不改写已发布的段落。
 
+## 1.4.6（2026-12-18）
+
+> **新增第 9 页签「增强功能」**（页内第一组「工具并发调用」）；
+> **只适配 DSH 0.3.0 及以上**（`engines.dsh` 保持 `>=0.3.0-rc.0`，0.2.2 及更早会被拒绝安装）。
+> **schema 仍是 v6，没有迁移，升级无需任何操作。**
+
+### 新增：增强功能页签（第 9 个，id `enhance`）
+
+- 页内第一组标题「工具并发调用」；总开关 `batchToolCalls` 默认关闭，配置存
+  `<记忆根>/enhancements.json`（缺文件/坏 JSON 回落关闭且不改写，未知键保留）。
+  **开关改动保存后重启 DSH 才生效**，运行中的会话提示前缀不因拨动开关而改变。
+- 开启后注册 `systemPrompt.section`（`fatfish:batch-tool-calls`，order 9500）：
+  互不依赖的只读调用尽量同一步发 3–5 个、多条独立 shell 合并成一次
+  （要拿两条结果用 `;` 或分开调用，只有后一条依赖前一条成功时才用 `&&`）；
+  有依赖、同文件 edit、read→edit、破坏性操作照旧单步。
+  **不写对话、不注册工具**；关闭时零注入。
+- 新增 `GET/POST /api/dsh-memory/enhancements`：GET 返回保存值 `enabled` 与
+  当前进程实际生效值 `effective`（含 `restartRequired` / `sectionError` / `corrupt`）；
+  POST 只接受布尔 `enabled`，写盘走 `atomicWrite` + 串行队列；迁移窗口内 POST 返回 409。
+  路由数 26 → **27**。
+- GUI 页签底部贴本机实测：同一组 4 个 read 调用，并发 1 步 / 2 次请求输入 53,567 token
+  （缓存命中 20,992）、输出 726；串行 4 步 / 5 次请求输入 128,805 token（缓存命中 108,800）、
+  输出 768 → 省 75,238 输入 token（约 58%），输出仅差 42；注入段本身约 147 token/步，
+  属于输入侧，命中缓存后成本更低。
+
+### 兼容：只适配 DSH 0.3.0 及以上
+
+- 删除增强功能里 `systemPrompt.section` 缺失的老宿主守卫（`effective:false` +
+  `sectionError` 语义不变；注册抛错仍由 try/catch 上报）。
+- 清理 `auth: 'anonymous'` 注释里的旧版说明；更新两个 README 的当前兼容性说明；
+  修正 `_dbpreview/tool-c1-probe-static.mjs` 的旧文档路径（v0.2.2-rc.5 → v0.3.0-rc.4）。
+- `docs-dsh-api/v0.2.2-rc.5/` 保留为「历史对照 · 非支持版本」；`engines.dsh` 不变。
+
+### 回归与文档
+
+- 新增 `selfcheck-enhancements`（42 断言 + 2 个故障注入），`run-all` 117 → **118**；
+  本版 `run-all` **TOTAL=118 FAIL=0**。
+- 同步 `README.md`、包内 `README.md`、`docs/项目地图.md`（v30）、`docs/TESTING.md`、
+  `docs/TESTING-INDEX.md`、`docs/维护手册.md`。
+
 ## 1.4.5（2026-12-15）
 
 > **安装声明：`engines.dsh` 已收紧为 `>=0.3.0-rc.0`** —— DSH `0.2.2` 及更早的宿主**会被拒绝安装**。

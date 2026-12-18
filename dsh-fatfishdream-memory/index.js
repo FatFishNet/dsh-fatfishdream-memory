@@ -62,6 +62,14 @@ import {
 // 失败一律降级不抛出 —— 它是加固，不是启动前提，详见该模块头注。
 import { securePathPerms } from './dir-perms.mjs'
 import { promoteIntegrityLevel, readIntegrityLevel } from './dir-perms.mjs'
+// 增强功能（2026-12-18）：纯逻辑放独立模块，index.js 只做 IO 与注册。
+import {
+  BATCH_TOOL_CALLS_TEXT,
+  normalizeEnhancements,
+  isBatchToolCallsEnabled,
+  readEnhancementsState,
+  estimateTextTokens,
+} from './enhancements.mjs'
 
 /**
  * 插件自身的版本号（显示在 GUI 标题旁）。
@@ -3189,6 +3197,8 @@ export function createStore(config) {
   const computePaths = () => ({
     policy: join(root, 'policy.md'),
     state: join(root, 'state.json'),
+    // 增强功能配置（用户可编辑 JSON，走 parseJson 读取）
+    enhancements: join(root, 'enhancements.json'),
     // 覆盖 policy.md 前备份到这里的旧文件（数据安全网，见 syncPolicyOnce 注释）
     policyBackup: join(root, 'policy.md.pre-sync'),
   })
@@ -4145,7 +4155,7 @@ export function createStore(config) {
     // （**554,311 个 U+FFFD 替换符**），再被 atomicWrite 写回成 9,435,410 字节的废文件。
     // 正常路径下第 1.5 步的 VACUUM INTO 会覆盖它，所以问题被掩盖了很久；
     // 但**迁移中途崩溃/断电时，新根会留下这个坏库**，而旧根可能已被清理。
-    for (const file of ['policy.md', 'state.json']) {
+    for (const file of ['policy.md', 'state.json', 'enhancements.json']) {
       const text = await readIfExists(join(root, file))
       if (text === undefined) continue
       await atomicWrite(join(nextRoot, file), text)
@@ -5013,6 +5023,57 @@ export function apply(ctx, rawConfig = {}) {
   const writableTimer = setTimeout(checkWritableRoot, 1500)
   writableTimer.unref?.()
   ctx.effect(() => () => clearTimeout(writableTimer), 'dsh-memory: writable probe')
+
+  // ---- 增强功能（2026-12-18）：装载时读一次配置 ----
+  //
+  // 用户选定「重启后生效」：这里只读一次，section 只在开启时注册；
+  // 拨动开关只写 enhancements.json，运行中的提示前缀不变。
+  const enhancementsPath = () => store.paths.enhancements
+  const readEnhancementsConfig = () =>
+    readEnhancementsState(() => readCached(enhancementsPath()), parseJson)
+  const enhancementsAtMount = readEnhancementsConfig()
+  const batchToolCallsAtMount = isBatchToolCallsEnabled(enhancementsAtMount.config)
+  // 当前进程里 section 是否真的注册成功（不是「配置说开」）。
+  // 注册抛错时如实报告 effective=false，否则 GUI 会显示「已开启」，
+  // 而实际零注入。
+  let batchToolCallsEffective = false
+  let batchToolCallsSectionError = null
+  if (enhancementsAtMount.corrupt) {
+    diag('enhancement-config-corrupt', {
+      path: enhancementsPath(),
+      message: enhancementsAtMount.error ?? '',
+    })
+  } else if (enhancementsAtMount.error) {
+    diag('enhancement-config-read-failed', {
+      path: enhancementsPath(),
+      message: enhancementsAtMount.error,
+    })
+  }
+
+  // 只注册系统提示段，不往对话插消息、不注册工具。
+  // 关闭时连注册都不做 —— 零注入、零 token。
+  if (batchToolCallsAtMount) {
+    ctx.effect(() => {
+      try {
+        const dispose = ctx.systemPrompt.section({
+          name: 'fatfish:batch-tool-calls',
+          order: 9500,
+          text: BATCH_TOOL_CALLS_TEXT,
+        })
+        batchToolCallsEffective = true
+        batchToolCallsSectionError = null
+        return dispose
+      } catch (error) {
+        batchToolCallsSectionError = String(error?.message ?? error)
+        diag('enhancement-section-FAILED', {
+          message: String(error?.message ?? error),
+        })
+        logger.warn?.(
+          `[dsh-memory] 增强功能提示段注册失败：${String(error?.message ?? error)}`,
+        )
+      }
+    }, 'dsh-memory: batch-tool-calls section')
+  }
 
   // ---- L0 注入层：记忆内容 + 使用协议 ----
   //
@@ -8367,7 +8428,7 @@ export function apply(ctx, rawConfig = {}) {
     const withSourceCheck = (route) => {
       const original = route.handler
       return {
-        ...route, auth: 'anonymous', // 0.3.0 路由默认 required(无 Cookie 即 401)，显式免凭据；来源校验仍由 checkRequestSource 承担
+        ...route, auth: 'anonymous', // 路由默认 required(无 Cookie 即 401)，显式免凭据；来源校验仍由 checkRequestSource 承担
         handler: async (req, res) => {
           const verdict = checkRequestSource(req)
           if (verdict.ok !== true) {
@@ -8697,6 +8758,38 @@ export function apply(ctx, rawConfig = {}) {
         },
       },
     ]
+
+    // ---- 增强功能配置（2026-12-18）----
+    //
+    // 开关重启后生效：GET 返回文件里的保存值 + 当前进程实际生效值；
+    // POST 只写文件，不改变运行中的 section。
+    let enhancementWriteQueue = Promise.resolve()
+    const writeEnhancementConfig = (enabled) => {
+      const run = enhancementWriteQueue.then(async () => {
+        const current = readEnhancementsConfig()
+        const next = normalizeEnhancements({ ...current.config, batchToolCalls: enabled })
+        await atomicWrite(enhancementsPath(), `${JSON.stringify(next, null, 2)}\n`)
+        return next
+      })
+      enhancementWriteQueue = run.then(() => undefined, () => undefined)
+      return run
+    }
+    const enhancementPayload = (state) => {
+      const saved = state.config.batchToolCalls === true
+      return {
+        ok: true,
+        batchToolCalls: {
+          enabled: saved,
+          effective: batchToolCallsEffective,
+          restartRequired: saved !== batchToolCallsEffective,
+          bytes: Buffer.byteLength(BATCH_TOOL_CALLS_TEXT, 'utf8'),
+          textTokensEst: estimateTextTokens(BATCH_TOOL_CALLS_TEXT),
+        },
+        corrupt: state.corrupt === true,
+        sectionError: batchToolCallsSectionError,
+        ...(state.error ? { error: state.error } : {}),
+      }
+    }
 
     const routes = [
       {
@@ -10219,6 +10312,51 @@ export function apply(ctx, rawConfig = {}) {
           }
         },
       },
+      {
+        // 增强功能：读 / 写配置（2026-12-18）。
+        // 开关重启后生效：POST 只落盘，不改变当前进程里已注册的 section。
+        kind: 'exact',
+        path: '/api/dsh-memory/enhancements',
+        handler: async (req, res) => {
+          try {
+            if (req.method === 'GET') {
+              const state = readEnhancementsConfig()
+              if (state.error && state.corrupt !== true) {
+                return json(res, 500, { ok: false, error: state.error })
+              }
+              return json(res, 200, enhancementPayload(state))
+            }
+            if (req.method !== 'POST') {
+              return json(res, 405, { ok: false, error: '只接受 GET / POST' })
+            }
+            // 根目录迁移窗口内不要写配置：迁移会先复制旧的 enhancements.json，
+            // 此时写旧根会让新根保留旧值（重启后开关丢失）。
+            if (migratingWindow) {
+              return json(res, 409, {
+                ok: false,
+                error: '记忆根目录正在迁移，请等迁移完成后再切换增强功能',
+              })
+            }
+            const body = await readBody(req)
+            if (typeof body?.enabled !== 'boolean') {
+              return json(res, 400, { ok: false, error: 'enabled 必须是布尔值' })
+            }
+            const next = await writeEnhancementConfig(body.enabled)
+            diag('enhancement-saved', {
+              enabled: next.batchToolCalls,
+              effective: batchToolCallsEffective,
+              restartRequired: next.batchToolCalls !== batchToolCallsEffective,
+            })
+            return json(res, 200, enhancementPayload({
+              config: next,
+              missing: false,
+              corrupt: false,
+            }))
+          } catch (error) {
+            json(res, 500, { ok: false, error: String(error?.message ?? error) })
+          }
+        },
+      },
     ]
 
     // ★ 2026-12-12：工作区清理四条路由**始终注册**，默认锁定。
@@ -11435,4 +11573,3 @@ export function interpretRequestBody(buffer, maxBytes = MAX_REQUEST_BODY_BYTES) 
   }
   return parsed
 }
-

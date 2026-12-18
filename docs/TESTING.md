@@ -210,6 +210,7 @@ $env:DSH_BASE = 'http://127.0.0.1:<当前端口>'   # 端口每重启都变，�
 | **`selfcheck-fts-safe-delete`** | **56** | **purgeByStatus / hardDeleteOne 复用 removeFtsRowSafe（A2，2026-12-14 新增）**。contentless FTS 对「主表有、FTS 无索引」的历史脏行执行 'delete' 必抛 `database disk image is malformed`（库本身 quick_check: ok）——修复前这两个删除入口裸调 `removeFts`，待删集合里只要有一条脏行**整批删除失败**，报错还把人引向「库坏了」死路（`deleteScope` 早已用 `removeFtsRowSafe` 防住，审计 H2）。三段：① `:memory:` 造脏行（直接 SQL 绕过 syncFts 插主表 = 历史脏行的形成方式）+ 干净行（INSERT 后手动 syncFts），两条路径全覆盖——purgeByStatus（rules/logs）与 hardDeleteOne（profile/rules/emotion/logs），断言脏行在场删除仍成功、干净行照常删且 FTS 旧词移除、删后 FTS 无孤立索引、重复删除幂等 ② 前提自证内联（脏行确实缺索引、干净行确实有——防造行方式漂移后空转）③ 故障注入在**系统临时目录拷贝**源码（不碰真实源码、不碰真实库）：M1/M2 把两处 removeFtsRowSafe 换回 removeFts（= 修复前代码），必抛 malformed 且核心断言红。①③共用同一份场景函数。不需要 DSH 在跑。 |
 | **`selfcheck-heartbeat-readcached`** | **19** | **`readHeartbeat` 必须走 `readCached` 缓存（批 3 / C3，2026-12-14 新增）**。它在 apply 消息管线里每条 assistant 消息都跑，原来是裸 `readFileSync`（审计实测 187µs/次），换同文件现成的 `readCached`（`statSync` + mtimeMs/size 双校验，`policyTextSync` 已在用；本机复测 80.8µs → 6.8µs，2048 字节热缓存）。三段：① 源码级（符号锚点切片）：`readHeartbeat` 体内必须调 `readCached(store.paths.policy)`、不得有裸 `readFileSync(`、**ENOENT 等价处理必须在位** —— `readCached` 对 ENOENT 返回 `undefined` 而非抛错，替换处显式抛回走原 catch，否则「policy.md 消失」返回值虽等价（都是 `''`）但诊断消失、静默化 ② 行为级（真实源码切片 `syncCache`/`readCached`/三个 HEARTBEAT 常量/`parseHeartbeatFromPolicy`/`readHeartbeat` + 假 fs）：首读真读盘（reads=1）、二读命中缓存（reads 仍 =1）、stat 双校验未变信缓存、mtime 单独变 / size 单独变各自失效重读、ENOENT 诊断留痕、EACCES 原样重抛走原 catch、无收尾语行不留诊断、格式坏留 `line-found-but-empty` ③ 自带故障注入（系统临时目录拷贝，不碰仓库源码）：修复回滚成裸 `readFileSync` 后子进程重跑自身（输出走临时文件 fd，本机沙箱 `stdio:'pipe'` 会 EPERM），**8 通过 / 7 失败**——源码级 3 条 + 缓存 4 条全红；ENOENT/EACCES/解析段保持绿 = 与旧行为逐点等价的自证。不需要 DSH 在跑 |
 | **`selfcheck-c6-steerguard-cleanup`** | **26** | **fatfishSteerGuard 会话键必须在 turn/end 清理（批 4 / C6，2026-12-14 新增）**。防无限循环闸门以会话为键 set「上次提醒的 turn 号」，修复前全文件无 delete —— 长驻进程每个会话永久留一条（审计判定：影响轻微、可删）。修法：补记 turn/end 监听器内、sid 判空之后加 `fatfishSteerGuard.delete()`（index.js +2 行）。删除安全的依据（脚本头部有完整推导）：两个读点都是「与**当前** turn ===」比较（turn-stopping 防循环 `=== bpTurn`、归档剥离 C1-A `=== payload.turn`），跨轮旧值必不命中；DSH steer 契约保证补记步消息先于本轮 turn/end 到达，同轮读不丢；值是单整数、被 set 覆盖，无跨轮累积。三段：① 源码级（符号锚点）：delete 全文件唯一、键模板与 set 侧同构（同一前缀常量 + 会话标识）、清理位于 turn/end 判定 → sid 判空 → 清理 → turnIsInt 之前（非整数 turn 收尾也清）、带 C6 注释锚点 ② 行为级（真实源码切片 + 假 Map 容器）：两轮模拟 —— 第 1 轮 set → 同轮读命中（归档剥离判据成立）→ turn/end 后键消失 → 第 2 轮 set 重建 + 同轮判重仍生效；另断言「删 vs 残留」对下一轮闸门/归档判定结果逐点一致（删除不改变对外行为）、清理不误删其他会话的键 ③ 自带故障注入（系统临时目录拷贝，不碰仓库源码）：M1 拆掉清理调用 → 子进程重跑自身必红（源码级 + turn/end 清理断言）且 set 断言不误伤；M2 set 值偏移 +1 → set/重建断言必红且清理断言不误伤（子进程输出走临时文件 fd，沙箱 `stdio:'pipe'` 会 EPERM）。⚠️ 生产里 `WRITE_FAIL_NUDGE_ENABLED = false`（用户关闭兜底），行为段以启用态喂参才能走 set→清→重建完整路径。不需要 DSH 在跑 |
+| **`selfcheck-enhancements`** | **42** | **增强功能（第 9 页签 + 工具并发调用提示段，2026-12-18 新增）**。① 纯逻辑：默认关闭、非布尔回落、未知键保留、文件缺失/坏 JSON 回落且不改写用户文件、文案逐字节稳定；② 源码级：装载时读一次配置、只在 `batchToolCallsAtMount` 为真时注册 `systemPrompt.section`、读 JSON 走 `parseJson`、路由与写盘队列、迁移搬 `enhancements.json`、`package.json files`、`client.js` 第 9 页签；③ 自带 2 个故障注入：把装载闸门改成恒真 → 「关闭时不注册」断言必红；从 `files` 去掉 `enhancements.mjs` → 打包断言必红。不需要 DSH 在跑 |
 
 > **哪些不需要 DSH**（2026-11-15 实测：清空 `DSH_BASE` / `DSH_WEB_URL` 后全跑，
 > 只有 3 个失败）：**硬依赖只有 `tool-e2e-memory` / `selfcheck-entry-by-id` /
@@ -738,13 +739,13 @@ D:\dsh-fatfishdream-memory\logs\YYYY-MM-DD.log
 [tools-none]       不注册工具（记忆靠注入 + 现有工具）
 [apply-complete]   {"tools":"none"}
 [command-registered]
-[route-registered] ×26（每条路由一行，不是汇总行）
+[route-registered] ×27（每条路由一行，不是汇总行）
 [health-check-verdict]  通过：11 项全部就位
 ```
 
 > ⚠️ **`[health-check-verdict]` 的判据是「全部就位」这个措辞，不是那个数字** ——
 > 项数随后续版本增减（本文曾长期写 10，2026-12-15 实测已是 11：新增 `root:writable`）。
-> 同理 `[route-registered]` 的条数会随路由增减变化，2026-12-15 实测为 26 条。
+> 同理 `[route-registered]` 的条数会随路由增减变化，2026-12-18 实测为 27 条。
 
 **没有 `[tools-none]`** → 说明又在注册工具了，立刻停下检查
 （见 `DECISIONS.md` 坑 1）。
@@ -877,10 +878,10 @@ POST /api/dsh-memory/root/move     {"root":"D:\\dsh-fatfishdream-memory"}
 ## 7. GUI 面板
 
 **入口在左侧栏**（`sidebar.panellist` 的「大肥鱼的梦」图标），不是设置页。
-点击后主区域切换到记忆面板，应看到**八个页签**：
+点击后主区域切换到记忆面板，应看到**九个页签**：
 
 ```
-用户画像 / 规则与偏好 / 情绪记录 / 记忆流水 / 工作区改名 / 工作区清理 / 收尾语 / 存储设置
+用户画像 / 规则与偏好 / 情绪记录 / 记忆流水 / 工作区改名 / 工作区清理 / 收尾语 / 存储设置 / 增强功能
 ```
 
 各页签确认：

@@ -13,6 +13,8 @@ window.__ModuleLoader__.load({
     const API_UPGRADE = '/api/dsh-memory/entry/upgrade-global'
     const API_HEARTBEAT = '/api/dsh-memory/heartbeat'
     const API_PERSONA = '/api/dsh-memory/persona-check'
+    // 增强功能（第九页签，2026-12-18）：读写 enhancements.json。
+    const API_ENHANCEMENTS = '/api/dsh-memory/enhancements'
 
     /**
      * 本地日期 `YYYY-MM-DD`。
@@ -892,6 +894,12 @@ window.__ModuleLoader__.load({
       const [cleanupConfirming, setCleanupConfirming] = React.useState(false)
       const [cleanupResult, setCleanupResult] = React.useState(null)
       const [cleanupBusy, setCleanupBusy] = React.useState(false)
+      // ---- 增强功能（第九页签，2026-12-18）----
+      // 开关重启后生效：接口返回保存值 enabled 与当前进程生效值 effective。
+      const [enhanceData, setEnhanceData] = React.useState(null)
+      const [enhanceBusy, setEnhanceBusy] = React.useState(false)
+      const [enhanceDisabled, setEnhanceDisabled] = React.useState(false)
+      const [enhanceError, setEnhanceError] = React.useState('')
 
       const load = React.useCallback(async () => {
         setBusy(true)
@@ -1058,6 +1066,33 @@ window.__ModuleLoader__.load({
         return () => { alive = false }
       }, [tab])
 
+      // 增强功能（第九页签）：只在切到该页签时拉一次状态。
+      React.useEffect(() => {
+        if (tab !== 'enhance') return undefined
+        let alive = true
+        void (async () => {
+          try {
+            const r = await fetch(API_ENHANCEMENTS)
+            const p = await r.json()
+            if (!alive) return
+            if (p.ok) {
+              setEnhanceData(p)
+              setEnhanceDisabled(false)
+              setEnhanceError('')
+            } else {
+              setEnhanceDisabled(true)
+              setEnhanceError(p.error ?? '读取增强功能配置失败')
+            }
+          } catch {
+            if (alive) {
+              setEnhanceDisabled(true)
+              setEnhanceError('无法连接增强功能路由')
+            }
+          }
+        })()
+        return () => { alive = false }
+      }, [tab])
+
       // 武装倒计时：每秒刷新剩余秒数，到点自动清掉令牌（与后端 TTL 对齐）。
       React.useEffect(() => {
         if (!cleanupArmed) {
@@ -1195,6 +1230,31 @@ window.__ModuleLoader__.load({
           setMessage({ kind: 'err', text: String(e?.message ?? e) })
         } finally {
           setHeartbeatSaving(false)
+        }
+      }
+
+      /** 保存增强功能开关（重启后生效；这里只写 enhancements.json）。 */
+      const toggleEnhance = async (enabled) => {
+        setEnhanceBusy(true)
+        try {
+          const r = await post(API_ENHANCEMENTS, { enabled })
+          if (r.ok) {
+            setEnhanceData(r)
+            setEnhanceDisabled(false)
+            setEnhanceError('')
+            setMessage({
+              kind: 'ok',
+              text: r.batchToolCalls?.restartRequired
+                ? '已保存，重启 DSH 后生效'
+                : '已保存',
+            })
+          } else {
+            setMessage({ kind: 'err', text: r.error ?? '保存失败' })
+          }
+        } catch (e) {
+          setMessage({ kind: 'err', text: String(e?.message ?? e) })
+        } finally {
+          setEnhanceBusy(false)
         }
       }
 
@@ -1408,6 +1468,78 @@ window.__ModuleLoader__.load({
         } finally {
           setCleanupBusy(false)
         }
+      }
+
+      /**
+       * 增强功能页签（第九个，2026-12-18）。
+       *
+       * 开关默认关闭；改动保存到 enhancements.json，**重启 DSH 后生效**。
+       * 状态行区分「保存值」与「当前运行中实际生效值」。
+       */
+      function renderEnhance() {
+        const info = enhanceData?.batchToolCalls
+        const enabled = info?.enabled === true
+        const effective = info?.effective === true
+        const restartRequired = info?.restartRequired === true
+        const corrupt = enhanceData?.corrupt === true
+        const sectionError = info?.sectionError
+        const tokens = Number(info?.textTokensEst) || 0
+        const rows = [
+          h('div', { key: 'title', style: S.title }, '工具并发调用'),
+          h(
+            'div',
+            { key: 'desc', style: S.sub },
+            '默认关闭。开关改动保存到 enhancements.json，重启 DSH 后生效；' +
+              '只注册系统提示段，不写对话、不注册工具。',
+          ),
+        ]
+        if (enhanceDisabled) {
+          rows.push(
+            h(
+              'div',
+              { key: 'disabled', style: S.err },
+              enhanceError || '接口不可用：无法连接增强功能路由。',
+            ),
+          )
+          return h('div', { style: S.card }, ...rows)
+        }
+        rows.push(
+          h(
+            'label',
+            {
+              key: 'toggle',
+              style: { ...S.sub, display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' },
+            },
+            h('input', {
+              type: 'checkbox',
+              checked: enabled,
+              disabled: enhanceBusy || enhanceData === null,
+              onChange: (e) => void toggleEnhance(e.target.checked),
+            }),
+            '一步内并发互不依赖的工具调用',
+          ),
+          h(
+            'div',
+            { key: 'state', style: S.sub },
+            enhanceData === null
+              ? '加载中…'
+              : corrupt
+                ? `配置文件损坏，已按关闭处理${effective ? '；当前运行中仍开启，重启后按关闭处理' : ''}。重新勾选会写入一份干净配置。`
+                : sectionError
+                  ? `提示段未能注册：${sectionError}（重启也不会生效）`
+                  : restartRequired
+                    ? `已保存为「${enabled ? '开启' : '关闭'}」，重启 DSH 后生效（当前运行中：${effective ? '开启' : '关闭'}）。`
+                    : enabled
+                      ? `已开启（注入约 ${tokens} token/步）`
+                      : '已关闭（零注入）',
+          ),
+          h(
+            'div',
+            { key: 'note', style: S.sub },
+            '本机实测（同一组 4 个 read 调用）：并发 1 步 / 2 次请求，输入 53,567 token（缓存命中 20,992）、输出 726；串行 4 步 / 5 次请求，输入 128,805 token（缓存命中 108,800）、输出 768 → 省 75,238 输入 token（约 58%），输出仅差 42；注入段本身约 147 token/步，属于输入侧，命中缓存后成本更低。',
+          ),
+        )
+        return h('div', { style: S.card }, ...rows)
       }
 
       /**
@@ -2080,6 +2212,7 @@ window.__ModuleLoader__.load({
           tabBtn('cleanup', '工作区清理'),
           tabBtn('heartbeat', '收尾语'),
           tabBtn('settings', '存储设置'),
+          tabBtn('enhance', '增强功能'),
         ),
 
         message === null
@@ -2152,6 +2285,8 @@ window.__ModuleLoader__.load({
 
               // ---- 心跳（每轮收尾语）已独立成「收尾语」页签 ----
             )
+          : tab === 'enhance'
+          ? renderEnhance()
           : tab === 'workspace'
           ? renderWorkspace()
           : tab === 'cleanup'

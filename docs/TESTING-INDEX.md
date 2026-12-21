@@ -5,7 +5,7 @@
 > 说明列取自各脚本**源码头部第一行注释**，跟着脚本走、不会另存漂移。
 > 想要「每条脚本完整讲什么、补过哪些盲区」的手工精编说明 → 见 [`TESTING.md`](TESTING.md)。
 
-**当前脚本数：118**
+**当前脚本数：120**
 
 | 脚本 | 种类 | 首行说明 |
 |---|---|---|
@@ -85,9 +85,9 @@
 | `selfcheck-archive-collision` | 校验/回归 | 双会话撞键的**端到端**验证（2026-11-17）。 |
 | `faultinject-archive-collision` | 故障注入 | 故障注入：确认 selfcheck-archive-collision 的断言真的会变红。 |
 | `selfcheck-bugfix-20261117` | 校验/回归 | 2026-11-17 修复的 7 个 bug 的回归测试。 |
-| `faultinject-bugfix-20261117` | 故障注入 | 故障注入：确认 `selfcheck-bugfix-20261117.mjs` 的 39 条断言**真的会变红**。 |
+| `faultinject-bugfix-20261117` | 故障注入 | 故障注入：确认 `selfcheck-bugfix-20261117.mjs` 的 49 条断言**真的会变红**。 |
 | `selfcheck-batch5-20261117` | 校验/回归 | 2026-11-17 第二批修复的回归（TODO 待办 L / A / C / P / O）。 |
-| `faultinject-batch5-20261117` | 故障注入 | 故障注入：确认 `selfcheck-batch5-20261117.mjs` 的 40 条断言真的会变红。 |
+| `faultinject-batch5-20261117` | 故障注入 | 故障注入：确认 `selfcheck-batch5-20261117.mjs` 的 43 条断言真的会变红。 |
 | `verify-openmemdb-close` | 校验/回归 | 验证修复 A 的**失败路径** —— 迁移失败时是否真的关闭了连接。 |
 | `verify-copytree-failure` | 校验/回归 | 验证修复 C 的**失败路径** —— 在临时目录里造「读不进去」，不碰真实记忆目录。 |
 | `faultinject-form-j` | 故障注入 | 故障注入：确认 `verify-map-forms` 的**形态 J**（§3.3 带锚点行）真的会变红。 |
@@ -126,4 +126,6 @@
 | `selfcheck-route-hardening` | 校验/回归 | 2026-12-15 三项修复的**行为级**回归：policy 重建判据 / 删除令牌顺序 / UNC 拒收。 |
 | `faultinject-route-hardening` | 故障注入 | 故障注入：确认 `selfcheck-route-hardening.mjs` 的三段行为断言真的会变红（2026-12-15）。 |
 | `selfcheck-enhancements` | 校验/回归 | 增强功能（第 9 页签 + 工具并发调用提示段）回归（2026-12-18 新增）。 |
+| `selfcheck-enhancements-runtime` | 校验/回归 | 增强功能（第 9 页签 + 工具并发调用提示段）的运行时回归（2026-12-22 并入，源自 12-18 临时验证脚本）。 |
+| `selfcheck-enhancements-migrate` | 校验/回归 | 增强功能的根目录迁移回归（2026-12-22 并入，源自 12-18 临时验证脚本）。 |
 | `scripts-list` | 校验/回归 | 脚本索引生成器 / 新鲜度检查（批 5 精简版，2026-12-13）。 |

@@ -64,7 +64,7 @@
 
 - **单文件 SQLite**，WAL 模式（并发读写更好，代价是多两个 `-wal` / `-shm` 临时文件）
 - 版本用 `PRAGMA user_version` 管理，当前 **schema v6**
-- **零第三方依赖**：用 Node 内置的 `node:sqlite`（SQLite 3.53.x）
+- **零第三方依赖**：用 Node 内置的 `node:sqlite`（SQLite 3.54.x）
 - 五张表（四张业务表 + 一张原文层）+ 五个 FTS5 虚拟表
 
 ### 3.1 五张表
@@ -79,8 +79,8 @@
 
 共同的约定：
 
-- `status`：`active` / `stale` / `deleted`。**删除是软删除**（改 `status`），
-  数据不会真的消失，所以误删可恢复。
+- `status`：`active` / `stale` / `deleted`。**删除不全是软删除**：`logs` 是软删除（改 `status`），
+  `profile` / `rules` / `emotion` 是**硬删除**（`HARD_DELETE_TABLES`），行会真正消失。
 - `review`：`NULL` / `edited` / `retracted`。`retracted` 的条目不再注入但仍可查。
 - `writer`：`model` / `plugin` / 用户操作 —— 用来区分「人写的」和「自动录的」。
 - `scope`：`__global__` 表示跨项目；其余是项目名。
@@ -128,7 +128,7 @@ bm25(logs_fts, 2.0, 3.0, 1.0, 1.0, 1.0)
 | v3 | `logs` 加 `summary` / `keywords`，`logs_fts` 重建为 5 列 |
 | v4 | 新增 `archive`（原文层）+ `archive_fts` |
 | v5 | `confidence` 归一化为 `high` / `low` / `legacy`；emotion 退出检索；删 `entries` |
-| v6 | logs 加覆盖索引 (scope, status, topic) —— outeTable 免回表，实测 −27% |
+| v6 | logs 加覆盖索引 (scope, status, topic) —— routeTable 免回表，实测 −27% |
 
 **降级不安全**：如果库的版本比插件**新**，插件会拒绝打开并报
 「记忆库版本比插件支持的更新，请升级插件」，而不是尝试读它。
@@ -235,8 +235,9 @@ node backup.mjs "<记忆根>/memory.db" "D:/backup/memory-20261114.db"
    它是 SQLite 二进制，直写不是「被拒绝」，是**损坏数据库**（页结构、WAL、
    FTS 影子表都会不同步）。要改数据走 GUI，或走 HTTP 接口。
    反过来，**用 grep 之类去读它只会得到乱码**，看着像「记忆没了」——也别这么做。
-2. **删除是软的。** `status='deleted'` 只是不再注入/默认不列出，行还在。
-   真要物理删除，请在理解后果的前提下用 `VACUUM`（会重建整个库）。
+2. **删除不全是软的。** `logs` 的 `status='deleted'` 只是不再注入/默认不列出，行还在；
+   `profile` / `rules` / `emotion` 是**硬删除**（`HARD_DELETE_TABLES`），行会真正消失。
+   `VACUUM` 只回收空闲页，**不会删除任何行**。
 3. **`archive` 只增不改。** 它是对账用的底层档案，不要手工改里面的原文 ——
    改了就没法用它判断「当时到底说了什么」。
 4. **`emotion` 不进检索是有意的。** 它是「个人兴趣记录」不是知识，
@@ -253,8 +254,9 @@ node backup.mjs "<记忆根>/memory.db" "D:/backup/memory-20261114.db"
 再决定要不要手动归档/清理。
 
 **能只删 `archive` 吗？**
-能，但要连 `archive_fts` 一起清，否则「表里没有但搜得到」。目前没有内置入口，
-属于已知待办。
+能，但要连 `archive_fts` 一起清，否则「表里没有但搜得到」。1.4.4 起 GUI「工作区清理」会物理删除
+该 scope 在 `rules` / `logs` / `archive` 三表的行（并同步 FTS）；如果只想删 `archive`、保留
+`rules` / `logs`，仍没有专用入口，属于已知待办。
 
 **`memory.db` 只有 1 MB，正常吗？**
 正常。四张业务表都很小（几百条就几十 KB），原文层增长慢。100 MB 才算大。
@@ -264,4 +266,4 @@ node backup.mjs "<记忆根>/memory.db" "D:/backup/memory-20261114.db"
 所以查不到早期原文时，说「我没有这段记录」，别说「没发生过」。
 
 **诊断日志能删吗？**
-能。`logs/` 只是排查用的，删了不影响记忆。日志默认保留 3 个月。
+能。`logs/` 只是排查用的，删了不影响记忆。**当前没有自动清理，需手动删。**

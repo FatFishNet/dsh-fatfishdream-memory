@@ -15,7 +15,7 @@
 | | 文件数 | 体积 |
 |---|---:|---:|
 | 上游全量（rc.4 单个版本） | 1,670 | 17.3 MB |
-| **裁剪后（rc.5 + rc.4 两版）** | **460** | **1.67 MB** |
+| **裁剪后（rc.5 + rc.4 两版）** | **460** | **1.69 MB** |
 
 裁掉的：中文版（`*.zh.md`）、i18n 映射（`*.i18n.yaml`）、图片/二进制、`assets/`、
 `cordis-tutorial/`、`cookbook/`、`postmortem/`、`persistence-changes/`、`defensive-patterns/`、
@@ -177,7 +177,7 @@ Invoke-WebRequest "$base/api/dsh-memory/state"   # → 200
 | 命令注册 | `subsystems/commands.md` |
 | **各版本之间改了什么 / 有没有破坏性变更** | `upgrade-guide/<版本>/` |
 
-**按需读，别整目录读** —— 1.67 MB 也不是给一次性读完的。
+**按需读，别整目录读** —— 1.69 MB 也不是给一次性读完的。
 
 ---
 

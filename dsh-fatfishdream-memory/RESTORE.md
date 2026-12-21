@@ -98,7 +98,7 @@ node _dbpreview/tool-restore-scope.mjs `
 |---|---|---|
 | `--backup <路径>` | ✅ | `_scope-delete-backups/` 里挑一个 `.db` |
 | `--scope <名字>` | ✅ | 要恢复的工作区名（**区分大小写**） |
-| `--db <路径>` | ❌ | 目标库；未指定时用运行时探测的记忆根（含系统盘回退），如 `<记忆根>\memory.db` |
+| `--db <路径>` | ❌ | 目标库；未指定时默认 `D:\dsh-fatfishdream-memory\memory.db`（写死，不做运行时探测）；其他记忆根请显式传 `--db` |
 | `--apply` | ❌ | **不加就是 dry-run**，只报数字不写 |
 | `--json` | ❌ | 输出机器可读的 JSON（给脚本/自动化用） |
 
@@ -138,7 +138,7 @@ node _dbpreview/tool-restore-scope.mjs `
 
 ### ② 必须重建 FTS 索引
 
-五张业务表各挂一个 **contentless** FTS5 虚表，主表和索引是**两份独立数据**。
+四张业务表 + `archive` 原文层各挂一个 **contentless** FTS5 虚表（共五张），主表和索引是**两份独立数据**。
 只 INSERT 主表不写索引的后果是：
 
 - 按 id 查得到，但**永远搜不到**（而且是静默的，不报错）

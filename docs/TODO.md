@@ -18,7 +18,7 @@
 - [ ] **`/api/dsh-memory/search` 静默忽略 `topic` 参数**：`/search` 当前只读
   `q` / `scope` / `project` / `all` / `limit` / `summary`，传 `topic` 不报错、不过滤
   （`topic=闲聊` 与 `topic=开发日志` 返回同样的 `hits=30`、前 5 条 id 完全一致）。
-  任何宿主版本（0.2.2-rc.5 / 0.3.0-rc.2）都能复现；属插件代码，与宿主无关。
+  在受支持的宿主（0.3.0-rc.4）可复现；属插件代码，与宿主无关。
   **不改时对已入库流水分类无影响**（`/search` 是只读，分类只由写入侧
   `topicFinal = topic ?? '开发日志'` / 标记通道 `sanitizeTopic` 决定）；
   风险只在调用方误把检索参数当分类参数。**待定方案**：
@@ -172,7 +172,7 @@ archive 条数         18,907 条
 
 ### 关键前提：FTS 是 contentless，压缩不影响检索
 
-`archive_fts` 是 `content=''` 的 contentless 表（`db-schema.mjs` 第 285 行），
+`archive_fts` 是 `content=''` 的 contentless 表（`db-schema.mjs` 第 295 行），
 **只存索引项、不存原文**。所以压缩 `archive.text` **不会破坏全文检索**——
 命中照常，只是取回正文时要解压。
 
@@ -254,10 +254,10 @@ archive 条数         18,907 条
 
 ### 回归守护（新增 2 个脚本）
 
-- `selfcheck-posix-paths.mjs`（23 条断言）—— 用假 `platform` + `path.posix`
+- `selfcheck-posix-paths.mjs`（24 条断言）—— 用假 `platform` + `path.posix`
   在 Windows 上精确复现 POSIX 语义，**不需要真 Mac**。含「Windows 分支必须完全不变」
   的对照断言，防止改坏现有用户。
-- `faultinject-posix-paths.mjs`（7 条）—— 逐条把平台分支改坏，确认上面那 23 条真的会红。
+- `faultinject-posix-paths.mjs`（7 条）—— 逐条把平台分支改坏，确认上面那 24 条真的会红。
 
 > ⚠️ **对外说法只能是「已调整，未实机验证」**。
 > 这两个脚本证明的是「平台分支逻辑对」，**不证明** macOS 上端到端跑通
@@ -267,7 +267,7 @@ archive 条数         18,907 条
 
 ## 相似流水去重工具（用户手动选择性删除）
 
-**状态**：暂缓（**流水已清空，当前 0 条，没有可去重的数据**）
+**状态**：暂缓（原暂缓理由「流水已清空」已失效：2026-12-22 实测流水约 3504 条；是否重启该待办待用户决定）
 **记录时间**：2026-11-14
 **优先级**：低（等有新流水、且用户觉得需要时再做）
 

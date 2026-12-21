@@ -927,6 +927,12 @@ export const SCRIPTS = [
   //   parseJson、路由、迁移搬文件、GUI 页签）+ 自带 2 个故障注入。
   //   ⚠️ 开关「重启后生效」：关闭时连 section 都不注册（零注入），不是注册后返回空串。
   'selfcheck-enhancements',
+  // ★ 2026-12-22 并入：增强功能的运行时回归（源自 12-18 临时验证脚本）。
+  //   假 ctx 真调 apply() 与真实路由 handler：A 开启 / B 关闭 / C 缺文件 / D 坏 JSON /
+  //   E 缺 systemPrompt.section / F section 注册抛错；每场景断言记忆 context 与 /state health。
+  'selfcheck-enhancements-runtime',
+  //   根目录迁移回归：root/move 搬 enhancements.json、迁移后 GET/POST 指向新根、读盘缓存失效。
+  'selfcheck-enhancements-migrate',
   // ★ 2026-12-15 批 5：脚本索引生成物新鲜度检查。生成 docs/TESTING-INDEX.md；
   //   SCRIPTS 或脚本首行注释变了却没 `--write`，这里就会红（生成物只能由生成器产出）。
   'scripts-list',

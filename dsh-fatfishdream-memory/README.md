@@ -9,8 +9,9 @@
 > 版本 `1.4.6` · MIT 许可 · [npm](https://www.npmjs.com/package/dsh-fatfishdream-memory)
 >
 > **兼容性**：`engines.dsh` 要求 **`>=0.3.0-rc.0`** —— **DSH `0.2.2` 及更早会被拒绝安装**。
-> **只适配 DSH 0.3.0 及以上**（当前测试机 `0.3.0-rc.4`）；1.4.5 是最后一版同时兼容两代宿主的版本，
-> 其后的代码不再保留旧宿主兼容分支。仍停留在 0.2.2 的用户请固定使用 `1.4.5`。
+> **只适配 DSH 0.3.0 及以上**（当前测试机 `0.3.0-rc.4`）；1.4.5 是最后一版「代码同时兼容两代宿主」的版本，
+> 但其安装声明 `engines.dsh >=0.3.0-rc.0` 已拒绝 DSH 0.2.2 及更早版本，其后的代码也不再保留旧宿主兼容分支。
+> 仍停留在 0.2.2 的用户请固定使用 `1.4.4`。
 
 --------------------------
 
@@ -87,7 +88,8 @@ turn/end  →  判定本轮没写  →  用 prepareCall 直接问模型「这一
 2026-11-21T13:58:06.136 [backfill-done] {"id":1268,"durationMs":2441,"text":"…"}
 ```
 
-**它不会无限重试**：4xx（请求本身错了）不重试；5xx / 429 / 网络异常会释放重试机会。
+**它不会无限重试**：4xx（请求本身错了）不重试；5xx / 429 / 网络异常会安排重试（上限 2 次），
+超过上限记 `backfill-gave-up`。
 如果一直看到 `backfill-failed` 而没有 `backfill-done`，把那几行发给作者。
 
 > ⚠️ **补记失败不影响主会话** —— 整条链路包在 try 里，任何异常只写诊断日志。
@@ -116,7 +118,7 @@ turn/end  →  判定本轮没写  →  用 prepareCall 直接问模型「这一
 
 ```
 <工作区>/.dsh-fatfishdream-memory/
-  log.ps1       写流水短命令（1599 字节）
+  log.ps1       写流水短命令（约 7.8 KB；大小以 index.js 的 WORKSPACE_LOG_PS1 模板为准）
   README.txt    给使用者看的说明
 ```
 
@@ -195,7 +197,7 @@ Invoke-RestMethod -Method Post "$env:DSH_WEB_URL/api/dsh-memory/log" `
 | `keywords` | 全角竖线 `｜` 分隔；无名词写 `无` |
 | `scope` | 可省，省略时按 `cwd` 解析 |
 | `cwd` | **目录必须存在**，否则 400 |
-| `sessionId` | 建议传，否则「连续未写」提醒会误报 |
+| `sessionId` | 建议传。不传会影响本轮写入计数（`turnLogWrites`）与补记判定；运行时「连续未写」提醒已关闭（`WRITE_FAIL_NUDGE_ENABLED = false`） |
 
 > `summary` 选**截取**而不是留空，是因为它是**检索与注入都依赖**的字段 ——
 > 留空等于「写了但搜不到」，比不写更坏。

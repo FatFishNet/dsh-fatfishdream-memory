@@ -77,7 +77,7 @@ foreach ($s in 'verify-functions','verify-map','verify-map-content','verify-map-
 ```
 
 > 更省事的是直接跑 `_dbpreview\run-all.mjs` —— 它是脚本清单的**唯一真相**
-> （当前 73 个），这份 14 个的清单只是「不依赖 DSH」的子集。
+> （当前实测 120 个，以 `SCRIPTS` 为准），这份 14 个的清单只是「不依赖 DSH」的子集。
 
 **改了 UI（`client.js`）的话**：它是浏览器模块，
 禁用→启用插件**不会**重新加载它，必须**完整重启客户端**再看效果。
@@ -94,7 +94,7 @@ foreach ($s in 'verify-functions','verify-map','verify-map-content','verify-map-
 > 另外 4 个虽然会读环境变量，但缺环境时**自动跳过 HTTP 段并以 0 退出**：
 > `selfcheck-archive`（存储层 36 项照跑）、`selfcheck-breakdown`（存储层 18 项）、
 > `verify-injection-consistency`、`selfcheck-log-alive`。所以**硬依赖只有那 3 个**。
-> 脚本总数不写死 —— 唯一真相是 `run-all.mjs` 的 `SCRIPTS` 数组（当前 73 个）。
+> 脚本总数不写死 —— 唯一真相是 `run-all.mjs` 的 `SCRIPTS` 数组（当前实测 120 个）。
 
 ### 代码风格
 

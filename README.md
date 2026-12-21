@@ -14,7 +14,7 @@
 | 能力 | 通道 | 模型侧操作 |
 |---|---|---|
 | 读 | `systemPrompt.context` 每轮注入结论 | 无需操作 |
-| 写 | 本机 HTTP 接口 `POST /api/dsh-memory/log` | 用 pwsh 发一次请求 |
+| 写 | 工作区脚本 `<cwd>\.dsh-fatfishdream-memory\log.ps1` → 本机 `POST /api/dsh-memory/log` | 一行命令 |
 | 查 | 本机 HTTP 接口 | 用 pwsh 发一次请求 |
 | 情绪 | 插件监听用户消息自动记录 | 无感知 |
 
@@ -61,9 +61,12 @@
 
 **病根不是「怎么擦」，是「标记根本不该出现在正文里」。**
 
-### 现在：HTTP 接口
+### 现在：工作区脚本 `log.ps1`（内部走 HTTP）
 
-模型用 pwsh `POST` 一次，标记不进正文：
+2026-11-18 起，插件在每个工作区生成 `.dsh-fatfishdream-memory\log.ps1`；模型只需执行
+`& .\.dsh-fatfishdream-memory\log.ps1 "一句话结论"`。脚本把 `cwd` / `sessionId` / UTF-8 /
+`Content-Type` / POST 方法固化后，再请求本机 `POST /api/dsh-memory/log`。
+下面是脚本内部调用的 HTTP 形态（脚本不可用时的退化通道），标记不进正文：
 
 ```powershell
 Invoke-RestMethod -Method Post "$env:DSH_WEB_URL/api/dsh-memory/log" `
@@ -170,17 +173,17 @@ dsh plugin --profile <profile> add <clone 路径>/dsh-fatfishdream-memory
 
 ### 写流水
 
-见上文「HTTP 接口」。只接受 `POST`，返回 `{ok, id, scope, bytes, topic, scopeFrom}`。
+见上文「现在：工作区脚本 `log.ps1`（内部走 HTTP）」。只接受 `POST`，返回 `{ok, id, scope, bytes, summary, topic, scopeFrom, streakCleared, turn, turnWrites}`。
 
 | 参数 | 约束 |
 |---|---|
 | `text` | **必填**，为空返回 400 |
-| `topic` | **14 个分类之一**，封闭集合；写错会被拒收置空 |
-| `summary` | ≤35 字；超出会截断并记诊断日志 |
+| `topic` | **14 个分类之一**，封闭集合；非法值返回 400 且不写入 |
+| `summary` | ≤35 字；超出会截断（HTTP 路径静默截断；仅标记通道记 `summary-truncated` 诊断） |
 | `keywords` | 全角竖线 `｜` 分隔；无名词写 `无` |
 | `scope` | 可省，省略时按 `cwd` 解析 |
 | `cwd` | **目录必须真实存在**，否则 400（防止写错路径凭空造出假工作区） |
-| `sessionId` | 建议传。不传则「本轮已写流水」不计入，连续未写提醒会误报 |
+| `sessionId` | 建议传。不传会影响本轮写入计数（`turnLogWrites`）与补记判定；运行时「连续未写」提醒已关闭（`WRITE_FAIL_NUDGE_ENABLED = false`） |
 
 14 个 topic：开发日志 / 技术讨论 / 构建/编译 / 注入/预算 / 插件/装载 / 路径/沙箱 /
 格式/编码 / 文档/行号 / 情绪判据 / 用户画像 / 数据清理 / GUI/界面 / Git / 闲聊
@@ -323,7 +326,7 @@ $env:DSH_BASE = $env:DSH_WEB_URL
 | schema | v6 |
 | 代码规模 | `index.js` **约 1.14 万行** / `client.js` 约 3400 / `db-store.mjs` 约 2100 / `db-schema.mjs` 约 560。⚠️ **不写死精确行数** —— 它每次改代码都会漂，且没人会记得同步（2026-12-15 实测本行原本写 9700/2800/1800/520，实际已是 11438/3403/2129/564，**四个数全偏**）。要精确值：`Get-Content <文件> \| Measure-Object -Line` |
 | HTTP 路由 | 27 条 |
-| 回归测试 | **N 个脚本 + 47 个变异**（锚点须 47/47 匹配，真跑全 KILLED）。⚠️ **脚本数不写死** —— 2026-11-29 是 88，但随时会变（这行曾写「80」，两轮改动后就成了假话），**唯一真相是 `run-all.mjs` 的 `SCRIPTS` 数组**（`node _dbpreview/run-all.mjs` 最后一行会报 `TOTAL=N`，2026-12-18 实测 **118**） |
+| 回归测试 | **N 个脚本 + 47 个变异**（锚点须 47/47 匹配，真跑全 KILLED）。⚠️ **脚本数不写死** —— 2026-11-29 是 88，但随时会变（这行曾写「80」，两轮改动后就成了假话），**唯一真相是 `run-all.mjs` 的 `SCRIPTS` 数组**（`node _dbpreview/run-all.mjs` 最后一行会报 `TOTAL=N`，2026-12-22 实测 **120**） |
 | 每轮注入 | **6~8 KB**（`injectedBytes` 实测 6037~8153，1434 个样本；随记忆数据量浮动，**不是固定值**） |
 | 第三方依赖 | 零（仅 Node 内置模块） |
 | 平台 | Windows 已实测；macOS / POSIX 有平台分支与 31 条回归，**未在真机验证** |

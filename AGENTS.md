@@ -8,16 +8,16 @@ DeepSeek Harness 记忆插件（`dsh-fatfishdream-memory`，显示名「大肥�
 
 | 当你… | 读这个 | 为什么不在本文件 |
 |---|---|---|
-| **要改任何代码** | [`docs/项目地图.md`](docs/项目地图.md) | 函数定位与行号基准，80 KB，每轮加载不值 |
-| **要排障 / 遇到「不报错但行为不对」** | [`docs/踩坑清单.md`](docs/踩坑清单.md)（判据速查，约 9KB）+ [`docs/踩坑详录.md`](docs/踩坑详录.md)（完整案例） | 体量大，拆成「速查 + 案例」两份 |
+| **要改任何代码** | [`docs/项目地图.md`](docs/项目地图.md) | 函数定位与行号基准；体积以实际文件为准，每轮加载不值 |
+| **要排障 / 遇到「不报错但行为不对」** | [`docs/踩坑清单.md`](docs/踩坑清单.md)（判据速查）+ [`docs/踩坑详录.md`](docs/踩坑详录.md)（完整案例） | 体量大，拆成「速查 + 案例」两份 |
 | **要改 `client.js`（客户端 / 擦除器）** | [`docs/维护手册.md`](docs/维护手册.md) §1 | 改动纪律与四代抖动的事故史 |
 | **要改标记正则 / `mem-log`** | [`docs/维护手册.md`](docs/维护手册.md) §2 | 七种写法自检与三类事故 |
 | **要改 schema / 写迁移** | [`docs/维护手册.md`](docs/维护手册.md) §3.1 | 迁移顺序与 HMR 陷阱 |
 | **要判断「这条防线真的存在吗」** | [`docs/审查判据.md`](docs/审查判据.md) | 判据而非清单，28 KB |
-| **不知道某脚本查什么 / 有多少条** | [`docs/TESTING.md`](docs/TESTING.md) | 92 KB，脚本清单以 `run-all.mjs` 为准 |
+| **不知道某脚本查什么 / 有多少条** | [`docs/TESTING.md`](docs/TESTING.md) | 体积以实际文件为准，脚本清单以 `run-all.mjs` 为准 |
 | **要查某个脚本登记没登记 / 想扫一眼每个脚本的一句话说明** | [`docs/TESTING-INDEX.md`](docs/TESTING-INDEX.md) | `scripts-list` 从 `SCRIPTS` 自动生成的索引，生成物别手改；查「查什么/判据」仍走上一行 |
 | **要知道某个坑的来历 / 为什么这么定** | [`docs/DECISIONS.md`](docs/DECISIONS.md) | 历史决策与事故经过 |
-| **要找还有什么没做** | [`docs/TODO.md`](docs/TODO.md) | 待办与已修清单 |
+| **要找还有什么没做** | [`docs/TODO.md`](docs/TODO.md) | 当前待办（做完即删，不留已修表） |
 | **要整理文档 / 判断文档该放哪** | [`docs/项目文档与Agent指令整理规范.md`](docs/项目文档与Agent指令整理规范.md) | 分层预算与执行流程 |
 | **犹豫时** | `Get-ChildItem docs\*.md` + 搜关键词 | 先搜再读，别猜 |
 

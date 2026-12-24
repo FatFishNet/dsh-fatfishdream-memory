@@ -5,12 +5,21 @@
  * 开关在**插件装载时**读一次；拨动开关只写文件，重启 DSH 后才生效 ——
  * 这样运行中的会话不会因为开关切换而改变系统提示前缀。
  *
+ * 现有两个开关：
+ *   - `batchToolCalls`：给系统提示追加「一步内并发调用」提示段；
+ *   - `disableWaitAgent`：给每个 agent 用 `tools.restrict({ deny: ['wait_agent'] })`
+ *     隐藏 wait_agent 工具（不改系统提示、不注册工具）。
+ *
  * 本模块只负责归一化 / 文案 / 读文本结果判定；真正的文件读写
  * （`readCached` / `atomicWrite` / `parseJson`）由 `index.js` 注入。
  */
 
-/** 缺省配置。`batchToolCalls` 默认关闭，缺文件 / 坏 JSON 都回落到这里。 */
-export const DEFAULT_ENHANCEMENTS = Object.freeze({ version: 1, batchToolCalls: false })
+/** 缺省配置。两个开关默认关闭，缺文件 / 坏 JSON 都回落到这里。 */
+export const DEFAULT_ENHANCEMENTS = Object.freeze({
+  version: 1,
+  batchToolCalls: false,
+  disableWaitAgent: false,
+})
 
 /**
  * 注入给模型的提示段（A 版，2026-12-18 用户选定）。
@@ -32,6 +41,7 @@ export function buildBatchSectionText() {
  *
  * - 非对象 / 数组 / null → 默认配置；
  * - `batchToolCalls` 只认布尔 `true`，其余一律 false；
+ * - `disableWaitAgent` 只认布尔 `true`，其余一律 false；
  * - 未知键**保留**（给将来扩展留位，写回时不会把用户/新版本字段抹掉）；
  * - `version` 缺失或非整数时补 1。
  */
@@ -42,12 +52,18 @@ export function normalizeEnhancements(parsed) {
     ...source,
     version: Number.isInteger(source.version) ? source.version : DEFAULT_ENHANCEMENTS.version,
     batchToolCalls: source.batchToolCalls === true,
+    disableWaitAgent: source.disableWaitAgent === true,
   }
 }
 
 /** 配置对象里开关是否为开（只认布尔 true）。 */
 export function isBatchToolCallsEnabled(parsed) {
   return normalizeEnhancements(parsed).batchToolCalls === true
+}
+
+/** 第二个开关：是否隐藏 wait_agent（只认布尔 true）。 */
+export function isDisableWaitAgentEnabled(parsed) {
+  return normalizeEnhancements(parsed).disableWaitAgent === true
 }
 
 /**
@@ -59,7 +75,9 @@ export function isBatchToolCallsEnabled(parsed) {
  *
  * 语义：
  *   - 文件缺失 → 默认关闭，不报错（不自动创建文件）；
- *   - JSON 损坏 → 默认关闭，**不隔离不改名**（它是用户配置不是记忆数据）；
+ *   - JSON 损坏，或内容是 null / 数组 / 数字等非对象 → `corrupt: true`，默认关闭，
+ *     **不隔离不改名**（它是用户配置不是记忆数据；2026-12-24 P2-5：非对象原来标 corrupt:false
+ *     会让 GUI 当成正常「已关闭」展示，用户不知道配置文件被外部写坏过）；
  *   - 读盘抛错 → 默认关闭，`error` 带上原因，由调用方记一次 diag；
  *   - 其余 → 归一化后的配置。
  */
@@ -79,8 +97,18 @@ export function readEnhancementsState(readText, parseJson) {
     return { config: { ...DEFAULT_ENHANCEMENTS }, missing: true, corrupt: false }
   }
   try {
+    const parsed = parseJson(text)
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      const kind = parsed === null ? 'null' : Array.isArray(parsed) ? 'array' : typeof parsed
+      return {
+        config: { ...DEFAULT_ENHANCEMENTS },
+        missing: false,
+        corrupt: true,
+        error: `配置内容必须是 JSON 对象（实际为 ${kind}），已按损坏处理`,
+      }
+    }
     return {
-      config: normalizeEnhancements(parseJson(text)),
+      config: normalizeEnhancements(parsed),
       missing: false,
       corrupt: false,
     }

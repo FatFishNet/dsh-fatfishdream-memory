@@ -111,16 +111,18 @@ dsh plugin --profile <profile> add <clone 路径>/dsh-fatfishdream-memory
 安装成功的判据是日志出现：
 
 ```
-[health-check-verdict] 通过：11 项全部就位
+[health-check-verdict] 通过：13 项全部就位
 ```
 
-十一项为：五个事件监听（`session/event` / `tools/result` / `agent/turn-stopping` /
+十三项为：五个事件监听（`session/event` / `tools/result` / `agent/turn-stopping` /
 `agent/created` / `agent/pre-step`）、注入层、`/memory` 命令、HTTP 路由、
-库可读、根目录可读、根目录可写。
+库可读、根目录可读、根目录可写、两个增强检查
+（`enhancement:batchToolCalls` / `enhancement:disableWaitAgent`）；
+无 `memory.db` 的文件回退模式下为 12 项（不含库可读）。
 任一缺失会在日志里列出失败项 —— 这是排查「DSH 升级后插件静默失效」的第一现场。
 
 > ⚠️ **判据是「全部就位」这个措辞，不是那个数字** —— 项数会随后续版本增减。
-> 拿项数当判据，会在某次版本变化后被自己误导（文档里曾长期写 10 项，实际已是 11 项）。
+> 拿项数当判据，会在某次版本变化后被自己误导（文档里曾长期写 10 项，实际一度已是 11 项，现为 13 项）。
 
 ---
 
@@ -138,7 +140,7 @@ dsh plugin --profile <profile> add <clone 路径>/dsh-fatfishdream-memory
 | 工作区清理 | **彻底删除某个工作区的全部记忆**（不可逆，默认关闭） |
 | 收尾语 | 每轮固定结尾语句 |
 | 存储设置 | 记忆根目录迁移、库体积构成 |
-| 增强功能 | 页内第一组「工具并发调用」提示段（默认关闭，重启后生效）；后续增强项往下排 |
+| 增强功能 | 两组，均默认关闭、重启 DSH 后生效：①「工具并发调用」提示段（`batchToolCalls`）；②「禁止等待子代理（wait_agent）」（`disableWaitAgent`，从工具表隐藏 wait_agent，不注册工具、不改系统提示）；后续增强项往下排 |
 
 ---
 
@@ -322,17 +324,35 @@ $env:DSH_BASE = $env:DSH_WEB_URL
 
 | 项 | 值 |
 |---|---|
-| 包版本 | `1.4.6`（MIT） |
+| 包版本 | `1.4.7`（MIT） |
 | schema | v6 |
-| 代码规模 | `index.js` **约 1.14 万行** / `client.js` 约 3400 / `db-store.mjs` 约 2100 / `db-schema.mjs` 约 560。⚠️ **不写死精确行数** —— 它每次改代码都会漂，且没人会记得同步（2026-12-15 实测本行原本写 9700/2800/1800/520，实际已是 11438/3403/2129/564，**四个数全偏**）。要精确值：`Get-Content <文件> \| Measure-Object -Line` |
+| 代码规模 | `index.js` **约 1.19 万行** / `client.js` 约 3620 / `db-store.mjs` 约 2130 / `db-schema.mjs` 约 560。⚠️ **不写死精确行数** —— 它每次改代码都会漂，且没人会记得同步（2026-12-15 实测本行原本写 9700/2800/1800/520，实际已是 11438/3403/2129/564，**四个数全偏**）。要精确值：`(Get-Content <文件>).Count` |
 | HTTP 路由 | 27 条 |
-| 回归测试 | **N 个脚本 + 47 个变异**（锚点须 47/47 匹配，真跑全 KILLED）。⚠️ **脚本数不写死** —— 2026-11-29 是 88，但随时会变（这行曾写「80」，两轮改动后就成了假话），**唯一真相是 `run-all.mjs` 的 `SCRIPTS` 数组**（`node _dbpreview/run-all.mjs` 最后一行会报 `TOTAL=N`，2026-12-22 实测 **120**） |
+| 回归测试 | **N 个脚本 + 47 个变异**（锚点须 47/47 匹配，真跑全 KILLED）。⚠️ **脚本数不写死** —— 2026-11-29 是 88，但随时会变（这行曾写「80」，两轮改动后就成了假话），**唯一真相是 `run-all.mjs` 的 `SCRIPTS` 数组**（`node _dbpreview/run-all.mjs` 最后一行会报 `TOTAL=N`，2026-12-24 实测 **125**） |
 | 每轮注入 | **6~8 KB**（`injectedBytes` 实测 6037~8153，1434 个样本；随记忆数据量浮动，**不是固定值**） |
 | 第三方依赖 | 零（仅 Node 内置模块） |
 | 平台 | Windows 已实测；macOS / POSIX 有平台分支与 31 条回归，**未在真机验证** |
-| 宿主兼容 | **DSH 0.3.0-rc.4 已实测**；`engines.dsh` 要求 `>=0.3.0-rc.0`（**DSH 0.2.2 及更早会被拒绝安装**）。**只适配 DSH 0.3.0 及以上**；1.4.5 是最后一版「代码同时兼容两代宿主」的版本，之后不再保留旧宿主兼容代码 |
-| 健康自检 | 启动后核验 11 项挂载点（5 个事件 + 注入 + 命令 + 路由 + 库 + 根目录）。⚠️ 项数随后续版本增减，**判据是「全部就位」这个措辞，不是那个数字** |
+| 宿主兼容 | **DSH 0.3.0-rc.5 已实测**；`engines.dsh` 要求 `>=0.3.0-rc.0`（**DSH 0.2.2 及更早会被拒绝安装**）。**只适配 DSH 0.3.0 及以上**；1.4.5 是最后一版「代码同时兼容两代宿主」的版本，之后不再保留旧宿主兼容代码 |
+| 健康自检 | 启动后核验 13 项挂载点（5 个事件 + 注入 + 命令 + 路由 + 库 + 根目录可读 + 根目录可写 + 两个增强检查 `enhancement:batchToolCalls` / `enhancement:disableWaitAgent`；无 `memory.db` 的文件回退模式为 12 项，不含库可读）；`registrationErrors` 在 `/state` 的 health 里可见。⚠️ 项数随后续版本增减，**判据是「全部就位」这个措辞，不是那个数字** |
 | 覆盖度 | 顶层函数 **129/219 被回归真正执行**（另有 61 个只被按名定位、29 个零覆盖 —— `meta-audit-coverage.mjs` 现算，2026-12-18 实测）。⚠️ 这个数**每次加删函数都会变**，以脚本现算为准 |
+
+### 相对 1.4.6 的变更（1.4.7，2026-12-24）
+
+> **本版新增增强功能第二组「禁止等待子代理（wait_agent）」，并修复并发写入、改名状态同步、文件缓存与空查询等一批静默缺陷。**
+> **schema 仍是 v6，无迁移，升级无需任何操作。** 新增 1 组增强功能（默认关闭、重启后生效）；无新增路由（仍 27 条）。
+
+| 类别 | 内容 |
+|---|---|
+| **新增：增强功能②「禁止等待子代理（wait_agent）」** | 第 9 页签新增第二组，开关 `disableWaitAgent` 默认关闭，配置存 `<记忆根>/enhancements.json`，**保存后重启 DSH 才生效**。开启后新会话、恢复会话与子代理都不再向模型提供 `wait_agent`（用 DSH 原生 `tools.restrict({ deny: ['wait_agent'] })` 从工具表隐藏；**不注册工具、不改系统提示**）；只影响 `wait_agent`，`send_message` / `list_agents` / `interrupt_agent` 与后台任务 `job_output` 不受影响 |
+| **新增：接口与健康项** | `GET /enhancements` 增加 `disableWaitAgent` 组（`enabled` / `effective` / `restartRequired` / `error` / `agentsRestricted` / `agentsScopeReady`）；`POST` 接受 `{batchToolCalls?, disableWaitAgent?}`（`{enabled}` 仍是 `batchToolCalls` 旧别名）；健康自检 **11 → 13 项**，`/state` health 增加 `registrationErrors` |
+| **增强功能：状态与失败语义** | `disableWaitAgent.effective` 初值 `false`，agents 服务注入就绪且零失败才 `true`，失败 sticky 到重启；`batchToolCalls.restartRequired` 改为「保存值 ≠ 装载值」；清理改用 `agent.ctx.effect`；迁移前等待在途增强写、窗口内 POST 409；读盘错误不覆盖配置；GUI `sectionError` 改从响应顶层读取，并新增「仍有 N 个 agent 保持限制至重启」「尚未确认生效」中间态 |
+| **加固：`/enhancements` POST** | 输入错误按内部 `code` 映射：非 JSON / 非对象 400、超 8MB 413（响应体为 `{ok:false,error}`）；`null` / 数组等非对象 `enhancements.json` 标 `corrupt:true`，POST 干净配置可覆盖修复 |
+| **修复：并发请求被误拒** | `serialize` 串行队列改用 `AsyncLocalStorage` 区分「同执行链重入」（立即报 `SERIALIZE_REENTRY`，防永久死锁）与「合法并发」（正常排队）；重入日志的 `at` 改取调用方栈帧 |
+| **修复：改名「假成功」** | `/scope/rename` 在库已改名但 `state.json` 同步失败时，原来只 warn 并返回 200；现在返回 HTTP 500 `partial:true`（`renamed` / `stateSynced:null` / `stateSyncError`），GUI 红字报错并刷新真实列表 |
+| **修复：写盘后读到旧缓存** | `atomicWrite` 写完即清 `syncCache`（`state.json` / `policy.md` / `enhancements.json`），同 size 同 mtime 的陈旧缓存条目不再生效 |
+| **修复：空查询退化成全量** | `/entries`（须带 `table`）与 `/archive` 的 `q` 为空白或含 `\0` 时，由「匹配器为空就返回全量列表」改为「返回空结果」（不传 `q` 仍不筛选） |
+| **修复：迁移 / 删除并发互斥** | `/root/move` 增加迁移中 409 `ROOT_MOVE_IN_PROGRESS`；`/root/move` 与 `/scope/delete` 的忙标志改为只有认领者在 `finally` 复位，409/400 早退请求不再误清别人持有的锁 |
+| **回归** | 脚本 118 → **125**（12-22 补入 2 个增强功能回归脚本 + 本轮新增 5 个），`run-all` **TOTAL=125 FAIL=0**；47 个变异锚点全匹配 |
 
 ### 相对 1.4.5 的变更（1.4.6，2026-12-18）
 
@@ -423,7 +443,7 @@ $env:DSH_BASE = $env:DSH_WEB_URL
 | **修复：迁移窗口丢数据（待办 B）** | `/root/move` 里 `migrateRoot`（定格快照）与 `rebindDbStore`（切库）之间有一段窗口，期间 `dbStore` 仍闭着旧库，写只落旧库；新库是旧快照 → 那几条**不在新库**，且**不报错**。`archive` 原文层**不可再生**。修法：窗口内**写穿旧库 + 记重放账**，切库后逐条补进新库。崩溃也不会丢（已在旧库）。守住的是 `selfcheck-migrate-window.mjs`（42 条，含真并发段与反向验证） |
 | **修复：HTTP 路由无访问校验** | `webServer.register` 挂上去的路由**默认不过** Connection 的来源校验 —— 任何网页都能 `fetch` 本机接口读写整个记忆库（实测伪造 Origin 返回 200）。修法：在**注册点**包一层来源校验（Host 必须回环 / 拒 `cross-site` / 拒跨源 Origin），22 条路由一条不漏。守住的是 `selfcheck-route-guard.mjs`（39 条，含反向验证） |
 | **没有照市场建议接 `connection.admit`** | `admit` 要求 Cookie，而模型写流水用的是**无 Cookie** 的 `Invoke-RestMethod` —— 接上的当天写流水全变 401（硬约束 15：数据丢失）。所以只做「来源校验」那一半 |
-| **文档** | `docs-dsh-api/` 更新上游官方文档 9 份，新增 `web-server` / `api-gateway` / `web`；该目录 README 改为**判据文档**（查接口名以 `cordis_inspect_query` 与 asar 为准，查语义才用文档） |
+| **文档** | `docs-dsh-api/` 更新上游官方文档 9 份，新增 `web-server` / `api-gateway` / `web`；该目录 README 改为**判据文档**（查接口名以 `cordis_inspect` 与 asar 为准，查语义才用文档） |
 
 > ⚠️ 第一条防线的边界：挡住的是**浏览器里的网页**（`Origin` / `Sec-Fetch-Site` 浏览器强制加，脚本改不了）；
 > **挡不住**本机其他程序直连（curl 本就不带 Origin）—— 那已越过信任边界，要防得靠凭据，而凭据会打断写流水。
@@ -458,7 +478,7 @@ $env:DSH_BASE = $env:DSH_WEB_URL
 | **修复：文档 12 处过期事实** | `README` 代码规模四个数全偏 / 脚本数 80→88 / `AGENTS.md` 86→88 / 地图 112→111 / doc-links 82→86 / `TOTAL=84`→88 / 审查判据 4 处写死 86。**改法不是刷新数字，是改成「以 `SCRIPTS` 为准」** |
 
 > **仍有 1 项未解决**：**B**（迁移窗口内写进旧库）。已列入 `docs/TODO.md`，未开工。
-> 另有 2 项**结案不修**（K 跨进程 `state.json` / F `policy.md.pre-sync` 只写不读），理由写在 TODO 里，不是忘了。
+> 另有 2 项**结案不修**（K 跨进程 `state.json` / F `policy.md.pre-sync` 只写不读），理由写在 TODO 里，不是忘了。（按仓库约定，已结案条目已从 `docs/TODO.md` 删除；结案记录见 CHANGELOG 1.4.2 一节：K 默认单开、F 不做恢复入口、备份可再生。）
 
 ### 相对 1.0.1 的变更（1.1.0 ~ 1.4.0）
 

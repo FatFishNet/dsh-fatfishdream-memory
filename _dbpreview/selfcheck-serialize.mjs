@@ -333,6 +333,145 @@ try {
       '只赋值不读取 = 又一个 dbCopied（待办 W 的形态）',
     )
   }
+
+  // ============================================================
+  console.log('\n=== 9. ★ 锁被占用时的独立并发必须排队，不能误判重入（2026-12-24 P1-1）===\n')
+  //
+  // 原 bug：用全局布尔 inSerialize 表示「有任务在跑」，于是任务 1 还在 await 时，
+  // 任何别的调用方（另一个会话的 registerProject、另一个 HTTP 请求）进来都会被
+  // SERIALIZE_REENTRY 拒掉。生产日志 state-serialize-reentry-BLOCKED 多次出现。
+  // 旧第 2/4 段全在同一个同步 tick 发起，永远测不到「执行期间新进来」。
+
+  /** 在指定 store 上跑 9a/9b/9c 的核心场景，返回失败明细数组（供正常测试与副本注入共用）。 */
+  async function runConcurrencyUnderLockCases(s, rootDir, tag) {
+    const errors = []
+    let reentryHits = 0
+    // 用独立回调计数（不影响外部 store）
+    void reentryHits
+
+    // 9a：任务 1 持锁期间，外部再提交任务 2 → 任务 2 必须排队执行成功
+    {
+      const order = []
+      let releaseGate
+      const gate = new Promise((r) => { releaseGate = r })
+      let started
+      const startedP = new Promise((r) => { started = r })
+      const t1 = s.serialize(async () => {
+        order.push('t1-start')
+        started()
+        await gate
+        order.push('t1-end')
+      })
+      await startedP
+      let secondErr = null
+      let secondRan = false
+      const t2 = s.serialize(async () => { secondRan = true; order.push('t2') })
+        .catch((e) => { secondErr = e })
+      // 给旧实现一个「立刻 reject」的机会，避免未 reject 的 Promise 被提前误判
+      await new Promise((r) => setTimeout(r, 40))
+      if (secondErr) errors.push(`9a 锁忙时独立调用被拒：${secondErr.code || secondErr.message}`)
+      releaseGate()
+      await Promise.all([t1, t2])
+      if (!secondRan || order.join(',') !== 't1-start,t1-end,t2') {
+        errors.push(`9a 任务 2 未在任务 1 之后执行（ran=${secondRan}, order=${order.join('→')}）`)
+      }
+    }
+
+    // 9b：持锁期间并发 6 个 registerProject → 6 个全部进 state.projects
+    {
+      let releaseGate
+      const gate = new Promise((r) => { releaseGate = r })
+      let started
+      const startedP = new Promise((r) => { started = r })
+      const holder = s.serialize(async () => { started(); await gate })
+      await startedP
+      const dirs = []
+      for (let i = 0; i < 6; i++) {
+        const d = path.join(rootDir, `${tag}-held-proj-${i}`)
+        fs.mkdirSync(d, { recursive: true })
+        dirs.push(d)
+      }
+      // ⚠️ 不能在这里直接 await Promise.all：持锁任务正卡在 gate 上，
+      // 排队中的 registerProject 只有等 gate 放开才会执行。先等它们入队（40ms），
+      // 再释放 gate，最后一起收结果。
+      let settledDone = false
+      const settledP = Promise.all(dirs.map((d) => s.registerProject(d).then(() => 'ok', (e) => `err:${e.code || e.message}`)))
+        .then((arr) => { settledDone = true; return arr })
+      await new Promise((r) => setTimeout(r, 40))
+      const queuedWhileLocked = settledDone === false
+      releaseGate()
+      await holder
+      const settled = await settledP
+      const st = await s.readState()
+      const keys = Object.keys(st.projects ?? {}).filter((k) => k.startsWith(`${tag}-held-proj-`))
+      if (!queuedWhileLocked || !settled.every((x) => x === 'ok') || keys.length !== 6) {
+        errors.push(`9b 持锁期间 6 个 registerProject 未排队后全部成功：queued=${queuedWhileLocked} settled=${settled.join(',')} 入库=${keys.length}/6`)
+      }
+    }
+
+    // 9c：任务里遗留的未 await 定时器，在任务结束后调 serialize 不能被误判为当前任务重入
+    {
+      let lateResult = null
+      const lateP = new Promise((resolve) => {
+        setTimeout(() => {
+          s.serialize(async () => { lateResult = 'ran' }).then(
+            () => resolve('ok'),
+            (e) => resolve(`err:${e.code || e.message}`),
+          )
+        }, 30)
+      })
+      await s.serialize(async () => {
+        // 这里刻意**不 await** 定时器：模拟 fire-and-forget 的后续写入
+      })
+      const res = await Promise.race([
+        lateP,
+        new Promise((r) => setTimeout(() => r('timeout'), 1500)),
+      ])
+      if (res !== 'ok' || lateResult !== 'ran') {
+        errors.push(`9c 任务结束后遗留定时器调用 serialize 失败：${res} lateResult=${lateResult}`)
+      }
+    }
+    return errors
+  }
+
+  {
+    // 独立 store 带 onSerializeReentry 计数，验证合法并发完全没触发重入回调
+    const reentryLog = []
+    const sConc = createStore({ root: path.join(tmpRoot, 'conc-sub'), onSerializeReentry: (info) => reentryLog.push(info) })
+    await sConc.ensureLayout()
+    const errs = await runConcurrencyUnderLockCases(sConc, path.join(tmpRoot, 'conc-sub'), 'conc')
+    for (const e of errs) check(`9 · ${e.slice(0, 3)}`, false, e)
+    check('9a/9b/9c 锁忙时合法并发全部排队成功、定时器后续写不误判', errs.length === 0, errs.join(' | '))
+    check('9 合法并发期间 onSerializeReentry 一次都没触发', reentryLog.length === 0, `触发 ${reentryLog.length} 次`)
+  }
+
+  // ============================================================
+  console.log('\n=== 10. 自证：把 P1-1 改回「锁忙即拒」后 9a/9b 必须变红（副本注入，不碰仓库文件）===\n')
+  {
+    const fsMod = await import('node:fs')
+    const pkgSrc = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', 'dsh-fatfishdream-memory')
+    const pkgDst = path.join(tmpRoot, 'mutant-pkg')
+    fsMod.mkdirSync(pkgDst, { recursive: true })
+    for (const f of fsMod.readdirSync(pkgSrc)) {
+      if (/\.(mjs|js)$/.test(f)) fsMod.copyFileSync(path.join(pkgSrc, f), path.join(pkgDst, f))
+    }
+    const mutIndexPath = path.join(pkgDst, 'index.js')
+    const srcText = fsMod.readFileSync(mutIndexPath, 'utf8')
+    const from = 'if (currentOwner !== null && serializeAls.getStore() === currentOwner) {'
+    const count = srcText.split(from).length - 1
+    check('10 · 重入判据锚点唯一', count === 1, `匹配 ${count} 处`)
+    if (count === 1) {
+      fsMod.writeFileSync(mutIndexPath, srcText.replace(from, 'if (currentOwner !== null) {'), 'utf8')
+      const { pathToFileURL } = await import('node:url')
+      const { createStore: createMutStore } = await import(pathToFileURL(mutIndexPath).href)
+      const mRoot = path.join(tmpRoot, 'mutant-root')
+      const mStore = createMutStore({ root: mRoot })
+      await mStore.ensureLayout()
+      const mutErrs = await runConcurrencyUnderLockCases(mStore, mRoot, 'mut')
+      check('10 · 变异（锁忙即拒）下并发用例变红（检出回归能力）', mutErrs.length > 0, '变异体竟然通过了全部并发用例')
+      check('10 · 变异下 9a 与 9b 同时变红', mutErrs.some((s) => s.startsWith('9a')) && mutErrs.some((s) => s.startsWith('9b')), mutErrs.join(' | '))
+    }
+  }
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
 }

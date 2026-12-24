@@ -1704,6 +1704,7 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     if (tsTo) { where.push('ts IS NOT NULL AND ts <= ?'); params.push(normalizeTo(tsTo)) }
     if (q) {
       const mq = buildMatchQuery(q)
+      if (!mq) return { rows: [], total: 0 } // 2026-12-24 P1-4：q 非空但清洗后无词（纯空白/NUL）→ buildMatchQuery 返回 null，按契约应返回 0 条，不能漏掉 MATCH 条件退化成全表
       if (mq) {
         where.push(`id IN (SELECT rowid FROM ${table}_fts WHERE ${table}_fts MATCH ?)`)
         params.push(mq)
@@ -2087,6 +2088,7 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     if (tsTo) { where.push('ts <= ?'); params.push(normalizeTo(tsTo)) }
     if (q) {
       const mq = buildMatchQuery(q)
+      if (!mq) return { rows: [], total: 0 } // 2026-12-24 P1-4：q 非空但清洗后无词（纯空白/NUL）→ buildMatchQuery 返回 null，按契约应返回 0 条，不能漏掉 MATCH 条件退化成全表
       if (mq) {
         where.push(`id IN (SELECT rowid FROM archive_fts WHERE archive_fts MATCH ?)`)
         params.push(mq)

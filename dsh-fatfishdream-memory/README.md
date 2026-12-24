@@ -6,12 +6,12 @@
 
 只依赖 DSH 客户端内置的 Node.js 原生 SQLite 模块，**零第三方运行时依赖**。
 
-> 版本 `1.4.6` · MIT 许可 · [npm](https://www.npmjs.com/package/dsh-fatfishdream-memory)
+> 版本 `1.4.7` · MIT 许可 · [npm](https://www.npmjs.com/package/dsh-fatfishdream-memory)
 >
 > **兼容性**：`engines.dsh` 要求 **`>=0.3.0-rc.0`** —— **DSH `0.2.2` 及更早会被拒绝安装**。
-> **只适配 DSH 0.3.0 及以上**（当前测试机 `0.3.0-rc.4`）；1.4.5 是最后一版「代码同时兼容两代宿主」的版本，
+> **只适配 DSH 0.3.0 及以上**（当前测试机 `0.3.0-rc.5`）；1.4.5 是最后一版「代码同时兼容两代宿主」的版本，
 > 但其安装声明 `engines.dsh >=0.3.0-rc.0` 已拒绝 DSH 0.2.2 及更早版本，其后的代码也不再保留旧宿主兼容分支。
-> 仍停留在 0.2.2 的用户请固定使用 `1.4.4`。
+> 仍停留在 0.2.2 的用户请固定使用 `1.4.5`。
 
 --------------------------
 
@@ -29,7 +29,7 @@ dsh plugin --profile <profile> add dsh-fatfishdream-memory
 装成功的判据是日志里出现：
 
 ```
-[health-check-verdict] 通过：11 项全部就位
+[health-check-verdict] 通过：13 项全部就位
 ```
 
 然后侧边栏会出现「大肥鱼的梦」入口。
@@ -58,7 +58,7 @@ dsh plugin --profile <profile> add dsh-fatfishdream-memory
 | 查 | 本机 HTTP 接口 | 用 pwsh 发一次请求 |
 | 情绪 | 监听用户消息自动记录 | 无感知 |
 
-一句话：**用工具调用的能力，换「不因自己导致会话不可用」。**
+一句话：**放弃工具调用能力，换取「不因自己导致会话不可用」。**
 
 ---
 
@@ -281,18 +281,47 @@ $env:DSH_WEB_URL/api/dsh-memory/archive?scope=<项目名>&q=<关键词>&limit=50
 | 工作区清理 | **彻底删除某个工作区的全部记忆**（不可逆，默认关闭，见下） |
 | 收尾语 | 每轮固定结尾语句 |
 | 存储设置 | 根目录迁移、库体积构成 |
-| 增强功能 | 页内第一组「工具并发调用」提示段（默认关闭，重启后生效）；后续增强项往下排 |
+| 增强功能 | 两组（均默认关闭、重启后生效）：「工具并发调用」提示段与「禁止等待子代理（wait_agent）」（从工具表隐藏 wait_agent）；后续增强项往下排 |
 
 ### 增强功能（默认关闭）
 
-第 9 个页签「增强功能」目前只有一组「工具并发调用」（总开关 `batchToolCalls`），配置存
-`<记忆根>/enhancements.json`。开启后会在系统提示里加一段「一步内并发互不依赖的调用」
+第 9 个页签「增强功能」目前有两组，配置存 `<记忆根>/enhancements.json`。
+
+**① 工具并发调用**（总开关 `batchToolCalls`）：开启后会在系统提示里加一段「一步内并发互不依赖的调用」
 提示：互不依赖的只读调用尽量同一步发 3–5 个，多条独立 shell 合并成一次
 （要拿两条结果用 `;` 或分开调用，只有后一条依赖前一条成功时才用 `&&`）；
 有依赖、同文件 edit、read→edit、破坏性操作照旧单步。
 **不写对话、不注册工具**；关闭时零注入。
 
-**改动保存后需重启 DSH 才生效** —— 这样运行中的会话提示前缀不会因拨动开关而改变。
+**② 禁止等待子代理（wait_agent）**（开关 `disableWaitAgent`）：开启后新会话、恢复会话与子代理
+都不再向模型提供 `wait_agent` —— 用 DSH 原生 `tools.restrict({ deny: ['wait_agent'] })` 把它从
+工具表隐藏，**不注册新工具、不改系统提示**。只影响 `wait_agent`；`send_message` /
+`list_agents` / `interrupt_agent` 与后台任务 `job_output` 不受影响。
+
+**改动保存后需重启 DSH 才生效** —— 这样运行中的会话提示前缀不会因拨动开关而改变
+（`disableWaitAgent` 同样只在插件装载时读一次配置）。
+
+**状态与失败语义（2026-12-24）**：两个开关的失败（提示段注册抛错 / `restrict` 抛错）是进程级的，
+一旦失败会保持到重启，不会被后续成功清掉；界面只在保存值为「开启」时显示错误。
+`disableWaitAgent` 的 `effective` 初值为 `false`，只有宿主 `agents` 服务注入就绪且挂载零失败后才为 `true`
+（接口另返回 `agentsScopeReady` 字段；`agents` 服务未就绪时 `effective=false` 且健康自检报失败）。
+`restrict` 部分失败后若关掉开关，界面会如实提示「仍有 N 个 agent 保持限制至重启」，不再误称已关闭。
+配置容错：坏 JSON、或合法 JSON 但不是对象（`null` / 数组 / 数字）都标 `corrupt: true`、默认关闭，
+重新勾选可写入干净配置覆盖；只有真正的读盘 I/O 错误（如文件路径被目录占用）拒绝覆盖并返回 500。
+`POST /enhancements` 请求体错误：坏 JSON / 非对象 → `400`，超过 8MB → `413`（不再报 500）。
+`/root/move` 迁移互斥：已有迁移窗口或正在迁移时并发调用返回 `409`（`code: "ROOT_MOVE_IN_PROGRESS"`），
+避免重复开窗清空待重放队列。健康自检共 13 项，其中
+`enhancement:batchToolCalls` / `enhancement:disableWaitAgent` 会在对应开关开启但未生效时报告异常。
+
+**已知限制（与外部 / 宿主交互，2026-12-24）**：
+- Agent Teams 模式：DSH 0.3.0-rc.5 的 `team:policy` 提示仍提到 `wait_agent`；启用 Team 模式后
+  模型可能看到过时指引（`wait_agent` 已被隐藏），默认不启用 Team 时无影响。
+- workbuddy 路由：`tool-removal` 的 developer 提示可能不会送达模型（适配器不渲染 `toolsRemoved`）；
+  工具表仍会正确更新，模型可能多尝试一次 `wait_agent`。
+- 如果 profile / preset 注册了 `complete: true` 的系统提示段或同名 `fatfish:batch-tool-calls`，
+  `batchToolCalls` 段可能被静默替换而 `effective` 仍为 true；当前 profile 没有这种段。
+- profile 里残留的旧 `dsh-batch-tool-calls` 未加载；若将来启用，它会注册同 order（9500）、不同名的
+  `batch-tool-calls:policy` 段，与 `batchToolCalls` 段重叠。`dsh-native-collab-ui` 当前为禁用状态且未安装。
 
 ### 工作区清理（默认关闭）
 
@@ -352,6 +381,26 @@ $env:DSH_WEB_URL/api/dsh-memory/archive?scope=<项目名>&q=<关键词>&limit=50
 > 修正误判靠扩充词典，不退回按阈值丢弃。
 
 ---
+
+## 1.4.7 更新了什么（2026-12-24）
+
+> **新增增强功能第二组「禁止等待子代理（wait_agent）」，并修复并发写入、改名状态同步、文件缓存与空查询等一批静默缺陷。**
+> **schema 仍是 v6，没有迁移，你升级不需要做任何操作** —— 装上新版照常用即可。
+
+| 类别 | 内容 |
+|---|---|
+| **新增：增强功能②「禁止等待子代理（wait_agent）」** | 第 9 页签「增强功能」新增第二组，开关 `disableWaitAgent` 默认关闭，配置存 `<记忆根>/enhancements.json`，**保存后重启 DSH 才生效**。开启后新会话、恢复会话与子代理都不再向模型提供 `wait_agent`（用 DSH 原生 `tools.restrict({ deny: ['wait_agent'] })` 从工具表隐藏，**不注册新工具、不改系统提示**）；只影响 `wait_agent`，`send_message` / `list_agents` / `interrupt_agent` 与后台任务 `job_output` 不受影响 |
+| **新增：接口与健康项** | `GET /enhancements` 增加 `disableWaitAgent` 组（`enabled` / `effective` / `restartRequired` / `error` / `agentsRestricted` / `agentsScopeReady`）；`POST` 接受 `{batchToolCalls, disableWaitAgent}`（`{enabled}` 仍是 `batchToolCalls` 旧别名）；健康自检 **11 → 13 项**，`/state` health 增加 `registrationErrors` |
+| **增强功能：状态与失败语义** | `disableWaitAgent.effective` 初值 `false`，agents 服务就绪且零失败才 `true`，失败 sticky 到重启；`batchToolCalls.restartRequired` 改为「保存值 ≠ 装载值」；清理改用 `agent.ctx.effect`；迁移前等待在途增强写、窗口内 POST 409；读盘错误不覆盖配置；GUI `sectionError` 改从响应顶层读取，并新增「仍有 N 个 agent 保持限制至重启」「尚未确认生效」中间态提示 |
+| **修复：并发请求被误拒** | `serialize` 串行队列改用 `AsyncLocalStorage` 区分「同执行链重入」（立即报 `SERIALIZE_REENTRY`，防永久死锁）与「合法并发」（正常排队） |
+| **修复：改名「假成功」** | `/scope/rename` 在库已改名但 `state.json` 同步失败时，原来返回 200；现在返回 HTTP 500 `partial:true`，GUI 红字报错并刷新真实列表 |
+| **修复：写盘后读到旧缓存** | `atomicWrite` 写完 `state.json` / `policy.md` / `enhancements.json` 后即清缓存索引，同 size 同 mtime 的陈旧缓存不再生效 |
+| **修复：空查询退化成全量** | `/entries`（须带 `table`）与 `/archive` 的 `q` 为空白或含 `\0` 时，由「匹配器为空就返回全量列表」改为「返回空结果」（不传 `q` 仍不筛选） |
+| **修复：迁移 / 删除并发互斥** | `/root/move` 增加迁移中 409 `ROOT_MOVE_IN_PROGRESS`；忙标志改为只有认领者在 `finally` 复位，409/400 早退请求不再误清别人持有的锁 |
+| **加固：`/enhancements` POST** | 输入错误按内部 `code` 映射：非 JSON / 非对象 400、超 8MB 413（响应体为 `{ok:false,error}`）；`null` / 数组等非对象 `enhancements.json` 标 `corrupt:true`，POST 干净配置可覆盖修复 |
+| **回归** | 测试脚本 118 → **125**，全量回归 `TOTAL=125 FAIL=0`；47 个变异锚点全匹配 |
+
+> 完整记录见 [CHANGELOG](https://github.com/FatFishNet/dsh-fatfishdream-memory/blob/master/CHANGELOG.md) 1.4.7 一节。
 
 ## 1.4.6 更新了什么（2026-12-18）
 
@@ -522,7 +571,9 @@ NTFS 的 ACL 认的是**用户身份，不是程序身份**。所以：
 （**注意：CHANGELOG 不在 npm 包里**，只能用这个外部链接）。
 
 > **1.4.2 起，「迁移窗口内写进旧库」（待办 B）已修复**，不再是已知问题。
-> 另有 2 项经评估**结案不修**，理由在仓库的 `docs/TODO.md`。
+> 另有 2 项经评估**结案不修**（K 跨进程 `state.json`：默认单开；F `policy.md.pre-sync` 只写不读：不做恢复入口、备份可再生），
+> 结案记录见仓库 [CHANGELOG](https://github.com/FatFishNet/dsh-fatfishdream-memory/blob/master/CHANGELOG.md) 1.4.2 一节；
+> 本仓库约定 TODO 完成后即删，已结案条目不再保留在 `docs/TODO.md`。
 
 ---
 

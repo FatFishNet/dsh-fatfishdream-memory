@@ -1233,20 +1233,24 @@ window.__ModuleLoader__.load({
         }
       }
 
-      /** 保存增强功能开关（重启后生效；这里只写 enhancements.json）。 */
-      const toggleEnhance = async (enabled) => {
+      /** 保存增强功能开关（field 为 batchToolCalls / disableWaitAgent；重启后生效；这里只写 enhancements.json）。 */
+      const toggleEnhance = async (field, enabled) => {
         setEnhanceBusy(true)
         try {
-          const r = await post(API_ENHANCEMENTS, { enabled })
+          const r = await post(API_ENHANCEMENTS, { [field]: enabled })
           if (r.ok) {
             setEnhanceData(r)
             setEnhanceDisabled(false)
             setEnhanceError('')
+            const restartRequired =
+              field === 'batchToolCalls'
+                ? r.batchToolCalls?.restartRequired
+                : field === 'disableWaitAgent'
+                  ? r.disableWaitAgent?.restartRequired
+                  : false
             setMessage({
               kind: 'ok',
-              text: r.batchToolCalls?.restartRequired
-                ? '已保存，重启 DSH 后生效'
-                : '已保存',
+              text: restartRequired ? '已保存，重启 DSH 后生效' : '已保存',
             })
           } else {
             setMessage({ kind: 'err', text: r.error ?? '保存失败' })
@@ -1347,6 +1351,24 @@ window.__ModuleLoader__.load({
             setWsFrom('')
             setWsTo('')
             setWsPreview(null)
+          } else if (r.partial === true) {
+            // 2026-12-24 修（P1-2）：数据库已改名、但 state.json 同步失败（HTTP 500 partial）。
+            // 既不展示成功卡片，也不能留在旧列表误导用户：刷新真实数据，并红字说明库已改名。
+            setWsResult(null)
+            setWsPreview(null)
+            setMessage({
+              kind: 'err',
+              text: r.error ?? `数据库已改名为「${wsTo.trim()}」，但 state.json 映射未同步`,
+            })
+            void load()
+            void loadInfo()
+            try {
+              const lr = await fetch(API_SCOPE_LIST)
+              const lp = await lr.json()
+              if (lp.ok) setWsScopes(lp.scopes ?? [])
+            } catch {}
+            setWsFrom('')
+            setWsTo('')
           } else {
             setMessage({ kind: 'err', text: r.error ?? '迁移失败' })
           }
@@ -1482,7 +1504,7 @@ window.__ModuleLoader__.load({
         const effective = info?.effective === true
         const restartRequired = info?.restartRequired === true
         const corrupt = enhanceData?.corrupt === true
-        const sectionError = info?.sectionError
+        const sectionError = enhanceData?.sectionError
         const tokens = Number(info?.textTokensEst) || 0
         const rows = [
           h('div', { key: 'title', style: S.title }, '工具并发调用'),
@@ -1514,7 +1536,7 @@ window.__ModuleLoader__.load({
               type: 'checkbox',
               checked: enabled,
               disabled: enhanceBusy || enhanceData === null,
-              onChange: (e) => void toggleEnhance(e.target.checked),
+              onChange: (e) => void toggleEnhance('batchToolCalls', e.target.checked),
             }),
             '一步内并发互不依赖的工具调用',
           ),
@@ -1525,7 +1547,7 @@ window.__ModuleLoader__.load({
               ? '加载中…'
               : corrupt
                 ? `配置文件损坏，已按关闭处理${effective ? '；当前运行中仍开启，重启后按关闭处理' : ''}。重新勾选会写入一份干净配置。`
-                : sectionError
+                : enabled && sectionError
                   ? `提示段未能注册：${sectionError}（重启也不会生效）`
                   : restartRequired
                     ? `已保存为「${enabled ? '开启' : '关闭'}」，重启 DSH 后生效（当前运行中：${effective ? '开启' : '关闭'}）。`
@@ -1537,6 +1559,62 @@ window.__ModuleLoader__.load({
             'div',
             { key: 'note', style: S.sub },
             '本机实测（同一组 4 个 read 调用）：并发 1 步 / 2 次请求，输入 53,567 token（缓存命中 20,992）、输出 726；串行 4 步 / 5 次请求，输入 128,805 token（缓存命中 108,800）、输出 768 → 省 75,238 输入 token（约 58%），输出仅差 42；注入段本身约 147 token/步，属于输入侧，命中缓存后成本更低。',
+          ),
+        )
+        const waitInfo = enhanceData?.disableWaitAgent
+        const waitEnabled = waitInfo?.enabled === true
+        const waitEffective = waitInfo?.effective === true
+        const waitRestartRequired = waitInfo?.restartRequired === true
+        const waitError = waitInfo?.error
+        const agentsRestricted = waitInfo?.agentsRestricted ?? 0
+        rows.push(
+          h('div', { key: 'wait-title', style: S.title }, '禁止等待子代理（wait_agent）'),
+          h(
+            'div',
+            { key: 'wait-desc', style: S.sub },
+            '默认关闭。开启后，新会话/恢复会话里不再向模型提供 wait_agent（只是从工具表隐藏，不注册新工具）；' +
+              '子代理完成会自动通知，模型会改为结束本轮等通知。改动保存到 enhancements.json，重启 DSH 后生效。',
+          ),
+          h(
+            'label',
+            {
+              key: 'wait-toggle',
+              style: { ...S.sub, display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' },
+            },
+            h('input', {
+              type: 'checkbox',
+              checked: waitEnabled,
+              disabled: enhanceBusy || enhanceData === null,
+              onChange: (e) => void toggleEnhance('disableWaitAgent', e.target.checked),
+            }),
+            '不向模型提供 wait_agent',
+          ),
+          h(
+            'div',
+            { key: 'wait-state', style: S.sub },
+            enhanceData === null
+              ? '加载中…'
+              : corrupt ? '配置文件损坏，已按关闭处理；重新勾选会写入一份干净配置。' : waitEnabled && waitError
+                ? `挂载限制失败：${waitError}`
+                : waitRestartRequired
+                  // 2026-12-24 P2-4：曾有部分 agent 挂载失败（masks 仍在）时用户关掉开关，
+                  // 不能笼统说「当前运行中：关闭」—— 那 k 个 agent 到重启前仍被隐藏。
+                  ? !waitEnabled && agentsRestricted > 0
+                    ? `已保存为「关闭」，重启 DSH 后生效（当前仍有 ${agentsRestricted} 个 agent 保持限制至重启，并非已关闭）。`
+                    : `已保存为「${waitEnabled ? '开启' : '关闭'}」，重启 DSH 后生效（当前运行中：${waitEffective ? '开启' : '关闭'}）。`
+                  // 2026-12-24 复核 🔴2：必须带 waitEnabled 前提 —— 默认关闭时
+                  // 根本不注册 ctx.inject，agentsScopeReady 恒为 false，不加前提会把「已关闭」
+                  // 误显示成「agents 服务未就绪」。
+                  : waitEnabled && !waitEffective
+                    ? '尚未确认生效（宿主 agents 服务尚未就绪；以健康自检 enhancement:disableWaitAgent 为准）'
+                    : waitEnabled
+                      ? `已开启（当前 ${agentsRestricted} 个 agent 已隐藏 wait_agent）`
+                      : '已关闭（模型仍可使用 wait_agent）',
+          ),
+          h(
+            'div',
+            { key: 'wait-note', style: S.sub },
+            '只影响 wait_agent；send_message / list_agents / interrupt_agent 与后台任务 job_output 不受影响。',
           ),
         )
         return h('div', { style: S.card }, ...rows)
@@ -2167,7 +2245,9 @@ window.__ModuleLoader__.load({
               h(
                 'div',
                 { style: { ...S.sub, marginTop: '8px' } },
-                '注入层每轮都重新解析 scope（无会话级缓存），所以这个会话的下一条消息就会读到新名字下的记忆，不需要重开会话。',
+                wsResult.stateSynced
+                  ? '注入层每轮都重新解析 scope（无会话级缓存），所以这个会话的下一条消息就会读到新名字下的记忆，不需要重开会话。'
+                  : '本次没有改写 state.json 里的项目映射（例如该 scope 直接跟随目录名，或它不在项目列表里）；改名是否影响当前目录的注入来源，请以项目映射为准。',
               ),
             ),
           )

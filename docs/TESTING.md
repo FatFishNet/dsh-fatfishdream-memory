@@ -162,8 +162,8 @@ $env:DSH_BASE = 'http://127.0.0.1:<当前端口>'   # 端口每重启都变，�
 | `verify-l-ranges` | **按文档现算**（不写死；2026-12-12 实测：扫到 34 处区间 → **74 通过 / 0 失败**，判定了 5 处、跳过 29 处 —— 每次跑以脚本输出为准，这几项都会随文档漂） | **`L####–####` 区间写法**（维护手册 §4.9 盲区表第 ⑤ 类，2026-11-21 记下、2026-11-28 才补）。三层判据：①倒序 ②越界 ③**紧邻**符号必须落在区间内。⚠️ **归属率按文档现算，别写死**（2026-12-12 实测：34 处里 **14 处能确定归属文件** = 显式标注 8 + 项目地图章节推断 6，其余 20 处是教学示例/历史快照，只能做宽松判据）。判据：①倒序 ②**按归属文件**判越界（比「不超最大文件」严得多）③紧邻符号须落在区间内。归属统计每次打印 |
 | `selfcheck-pointer-corrupt` | **29** | **指针文件与 state.json 的损坏处理**（待办 D/G/A3，2026-11-28 新增）：① 指针用 `temp+rename` 原子写（半截 JSON 不能落成正式文件）② ENOENT 静默 / 内容损坏**留痕**，两者必须分开 ③ 坏 state.json **改名留底**而不是被 fallback 覆盖 ④ `readStateSync` 只留痕不改名（纯读、且在注入热路径）。**含端到端段**（真的 `createStore` 跑一遍）—— 写这个脚本时正是端到端抓到 `diag is not defined`：源码级断言全绿，真跑起来第一行就崩 |
 | `selfcheck-timer-disposer` | **17** | **延迟调度的资源纪律**（待办 Z/W/Y，2026-11-28 新增）：① 每处 `ROLLBACK` 必须包 `try`（否则顶掉原始错误）② 不许留「只写不读」的变量 ③ `setTimeout` 必须接住句柄 + `unref` + `clearTimeout`。**自带反证段**，验证判据真的会红。⚠️ 已有明示边界：判据只认「独占一行的 `try {`」，同行写法不判 |
-| `selfcheck-serialize` | **30** | **`state.json` 那把锁（D13）**：并发注册 12 个项目一个不丢、抛错不卡队列、严格串行、返回值语义。**2026-11-28 补 5 条重入用例**（待办 J/A1）：锁内再调必须立刻 reject 而**不得永久卡死**、拒绝后队列仍可用、必须留痕 —— 原实现下 3 条变红且**进程挂死（exit=13）**。**又补 11 条**（待办 H/I）：`consolidate` 的读-改-写必须进锁且 readState 也在锁内、`ensureLayout` 进锁但 mkdir 留锁外、锁内重新读 state、`layoutReady` 必须被读过。⚠️ 本行是 2026-11-28 补登记的：**它一直在 `SCRIPTS` 里跑，却从没进过这张表** |
-| **`selfcheck-log-alive`** | **31** | **流水通道存活检查**（需 `DSH_BASE`）。**判据在 2026-11-16 22:40 第三次也是最后一次改写，读之前先看下面这段**。<br>① **进程存活度**：诊断日志最新一行的时戳距今 < 15 分钟（心跳 5 分钟一行）+ 日志里必须能看到 `[heartbeat]`（防止「日志有行但不是心跳」蒙混）；② 源码级断言**标记通道**整条链路（`MEM_MARKER_RE` → `appendLog` → `mem-写流水` diag）；③ **段 5 守 HTTP 写入通道**（路由注册、复用三套 `sanitize*`、置位 `wroteLog`、拒绝非 POST、`cwd` 不存在时拒绝）。`KNOWN_BAD_IDS` 精确豁免历史空 topic 条目。<br>**⚠️「上一轮写没写流水」这条判据已被彻底删除，不要加回来。** 它前后写过三版（距今 N 分钟 / 最近一条 user 之后有无流水 / 已封口区间有无流水），每版都在测「模型有没有在场」，而**回归测试不该测模型行为**——结果与代码无关，用户歇几小时回来它必然红。用户 2026-11-16 22:26 原话：「我中间歇了几个小时，真的需要让你更改断言吗」。<br>**现在的分工是三个维度各读一处，互不顶替**：进程活着 → 本段；记忆在写入 → `writeFailStreak`（运行时 turn-stopping，**连续 2 轮没写就提醒**——2026-11-17 从 4 降到 2，因为实测漏记规模常是 3 轮，阈值 4 在最常见的规模上失效）；代码没坏 → 本段之外的源码/行为断言。 |
+| `selfcheck-serialize` | **35** | **`state.json` 那把锁（D13）**：并发注册 12 个项目一个不丢、抛错不卡队列、严格串行、返回值语义。**2026-11-28 补 5 条重入用例**（待办 J/A1）：锁内再调必须立刻 reject 而**不得永久卡死**、拒绝后队列仍可用、必须留痕 —— 原实现下 3 条变红且**进程挂死（exit=13）**。**又补 11 条**（待办 H/I）：`consolidate` 的读-改-写必须进锁且 readState 也在锁内、`ensureLayout` 进锁但 mkdir 留锁外、锁内重新读 state、`layoutReady` 必须被读过。⚠️ 本行是 2026-11-28 补登记的：**它一直在 `SCRIPTS` 里跑，却从没进过这张表**。**2026-12-24 P1-1 扩 5 条（30 → 35）**：`serialize` 改用 `AsyncLocalStorage` 后，锁被占用时独立并发任务 / 6 个 `registerProject` 必须排队执行而非报 `SERIALIZE_REENTRY`、任务结束后遗留定时器写入不误判，并附临时副本「改回锁忙即拒」注入自证 |
+| **`selfcheck-log-alive`** | **31** | **流水通道存活检查**（需 `DSH_BASE`）。**判据在 2026-11-16 22:40 第三次也是最后一次改写，读之前先看下面这段**。<br>① **进程存活度**：诊断日志最新一行的时戳距今 < 15 分钟（心跳 5 分钟一行）+ 日志里必须能看到 `[heartbeat]`（防止「日志有行但不是心跳」蒙混）；② 源码级断言**标记通道**整条链路（`MEM_MARKER_RE` → `appendLog` → `mem-写流水` diag）；③ **段 5 守 HTTP 写入通道**（路由注册、复用三套 `sanitize*`、置位 `wroteLog`、拒绝非 POST、`cwd` 不存在时拒绝）。`KNOWN_BAD_IDS` 精确豁免历史空 topic 条目。<br>**⚠️「上一轮写没写流水」这条判据已被彻底删除，不要加回来。** 它前后写过三版（距今 N 分钟 / 最近一条 user 之后有无流水 / 已封口区间有无流水），每版都在测「模型有没有在场」，而**回归测试不该测模型行为**——结果与代码无关，用户歇几小时回来它必然红。用户 2026-11-16 22:26 原话：「我中间歇了几个小时，真的需要让你更改断言吗」。<br>**现在的分工是三个维度各读一处，互不顶替**：进程活着 → 本段；记忆在写入 → `writeFailStreak`（运行时 `agent/turn-stopping` 按轮结算；漏记提醒逻辑保留，但由 `WRITE_FAIL_NUDGE_ENABLED` 门控，当前为 `false` 即不提醒，写流水只能靠自觉与补记兜底）；代码没坏 → 本段之外的源码/行为断言。 |
 | **`selfcheck-archive`** | **49（存储 36 + HTTP 13）** | **v4 原文归档**：存储层（写入/过滤/FTS 中文/分页/统计口径/不污染 `/search`）+ HTTP（`/archive` 200 形状、`role=x` 400、limit）。加 `--no-http` 可只跑存储层 |
 | **`selfcheck-breakdown`** | **24（存储 18 + HTTP 6）** | **v5 库体积分层**：`dbstat` 不列空闲页所以 `core+archive+system+free` 必须**精确等于** `page_count×page_size`；索引归属（`idx_archive_*`→archive、`idx_logs_*`→core）；缓存与失效；**反向断言 `stats()` 里没有 dbstat**。加 `--no-http` 只跑存储层 |
 | **`selfcheck-scope-rename`** | **85** | **工作区改名 + 迁前/迁后数据量比对**（自建临时库）。①`snapshotScope` 口径（all/active/minId/maxId、archive 无 status 列）②正常改名三表九项校验全过 ③异常路径（目标占用/`__global__`/同名/空名/空工作区）④**事务回滚**：用触发器模拟第二张表失败，断言 rules 仍在旧 scope（没事务的话它会被改走）⑤`countScope` 的 `activeOnly` ⑥**`listScopesWithData` 必须包含「全是停用条目」的工作区**（`byScope` 会漏的那种），且默认排除 `__global__` ⑦**合并**：目标已有数据时默认拒绝并提示可勾选合并，`allowMerge:true` 后条数 = 源+目标、行集合取并集（独立临时库，20 项）⑧源码级：`resolveProjectKey` 返回 `scope`、写入用 scope 不用 key、死代码已删、**撞名时调用 `avoidReservedScope`** |
@@ -171,7 +171,7 @@ $env:DSH_BASE = 'http://127.0.0.1:<当前端口>'   # 端口每重启都变，�
 | **`selfcheck-search-tier`** | **12** | **检索按表分层**（自建种子）：段序固定 profile→rules→logs、小 limit 时三表各露一条、组内仍按 bm25、`lastLogTs()` 按 id 取最新；另 3 条源码级断言守着「整理提醒不再只看 `lastConsolidate`」 |
 | `verify-no-self-trigger` | — | 注入文本不会被自己匹配 |
 | `verify-final` | 9 | 数据总览 |
-| `verify-doc-links` | 106 处（以脚本输出为准，会漂） | 文档路径引用无断链（防开源后失效）。⚠️ 2026-11-26 修了盲区：以 `../` 开头的相对路径（指向上级目录里的归档文件）**此前整类被跳过**，归档后新加的链接根本不在核对范围里。**2026-11-28 又补一处盲区：`docs/踩坑清单.md` 根本不在 `DOCS` 清单里**（全仓引用最多的一份，却从来没被查过）—— 收录后当场 75 → 82，现在实跑 **106 处**。注：`踩坑清单.md` 已于 2026-12-12 拆成「速查 + 详录」两份，清单本身现约 **8.5 KB**（8,475 字节），完整案例在 `docs/踩坑详录.md` |
+| `verify-doc-links` | 105 处（2026-12-24 实跑，以脚本输出为准，会漂） | 文档路径引用无断链（防开源后失效）。⚠️ 2026-11-26 修了盲区：以 `../` 开头的相对路径（指向上级目录里的归档文件）**此前整类被跳过**，归档后新加的链接根本不在核对范围里。**2026-11-28 又补一处盲区：`docs/踩坑清单.md` 根本不在 `DOCS` 清单里**（全仓引用最多的一份，却从来没被查过）—— 收录后当场 75 → 82，2026-12-24 实跑 **105 处**。注：`踩坑清单.md` 已于 2026-12-12 拆成「速查 + 详录」两份，清单本身 2026-12-24 实测 **11,435 字节**（约 11.2 KB），完整案例在 `docs/踩坑详录.md` |
 | **`verify-policy-template-sync`** | **18** | `POLICY_TEMPLATE` 与 `policy.md` 的口径一致（模板不含私人内容 / policy 多出的行可解释）。**2026-11-24 就写好了，但直到 2026-11-26 才补进 `SCRIPTS`** —— 一条活着却没人跑的防线 |
 | `verify-v3-schema` | 55 | **三层记忆 v3 + 原文归档 v4 + v5 收尾**：现有库迁移 / 空库全建 / 存储层读写检索 / `archive` 写入与回溯（用 `_dbbackup` 副本，不碰真实库） |
 | `test-marker-forms` | 30 | 标记七种写法自检（**改标记正则必须跑**：须保持 5 个捕获组，kind 组丢失会让所有带标记回复静默丢弃） |
@@ -210,9 +210,15 @@ $env:DSH_BASE = 'http://127.0.0.1:<当前端口>'   # 端口每重启都变，�
 | **`selfcheck-fts-safe-delete`** | **56** | **purgeByStatus / hardDeleteOne 复用 removeFtsRowSafe（A2，2026-12-14 新增）**。contentless FTS 对「主表有、FTS 无索引」的历史脏行执行 'delete' 必抛 `database disk image is malformed`（库本身 quick_check: ok）——修复前这两个删除入口裸调 `removeFts`，待删集合里只要有一条脏行**整批删除失败**，报错还把人引向「库坏了」死路（`deleteScope` 早已用 `removeFtsRowSafe` 防住，审计 H2）。三段：① `:memory:` 造脏行（直接 SQL 绕过 syncFts 插主表 = 历史脏行的形成方式）+ 干净行（INSERT 后手动 syncFts），两条路径全覆盖——purgeByStatus（rules/logs）与 hardDeleteOne（profile/rules/emotion/logs），断言脏行在场删除仍成功、干净行照常删且 FTS 旧词移除、删后 FTS 无孤立索引、重复删除幂等 ② 前提自证内联（脏行确实缺索引、干净行确实有——防造行方式漂移后空转）③ 故障注入在**系统临时目录拷贝**源码（不碰真实源码、不碰真实库）：M1/M2 把两处 removeFtsRowSafe 换回 removeFts（= 修复前代码），必抛 malformed 且核心断言红。①③共用同一份场景函数。不需要 DSH 在跑。 |
 | **`selfcheck-heartbeat-readcached`** | **19** | **`readHeartbeat` 必须走 `readCached` 缓存（批 3 / C3，2026-12-14 新增）**。它在 apply 消息管线里每条 assistant 消息都跑，原来是裸 `readFileSync`（审计实测 187µs/次），换同文件现成的 `readCached`（`statSync` + mtimeMs/size 双校验，`policyTextSync` 已在用；本机复测 80.8µs → 6.8µs，2048 字节热缓存）。三段：① 源码级（符号锚点切片）：`readHeartbeat` 体内必须调 `readCached(store.paths.policy)`、不得有裸 `readFileSync(`、**ENOENT 等价处理必须在位** —— `readCached` 对 ENOENT 返回 `undefined` 而非抛错，替换处显式抛回走原 catch，否则「policy.md 消失」返回值虽等价（都是 `''`）但诊断消失、静默化 ② 行为级（真实源码切片 `syncCache`/`readCached`/三个 HEARTBEAT 常量/`parseHeartbeatFromPolicy`/`readHeartbeat` + 假 fs）：首读真读盘（reads=1）、二读命中缓存（reads 仍 =1）、stat 双校验未变信缓存、mtime 单独变 / size 单独变各自失效重读、ENOENT 诊断留痕、EACCES 原样重抛走原 catch、无收尾语行不留诊断、格式坏留 `line-found-but-empty` ③ 自带故障注入（系统临时目录拷贝，不碰仓库源码）：修复回滚成裸 `readFileSync` 后子进程重跑自身（输出走临时文件 fd，本机沙箱 `stdio:'pipe'` 会 EPERM），**8 通过 / 7 失败**——源码级 3 条 + 缓存 4 条全红；ENOENT/EACCES/解析段保持绿 = 与旧行为逐点等价的自证。不需要 DSH 在跑 |
 | **`selfcheck-c6-steerguard-cleanup`** | **26** | **fatfishSteerGuard 会话键必须在 turn/end 清理（批 4 / C6，2026-12-14 新增）**。防无限循环闸门以会话为键 set「上次提醒的 turn 号」，修复前全文件无 delete —— 长驻进程每个会话永久留一条（审计判定：影响轻微、可删）。修法：补记 turn/end 监听器内、sid 判空之后加 `fatfishSteerGuard.delete()`（index.js +2 行）。删除安全的依据（脚本头部有完整推导）：两个读点都是「与**当前** turn ===」比较（turn-stopping 防循环 `=== bpTurn`、归档剥离 C1-A `=== payload.turn`），跨轮旧值必不命中；DSH steer 契约保证补记步消息先于本轮 turn/end 到达，同轮读不丢；值是单整数、被 set 覆盖，无跨轮累积。三段：① 源码级（符号锚点）：delete 全文件唯一、键模板与 set 侧同构（同一前缀常量 + 会话标识）、清理位于 turn/end 判定 → sid 判空 → 清理 → turnIsInt 之前（非整数 turn 收尾也清）、带 C6 注释锚点 ② 行为级（真实源码切片 + 假 Map 容器）：两轮模拟 —— 第 1 轮 set → 同轮读命中（归档剥离判据成立）→ turn/end 后键消失 → 第 2 轮 set 重建 + 同轮判重仍生效；另断言「删 vs 残留」对下一轮闸门/归档判定结果逐点一致（删除不改变对外行为）、清理不误删其他会话的键 ③ 自带故障注入（系统临时目录拷贝，不碰仓库源码）：M1 拆掉清理调用 → 子进程重跑自身必红（源码级 + turn/end 清理断言）且 set 断言不误伤；M2 set 值偏移 +1 → set/重建断言必红且清理断言不误伤（子进程输出走临时文件 fd，沙箱 `stdio:'pipe'` 会 EPERM）。⚠️ 生产里 `WRITE_FAIL_NUDGE_ENABLED = false`（用户关闭兜底），行为段以启用态喂参才能走 set→清→重建完整路径。不需要 DSH 在跑 |
-| **`selfcheck-enhancements`** | **42** | **增强功能（第 9 页签 + 工具并发调用提示段，2026-12-18 新增）**。① 纯逻辑：默认关闭、非布尔回落、未知键保留、文件缺失/坏 JSON 回落且不改写用户文件、文案逐字节稳定；② 源码级：装载时读一次配置、只在 `batchToolCallsAtMount` 为真时注册 `systemPrompt.section`、读 JSON 走 `parseJson`、路由与写盘队列、迁移搬 `enhancements.json`、`package.json files`、`client.js` 第 9 页签；③ 自带 2 个故障注入：把装载闸门改成恒真 → 「关闭时不注册」断言必红；从 `files` 去掉 `enhancements.mjs` → 打包断言必红。不需要 DSH 在跑 |
-| **`selfcheck-enhancements-runtime`** | **45** | **增强功能的运行时回归（2026-12-22 并入，源自 12-18 临时验证脚本）**。用假 ctx 真调 `apply()` 与真实路由 handler，覆盖 A–F 六个场景：开启 / 关闭 / 缺文件 / 坏 JSON / 缺 `systemPrompt.section` / section 注册抛错；每场景都断言记忆注入 context 仍注册、`/state` health 仍 ok，并覆盖 `/enhancements` 的 GET/POST 校验（400/405、未知键保留、并发 POST、卸载 disposer）。⚠️ 在 import 插件前把 USERPROFILE/HOME 指到临时目录；全程临时根，不碰真实记忆根。不需要 DSH 在跑 |
+| **`selfcheck-enhancements`** | **101** | **增强功能（第 9 页签 + 工具并发调用提示段 + 隐藏 wait_agent，2026-12-18 新增、2026-12-24 扩第二开关并补冲突审计回归）**。① 纯逻辑：两个开关（`batchToolCalls` / `disableWaitAgent`）默认关闭、非布尔回落、未知键保留、文件缺失/坏 JSON 回落且不改写用户文件、文案逐字节稳定；② 源码级：装载时读一次配置、`batchToolCallsAtMount` 才注册 `systemPrompt.section`、`disableWaitAgentAtMount` 才 `restrict({ deny: ['wait_agent'] })` / `inject(['agents'])`、清理改 `agent.ctx.effect`（不再挂 `agent/disposed`）、成功不清 error/effective（A1 sticky）、健康 13 项含两个增强检查与 `registrationErrors`（A3）、batch `restartRequired` 比较装载值（A2）、迁移前 `awaitEnhancementWrites` + 写队列 409（B5）、写队列读错不覆盖（B6）、不注册工具、读 JSON 走 `parseJson`、路由与写盘队列、POST 新旧字段、迁移搬 `enhancements.json`、`package.json files`、`client.js` 第 9 页签第二组与状态行优先级、`sectionError` 从响应顶层读取；③ 自带 11 个故障注入（两个装载闸门、`files`、deny 名、`sectionError` 层级、A1 成功清错、B6 闸门、B5 await、A2 公式、A3 健康恒 ok、FI⑪ `disableWaitAgent.restartRequired` 退回比较 `effective`；另含 1 条锚点唯一断言）。不需要 DSH 在跑 |
+| **`selfcheck-enhancements-runtime`** | **126** | **增强功能的运行时回归（2026-12-22 并入，源自 12-18 临时验证脚本；2026-12-24 扩第二开关并补冲突审计回归）**。用假 ctx 真调 `apply()` 与真实路由 handler，覆盖 A–M 十三个场景：开启 / 关闭 / 缺文件 / 坏 JSON / 缺 `systemPrompt.section` / section 注册抛错 / 第二个开关开启（装载时给已有 agent 挂限制、`agent/created` 给新 agent 挂、`agent.ctx.effect` 清理、卸载释放、`agentsRestricted` 计数）/ 第二个开关关闭（零 restrict、不 inject、不挂 `agent/disposed`，POST 契约含 `disableWaitAgent`、`batchToolCalls`、`enabled` 旧别名与非法输入 400）/ restrict 抛错（apply 与 `agent/created` 都不抛、GET `effective=false` + error、restartRequired=false）/ J restrict 失败后新 agent 成功仍保持 sticky（error 不消失、health 仍报失败）/ K `enhancements.json` 是目录（读盘错误）时 apply 不抛、GET/POST 500、目录不被写 / L 等长 JSON + 精确整秒同 mtime 下 `atomicWrite` 失效 `syncCache`、后续单字段补丁不回滚前一补丁（2026-12-24 P1-3；前置条件断言保证同 mtime 同 size）；每场景都断言记忆注入 context 仍注册、`/state` health（总项数 13；E/F 断言 `enhancement:batchToolCalls` 失败且核心项不失败，I/J 断言 `enhancement:disableWaitAgent` 失败且核心项不失败），并覆盖 `/enhancements` 的 GET/POST 校验（400/405、未知键保留、并发 POST、卸载 disposer）。⚠️ 在 import 插件前把 USERPROFILE/HOME 指到临时目录；全程临时根，不碰真实记忆根。G 开启态不注册 `agent/disposed`；P3 新增 M 场景：M1 整事件注册失败（`tools/result` 整事件 `failed`、`registrationErrors` 恰为 `['tools/result: boom-tools-result']`）、M2 同事件部分 handler 失败仍 attached 但按 `regErr` 判红、M3 全文件去注释扫描 `agent/disposed` 零注册 + 扫描器正反自证 + PROBE 12 旧切片外变异 + 临时副本运行时自证；覆盖 A–M 十三个场景，共 126 条断言。不需要 DSH 在跑 |
 | **`selfcheck-enhancements-migrate`** | **10** | **增强功能的根目录迁移回归（2026-12-22 并入，源自 12-18 临时验证脚本）**。M0–M5：`root/move` 时 `enhancements.json` 随根搬到新根且逐字节一致、迁移后 GET/POST 写新根、旧根不再被写、手工改盘后读盘缓存失效、迁移后 `/state` health ok。全程临时根，不碰真实记忆根。不需要 DSH 在跑 |
+| **`selfcheck-b5-migration-race`** | **52** | **B5 迁移窗口增强配置并发写 409、队列内检查在写盘之前与迁移前等待在途写的回归（2026-12-24 P3 新增）**。三层防线行为级自证：`/enhancements` POST 入口 `migratingWindow` 409 预检查、`writeEnhancementConfig` 串行队列内 `migratingWindow === true` 抛 `ENHANCEMENT_MIGRATING` 映射 409、`migrateRoot` 复制根级文件前 `await awaitEnhancementWrites()`。写盘门闩冻结 `atomicWrite` 验证队列内 409 与检查先于写盘、顺序断言（`pos > 0` 判据）、3 个副本变异区分入口/队列层；共 52 条断言，全程临时目录，不碰真实记忆根 |
+| **`selfcheck-enhance-tab-status`** | **37** | **增强功能页两组开关状态行的真实渲染表达式行为矩阵（2026-12-24 P3 新增）**。从 `client.js` 的 `renderEnhance()` 精确定位 `key: 'state'`（`batchToolCalls`）与 `key: 'wait-state'`（`disableWaitAgent`）的 `enhanceData === null` 三元式并 `new Function` 求值，断言对象即用户真实看到的状态行表达式：20 场景矩阵（加载中 / 配置损坏 / `sectionError` 优先级与不抢占 `restartRequired` 或关闭分支 / `restartRequired` 开启关闭两向 / tokens 动态插值 / 关闭文案逐字一致等）+ 4 组内存故障注入（FI-UI-1～4）自证会变红；共 37 条断言，只读源码文本，不启动 DSH |
+| **`selfcheck-enhancements-edge`** | **68** | **P2-1～P2-5 增强与迁移边界（2026-12-24 新增）**。真调 `apply()` 路由、`createStore`、纯函数与提取的 client 三元式：P2-1 `/root/move` 在 `migratingWindow` 已开时返回 409 `ROOT_MOVE_IN_PROGRESS` 且不开第二次窗、失败后 `rootMoveInFlight` 正常复位；P2-2 `disableWaitAgent` 在 `ctx.inject(['agents'])` 回调不执行 / `scope.agents` 缺失时 `effective=false`、`agentsScopeReady=false` 且健康自检失败并写明原因，正常挂载与 0 在线 agent 场景不误伤；P2-3 POST 坏 JSON / 数组 / null / 标量返回 400、超 8MB body 返回 413 且不改文件，`interpretRequestBody` 带对应错误 `code`；P2-4 部分挂载失败后关闭开关显示「仍有 N 个 agent 保持限制至重启」；P2-5 非对象 JSON 配置 `corrupt:true` 且 POST 可恢复干净配置。变异自证不碰仓库源码。自带 **12 组**临时副本 / 内存变异自证（M1/M1b/M1c/M2/M2b/M3/M3b/M3c/M4/M4b/M4c/M5；含复核发现的「非认领请求 finally 误清 rootMoveInFlight」「默认关闭误报 agents 未就绪」「流式早停早退」三项变异的专项自证）|
+| **`selfcheck-mutation-tool-guard`** | **35** | **变异工具自我保护（P0，2026-12-24 新增）**。起因：审计中误用 `import("./meta-mutation-test.mjs")` 触发顶层变异循环，把 `client.js` 留在变异态。守：`meta-mutation-test.mjs` 加 `isMainModule` 主入口守卫（import 只导出 `MUTATIONS` 等函数，不改文件、不注册进程退出钩子、不 exit）、单实例锁（`DSH_MUTATION_LOCK_PATH`，EEXIST 探活、死锁清理）、`.mutbak.<pid>` 与 SIGINT/SIGTERM 先同步还原再退出。测试在子进程验证 import 安全、`--dry-run` 47/47 匹配、活锁拒跑、`restoreFileFromBackup` 恢复；自证用临时目录内「去掉主守卫 + 残留哨兵」副本确认未守卫版会在 import 时跑进 main（exit 1、无 `IMPORTED_OK`），**绝不 import 未守卫的仓库脚本**。全程临时目录与 `runCaptured` |
+| **`selfcheck-scope-rename-state-sync`** | **12** | **`/scope/rename` 的 `state.json` 同步失败不装成功（P1-2，2026-12-24 新增）**。假 ctx 真调 `apply()` 与路由：① 正常改名 200 `ok:true` 且 `state.json` 映射指向新 scope；② `state.json` 换成目录制造真实 `EISDIR` 后，库已改名但 state 同步抛错 → 必须 **HTTP 500**、`ok:false`、`partial:true`、`renamed:true`、`stateSynced:null`、`stateSyncError` 非空、error 提 `state.json`，并用 `/entries` 核实库里确已改名；③ `client.js` `doRename` 对 `r.partial === true` 走红字分支（清成功 `wsResult`、刷新列表）且「下一条消息读到新名字」保证语仅在 `stateSynced` 非空时出现；④ 内存变异自证谓词与副本变异验证 200 旧行为必红。USERPROFILE 指向临时目录，不碰真实记忆根 |
+| `selfcheck-query-nul` | **40** | **检索词控制符清洗与「空查询不退化成全量」（2026-11-20 新增；2026-12-24 P1-4 扩）**。原 25 条：NUL/C0 控制符清洗不抛 FTS5 `unterminated string`、不误伤中文/英文检索。新增 15 条（25 → 40）：直接调真实 `createDbStore` 的 `listEntries`/`listArchive`，断言非空 `q` 清洗后为 null（纯空格、NUL、NUL+控制符）时返回 `{rows:[],total:0}` 而非全表，`q:""`/缺省仍不筛选、正常词仍命中；故障注入在**临时目录源码副本**删掉两处 `if (!mq) return { rows: [], total: 0 }` 后跑同一判定函数，5 条核心断言必红（顺带补登此前未进本表的该脚本） |
 
 > **哪些不需要 DSH**（2026-11-15 实测：清空 `DSH_BASE` / `DSH_WEB_URL` 后全跑，
 > 只有 3 个失败）：**硬依赖只有 `tool-e2e-memory` / `selfcheck-entry-by-id` /
@@ -742,11 +748,11 @@ D:\dsh-fatfishdream-memory\logs\YYYY-MM-DD.log
 [apply-complete]   {"tools":"none"}
 [command-registered]
 [route-registered] ×27（每条路由一行，不是汇总行）
-[health-check-verdict]  通过：11 项全部就位
+[health-check-verdict]  通过：13 项全部就位
 ```
 
 > ⚠️ **`[health-check-verdict]` 的判据是「全部就位」这个措辞，不是那个数字** ——
-> 项数随后续版本增减（本文曾长期写 10，2026-12-15 实测已是 11：新增 `root:writable`）。
+> 项数随后续版本增减（本文曾长期写 10，2026-12-15 实测 11：新增 `root:writable`；2026-12-24 实测数据库模式 13 项＝原有 11 项 + `enhancement:batchToolCalls` / `enhancement:disableWaitAgent`，文件模式无 `db:readable` 为 12 项）。
 > 同理 `[route-registered]` 的条数会随路由增减变化，2026-12-18 实测为 27 条。
 
 **没有 `[tools-none]`** → 说明又在注册工具了，立刻停下检查
@@ -803,12 +809,16 @@ emotion： SELECT * FROM emotion ORDER BY id DESC LIMIT 1;
 **新的验证点**：注入里应该有「什么时候记」清单（模型靠它自己判断）。
 如果发现模型该记却不记，看这条日志——有它说明确实是漏了，不是功能坏了。
 
+> 注：`agent/turn-stopping` 里按轮计数的 steer 补记提醒（`writeFailStreak`）代码仍在，但由
+> `WRITE_FAIL_NUDGE_ENABLED` 门控，当前为 `false`（见 `AGENTS.md`「记忆位置」与
+> `docs/维护手册.md` §4.5.1）；因此现在同样是「只写日志、不提醒」。
+
 ## 5. `/memory` 命令
 
 ```
 /memory status        库状态：四张表条数、按项目分布、健康自检
 /memory projects      同 status（两者共用同一分支）
-/memory search <词>   跨四张表检索（FTS，中文按字匹配）
+/memory search <词>   检索三张表 profile / rules / logs（emotion 不进检索；archive 不在检索池；按表轮取画像→规则→流水循环；FTS，中文按字匹配）
 /memory show <id>     看某条全文（会显示它在哪张表）
 /memory emotions      情绪记录列表（最近 30）
 /memory review <id> retract|delete|restore   标记「说过但当时不算」/「记错了」/恢复
@@ -851,7 +861,7 @@ $j.db.byTable.Profile    # 拿不到就说明字段又丢了
 ```
 GET  /api/dsh-memory/entries?table=rules&scope=__global__&limit=20
 GET  /api/dsh-memory/entry?id=3&table=rules   按 id 取单条全文（table 必填）
-GET  /api/dsh-memory/search?q=沙箱       FTS 检索（中文按字；只查四张业务表）
+GET  /api/dsh-memory/search?q=沙箱       FTS 检索（中文按字；只查 profile / rules / logs 三张表，emotion / archive 不在检索池）
 GET  /api/dsh-memory/archive?scope=<项目>&q=<词>   原文层回溯（role/from/to/limit/offset）
 GET  /api/dsh-memory/persona-check       人称规范扫描
 GET  /api/dsh-memory/heartbeat           读收尾语
@@ -1260,7 +1270,7 @@ foreach ($q in '爱意','用户表达','高置信','喜欢') {
    - `CREATE VIRTUAL TABLE logs_fts USING fts5(summary, keywords, text, topic, seg, content='', tokenize='unicode61')`
    - `COMMIT` → `VACUUM`
 4. 校验：`logs=0`、`logs_fts=0`、profile / rules / emotion 条数不变、`integrity_check=ok`；
-5. 重新启用插件，确认日志 `health-check-verdict 通过：N 项全部就位`（N 以实测为准，2026-12-15 是 11），
+5. 重新启用插件，确认日志 `health-check-verdict 通过：N 项全部就位`（N 以实测为准，2026-12-24 数据库模式是 13、文件模式是 12），
    注入里的「记忆索引」仍在（只剩 rules 的 topic 计数）。
 
 > **不要逐行 `DELETE` + FTS `'delete'`**：整表清空时 DROP 重建更简单，也不会留残索引。

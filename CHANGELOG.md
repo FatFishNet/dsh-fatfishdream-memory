@@ -4,6 +4,109 @@
 > 记录的是「那次修的是哪一处」，不是「现在在哪一行」—— 请**按符号名搜**定位。
 > 本文件是历史记录，按规矩不改写已发布的段落。
 
+## 1.4.7（2026-12-24）
+
+> **本版新增增强功能第二组「禁止等待子代理（wait_agent）」，并修复并发写入、改名状态同步、文件缓存与空查询等一批静默缺陷。**
+> **schema 仍是 v6，没有迁移，升级无需任何操作。** 无新增路由（仍 27 条）。
+
+### 新增：增强功能第二组「禁止等待子代理（wait_agent）」
+
+- 第 9 个页签「增强功能」新增第二组，开关 `disableWaitAgent`，**默认关闭**，配置存
+  `<记忆根>/enhancements.json`；**开关改动保存后重启 DSH 才生效**。
+- 开启后新会话、恢复会话与子代理都不再向模型提供 `wait_agent`：用 DSH 原生
+  `tools.restrict({ deny: ['wait_agent'] })` 把它从该 agent 的工具表隐藏
+  （装载时对已在线的 agent 补挂，之后 `agent/created` 对新 agent 挂；agent 销毁或
+  插件卸载时释放）。**不注册新工具、不改系统提示**；只影响 `wait_agent`，
+  `send_message` / `list_agents` / `interrupt_agent` 与后台任务 `job_output` 不受影响。
+- `GET /api/dsh-memory/enhancements` 增加 `disableWaitAgent` 组
+  （`enabled` / `effective` / `restartRequired` / `error` / `agentsRestricted` / `agentsScopeReady`）。
+  `POST` 接受 `{ batchToolCalls?: boolean, disableWaitAgent?: boolean }`；
+  `{ enabled: boolean }` 仍是 `batchToolCalls` 的旧别名。
+- 健康自检 **11 → 13 项**：新增 `enhancement:batchToolCalls` / `enhancement:disableWaitAgent`
+  （开关开启但未生效时报告失败）；`/state` 的 health 增加 `registrationErrors`，
+  事件注册失败计入对应事件检查。
+- 已知限制（与外部 / 宿主交互）记在包内 README：Agent Teams 的 `team:policy` 提示
+  仍可能提到 `wait_agent`；workbuddy 路由的 `tool-removal` 提示可能不渲染；
+  `complete:true` 或同名 section 可能静默替换 `batchToolCalls` 段；旧
+  `dsh-batch-tool-calls` 残留未加载。
+
+### 增强功能：状态与失败语义
+
+- `disableWaitAgent` 的 `effective` 初值为 `false`，只有 agents 服务注入就绪且挂载零失败后
+  才为 `true`；失败是进程级 sticky——成功的 `restrict` 不会清掉之前的失败记录。
+  `tools.get('wait_agent')` 缺失只记一次 `enhancement-wait-agent-tool-absent` 日志，不判失败。
+- `batchToolCalls.restartRequired` 改为「保存值 ≠ 装载值」，与 `disableWaitAgent` 统一；
+  不再拿实际生效值比较（装载失败 / 未生效时会被误报成待重启）。
+- 限制的清理改用 `agent.ctx.effect(...)`，不再依赖 `agent/disposed` 监听。
+- `migrateRoot` 复制根级文件前等待在途增强功能写盘（`awaitEnhancementWrites`）；
+  迁移窗口内（含已入队的在途写）`POST /enhancements` 返回 409「记忆根目录正在迁移」。
+- 增强功能写队列遇读盘错误（非坏 JSON）拒绝写入，`POST /enhancements` 返回 500，
+  不再用默认配置覆盖用户配置。
+- GUI：`sectionError` 改从 `/enhancements` 响应顶层读取（1.4.6 误读
+  `batchToolCalls.sectionError`，提示段注册失败时界面不显示原因）；第二组状态行补齐
+  「仍有 N 个 agent 保持限制至重启」与「尚未确认生效」中间态。
+- 配置容错：`null` / 数组 / 数字等非对象 JSON 也标 `corrupt: true`（与坏 JSON 同恢复语义），
+  重新勾选可写回干净配置；非对象配置不注册 section、不注入 agents，装载不中断。
+
+### 加固：`/enhancements` POST 请求体处理
+
+- 输入错误的 `Error` 对象带内部 `code`（`BODY_TOO_LARGE` / `INVALID_BODY_JSON` /
+  `INVALID_BODY_TYPE`），`POST /enhancements` 据此分别返回 **413 / 400 / 400**
+  （1.4.6 时这些输入不合法一律落到 500）；响应体仍是 `{ ok: false, error }`。
+- 读流体量超限即早停（`readBody` 超 8MB 即抛）是 1.4.6 已有的行为，本版补的是 code 映射。
+- 原有校验不变：没有可写字段 / 非布尔 → 400，非 GET/POST → 405。
+
+### 修复：并发请求被误拒（`serialize` 串行队列）
+
+- 原来用全局布尔 `inSerialize` 判「锁忙即拒」：只要一个任务还在 `await`，另一个独立调用方
+  也会被当成重入直接以 `SERIALIZE_REENTRY` 拒掉。
+- 改用 `AsyncLocalStorage` + `currentOwner` token：只有**同一执行链**在任务内部再次调用
+  （`getStore() === currentOwner`）才立即以 `SERIALIZE_REENTRY` 拒绝（保留防死锁语义），
+  其它异步上下文一律正常排队；`finally` 复位 `currentOwner`。
+- `onSerializeReentry` 的 `at` 改取调用栈第 2–4 帧（`slice(2, 5)`），不再每条日志都是
+  serialize 自身的栈帧。
+
+### 修复：`/scope/rename` 改名「假成功」
+
+- 原来库已改名但 `state.json` 同步失败时只 `logger.warn` 并返回 200 `ok:true`。
+- 现在返回 HTTP **500** `partial: true`（`renamed: true`、`stateSynced: null`、
+  `stateSyncError`、`ok: false`），写 `scope-rename-state-sync-FAILED` 诊断；
+  客户端 `doRename` 增加 `partial` 分支：清空成功卡与预览，红字报错并刷新工作区列表。
+
+### 修复：写盘后读到旧缓存（`atomicWrite`）
+
+- `atomicWrite` 落盘成功后立即 `syncCache.delete(path)`：同 size、同 mtime 的陈旧缓存条目
+  不再让 `state.json` / `policy.md` / `enhancements.json` 的后续读取拿到旧内容。
+
+### 修复：空查询退化成全量（`/entries` 与 `/archive`）
+
+- `/entries`（须带 `table` 的 GUI 翻页接口）与 `/archive` 的 `q` 为空白或含 `\0`（清洗后无词）时，
+  `listEntries` / `listArchive` 原来遇到 `buildMatchQuery(q)` 返回 `null` 就不加 MATCH 条件、
+  返回全量列表；现改为返回空结果（`rows: [], total: 0`）。不传 `q` 仍不筛选。
+  `/search` 不受影响：空白 `q` 直接 400，`dbStore.search` 的匹配器守卫 1.4.6 已存在。
+
+### 修复：`/root/move` 与 `/scope/delete` 并发互斥
+
+- `/root/move` 新增迁移中互斥：`migratingWindow === true || rootMoveInFlight === true` 时返回
+  **409** `code: "ROOT_MOVE_IN_PROGRESS"`；进入后置 `rootMoveInFlight = true`，
+  只有认领者（`claimedRootMove`）在外层 `finally` 复位，409/400 早退请求不会误清别的请求的占位。
+- `/scope/delete` 的 `scopeDeleteBusy` 同样改为只有认领者（`claimedScopeDelete`）在 `finally` 复位。
+
+### 回归与文档
+
+- 测试脚本 **118 → 125**：
+  - 12-22 补入 `selfcheck-enhancements-migrate`（10）、`selfcheck-enhancements-runtime`（126）；
+  - 12-24 新增 `selfcheck-mutation-tool-guard`（35）、`selfcheck-scope-rename-state-sync`（12）、
+    `selfcheck-enhancements-edge`（68）、`selfcheck-b5-migration-race`（52）、
+    `selfcheck-enhance-tab-status`（37）；
+  - 扩展 `selfcheck-query-nul`（25→40）、`selfcheck-serialize`（30→35）、
+    `selfcheck-enhancements`（42→101，11 个故障注入）。
+- 测试基建：`meta-mutation-test.mjs` 加 `isMainModule` 主入口守卫（`import` 不再触发变异）、
+  单实例锁、按 PID 的 `.mutbak` 备份与信号同步恢复；47 个变异锚点全匹配。
+- 本版 `run-all` **TOTAL=125 FAIL=0**；地图 / 文档 11 个校验器全部 exit 0。
+- 同步更新：`README.md`、包内 `README.md`、`docs/项目地图.md`（v36）、`docs/TESTING.md`、
+  `docs/TESTING-INDEX.md`、`docs/维护手册.md`、`docs/踩坑清单.md`、`docs/踩坑详录.md`、`CONTRIBUTING.md`。
+
 ## 1.4.6（2026-12-18）
 
 > **新增第 9 页签「增强功能」**（页内第一组「工具并发调用」）；

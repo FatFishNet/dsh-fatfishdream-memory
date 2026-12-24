@@ -5,7 +5,7 @@
 > 说明列取自各脚本**源码头部第一行注释**，跟着脚本走、不会另存漂移。
 > 想要「每条脚本完整讲什么、补过哪些盲区」的手工精编说明 → 见 [`TESTING.md`](TESTING.md)。
 
-**当前脚本数：120**
+**当前脚本数：125**
 
 | 脚本 | 种类 | 首行说明 |
 |---|---|---|
@@ -66,6 +66,7 @@
 | `selfcheck-concurrency` | 校验/回归 | 并发写入完整性测试（2026-11-17 新增）。 |
 | `selfcheck-concurrency-multiproc` | 校验/回归 | 真·多进程并发写测试（2026-11-17）。 |
 | `selfcheck-serialize` | 校验/回归 | `serialize()` 串行队列的行为回归（2026-11-17）。 |
+| `selfcheck-scope-rename-state-sync` | 校验/回归 | 自检：/scope/rename 的 state.json 同步失败必须显式报错（HTTP 500 partial），不许 200 假成功 |
 | `selfcheck-timer-disposer` | 校验/回归 | 延迟调度的资源纪律（待办 Z / W / Y 的回归，2026-11-28）。 |
 | `selfcheck-pointer-corrupt` | 校验/回归 | 指针文件与 state.json 的**损坏处理**（待办 D / G / A3 的回归，2026-11-28）。 |
 | `verify-l-ranges` | 校验/回归 | 核对文档里 `L####–####` 这种**区间写法**（2026-11-28）。 |
@@ -125,7 +126,11 @@
 | `selfcheck-c6-steerguard-cleanup` | 校验/回归 | C6：fatfishSteerGuard 会话键必须在 turn/end 清理（批 4 / C6，2026-12-14 新增）。 |
 | `selfcheck-route-hardening` | 校验/回归 | 2026-12-15 三项修复的**行为级**回归：policy 重建判据 / 删除令牌顺序 / UNC 拒收。 |
 | `faultinject-route-hardening` | 故障注入 | 故障注入：确认 `selfcheck-route-hardening.mjs` 的三段行为断言真的会变红（2026-12-15）。 |
-| `selfcheck-enhancements` | 校验/回归 | 增强功能（第 9 页签 + 工具并发调用提示段）回归（2026-12-18 新增）。 |
-| `selfcheck-enhancements-runtime` | 校验/回归 | 增强功能（第 9 页签 + 工具并发调用提示段）的运行时回归（2026-12-22 并入，源自 12-18 临时验证脚本）。 |
+| `selfcheck-enhancements` | 校验/回归 | 增强功能（第 9 页签 + 工具并发调用提示段 + 隐藏 wait_agent）回归（2026-12-18 新增）。 |
+| `selfcheck-enhancements-runtime` | 校验/回归 | 增强功能（第 9 页签 + 工具并发调用提示段 + 隐藏 wait_agent）的运行时回归（2026-12-22 并入，源自 12-18 临时验证脚本）。 |
 | `selfcheck-enhancements-migrate` | 校验/回归 | 增强功能的根目录迁移回归（2026-12-22 并入，源自 12-18 临时验证脚本）。 |
+| `selfcheck-enhancements-edge` | 校验/回归 | 自检：增强与迁移边界的五项隐匿缺陷修复（2026-12-24 P2-1～P2-5） |
+| `selfcheck-b5-migration-race` | 校验/回归 | 自检：B5 迁移窗口增强配置并发写 409、队列内检查在写盘之前与迁移前等待在途写的回归 |
+| `selfcheck-enhance-tab-status` | 校验/回归 | 自检：增强功能页两组开关状态行的真实渲染表达式行为矩阵（含故障注入自证） |
+| `selfcheck-mutation-tool-guard` | 校验/回归 | 自检：变异测试脚本的主入口守卫、单实例锁与中断恢复保护（不触发真实变异） |
 | `scripts-list` | 校验/回归 | 脚本索引生成器 / 新鲜度检查（批 5 精简版，2026-12-13）。 |

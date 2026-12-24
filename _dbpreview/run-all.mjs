@@ -286,7 +286,12 @@ export const SCRIPTS = [
   //   守的是「state.json 的读-改-写不会互相覆盖」。此前 serialize 只用在 2 处，
   //   registerProject / moveProject / /scope/rename 三条**没走锁** ——
   //   实测故障注入：去掉锁后并发注册 12 个项目，**12 个全丢**。
+  //   2026-12-24 补 P1-1：锁被占用时独立并发必须排队而非误判 SERIALIZE_REENTRY
+  //   （AsyncLocalStorage 区分同链重入与跨上下文并发），含副本注入自证（35 条断言）。
   'selfcheck-serialize',
+  // ★ 2026-12-24 新增（P1-2）：/scope/rename 库已改名但 state.json 同步失败时，
+  //   必须返回 HTTP 500 partial 而非 200 ok:true，client 对应 partial 红字分支不显示成功卡（12 条断言）。
+  'selfcheck-scope-rename-state-sync',
   // ★ 2026-11-28 新增（待办 Z / W / Y）：延迟调度的资源纪律。
   //   三件同一反模式：**做了动作，却不接住那个句柄/结果** ——
   //     Z 裸 ROLLBACK 会顶掉原始错误；
@@ -527,7 +532,8 @@ export const SCRIPTS = [
   // 导致「本该有结果的查询静默返回 0 条」。修复前没有任何断言守它。
   //
   // ⚠️ 它只改内存里的函数体，**不碰磁盘上的源文件** ——
-  //   所以可以和别的脚本并发跑，不需要 sha256 还原。
+  //   或临时目录里的源码副本，**不碰仓库文件** —— 不需要 sha256 还原。
+  //   2026-12-24 补 P1-4：直接调 listEntries/listArchive 断言 q 清洗后为空时返回 0 条（40 条断言）。
   'selfcheck-query-nul',
   // ★ 2026-11-20 新增：流水**漏记判据本身**的行为回归。
   //
@@ -922,17 +928,45 @@ export const SCRIPTS = [
   //   selfcheck 变红，且**指定对照组仍绿**（防止「红只是碰巧」）。
   //   ⚠️ 它改真实 index.js（跑完 sha256 逐字节还原），跑时不要并行改代码。
   'faultinject-route-hardening',
-  // ★ 2026-12-18 新增：增强功能（第 9 页签 + 工具并发调用提示段）。
+  // ★ 2026-12-18 新增（2026-12-24 扩第二个开关并补冲突审计回归）：增强功能（第 9 页签 + 工具并发调用提示段 + 隐藏 wait_agent）。
   //   纯逻辑（归一化 / 文案 / 文件缺失与坏 JSON 语义）+ 源码级（装载时闸门、
-  //   parseJson、路由、迁移搬文件、GUI 页签）+ 自带 2 个故障注入。
+  //   parseJson、路由、迁移搬文件、GUI 页签、disableWaitAgent 的
+  //   restrict({ deny: ['wait_agent'] }) / ctx.inject(['agents']) / agent.ctx.effect 清理、
+  //   A1 sticky、A2 restartRequired、A3 健康 13 项与 registrationErrors、B5 迁移等待、
+  //   B6 读错不覆盖）+ 自带 11 个故障注入（两个装载闸门、files、deny 名、sectionError 层级、
+  //   A1 成功清错、B6 闸门、B5 await、A2 公式、A3 健康恒 ok、FI⑪ disableWaitAgent
+  //   restartRequired 退回 effective；101 条断言，含 1 条锚点唯一）。
   //   ⚠️ 开关「重启后生效」：关闭时连 section 都不注册（零注入），不是注册后返回空串。
   'selfcheck-enhancements',
-  // ★ 2026-12-22 并入：增强功能的运行时回归（源自 12-18 临时验证脚本）。
+  // ★ 2026-12-22 并入（2026-12-24 扩第二个开关并补冲突审计回归）：增强功能的运行时回归（源自 12-18 临时验证脚本）。
   //   假 ctx 真调 apply() 与真实路由 handler：A 开启 / B 关闭 / C 缺文件 / D 坏 JSON /
-  //   E 缺 systemPrompt.section / F section 注册抛错；每场景断言记忆 context 与 /state health。
+  //   E 缺 systemPrompt.section / F section 注册抛错；G disableWaitAgent 开启（已有/新 agent
+  //   restrict、agent.ctx.effect 清理、卸载释放、agentsRestricted、不注册 agent/disposed）；H 关闭时零操作 + POST 契约
+  //   （disableWaitAgent / batchToolCalls / enabled 旧别名 / 400）；I restrict 抛错；
+  //   J 失败后新 agent 成功仍 sticky；K enhancements.json 读盘错误（目录）不覆盖；
+  //   L 等长 JSON + 精确同 mtime 下缓存失效与不回滚（P1-3）；
+  //   M registrationErrors 运行时故障注入（M1 整事件注册失败 → failed 恰为 ['event:tools/result']；
+  //   M2 同事件部分 handler 失败仍 attached 但按 regErr 判红；M3 全文件去注释扫描 agent/disposed
+  //   零注册 + PROBE 12 旧切片外变异 + 临时副本运行时自证）；
+  //   覆盖 A–M 十三个场景；每场景断言记忆 context 与 /state health（13 项；126 条断言）。
   'selfcheck-enhancements-runtime',
   //   根目录迁移回归：root/move 搬 enhancements.json、迁移后 GET/POST 指向新根、读盘缓存失效。
   'selfcheck-enhancements-migrate',
+  // ★ 2026-12-24 新增（P2-1～P2-5 + 复核补修）：增强与迁移边界回归 + 12 组副本/内存变异自证。
+  //   /root/move 409 互斥与 claimedRootMove（非认领请求不误清锁，含 scopeDeleteBusy 同构修复）、
+  //   disableWaitAgent effective 初值与 agentsScopeReady 诚实、POST 坏 JSON 400 / 超限 413 与流式早停、
+  //   client 部分挂载后关闭状态行与默认关闭不误报、非对象 JSON corrupt:true（68 条断言，全程临时目录）。
+  'selfcheck-enhancements-edge',
+  // ★ 2026-12-24 新增（P3 B5）：B5 迁移窗口 409 与队列内检查先于写盘、迁移前等待在途写的**行为级**回归。
+  //   写盘门闩冻结 atomicWrite、队列内 409、顺序断言（pos > 0 判据）、3 个副本变异区分入口/队列层；
+  //   52 条断言，全程临时目录，不碰真实记忆根。
+  'selfcheck-b5-migration-race',
+  // ★ 2026-12-24 新增（P3）：增强功能页两组开关状态行的真实渲染表达式行为矩阵（20 场景）+ 4 组内存故障注入自证。
+  //   只读 client.js 源码文本，不启动 DSH；37 条断言。
+  'selfcheck-enhance-tab-status',
+  // ★ 2026-12-24 新增（P0）：meta-mutation-test 主入口守卫、单实例锁与中断恢复保护。
+  //   import 不触发变异、--dry-run 匹配、活锁拒跑、恢复函数可用、未守卫副本自证（35 条断言）。
+  'selfcheck-mutation-tool-guard',
   // ★ 2026-12-15 批 5：脚本索引生成物新鲜度检查。生成 docs/TESTING-INDEX.md；
   //   SCRIPTS 或脚本首行注释变了却没 `--write`，这里就会红（生成物只能由生成器产出）。
   'scripts-list',

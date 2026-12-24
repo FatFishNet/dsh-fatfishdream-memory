@@ -199,6 +199,10 @@ const SELF_NAMES = new Set([
   //    真正的修法在 `appendDiag` 自己的 catch 里（`ensuredLogDir = undefined`），
   //    **不是**靠这个白名单。白名单只负责「这不是跨会话状态」这一个判断。
   'ensuredLogDir',
+  // 2026-12-24（P2-2）：`waitAgentToolHintLogged` 是进程内「工具名 wait_agent 未注册」
+  // 提示日志是否已打过的一次性去重标志（打一次就够，打 N 次只是刷日志）。
+  // 与 `c1ProbeDone` 同类：它只决定是否再写一条诊断日志，不承载任何会话/轮次的计算状态。
+  'waitAgentToolHintLogged',
 ])
 const suspicious = []
 for (let i = applyStart; i < applyEnd; i++) {

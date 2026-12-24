@@ -36,6 +36,7 @@ import { readFileSync, writeFileSync, statSync, statfsSync, appendFileSync, mkdi
 import { dirname, join, resolve, isAbsolute, basename, relative as relativePath } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { fileURLToPath } from 'node:url'
 
 // 数据库存储层（2026-11-13 起为主存储）。
@@ -67,6 +68,7 @@ import {
   BATCH_TOOL_CALLS_TEXT,
   normalizeEnhancements,
   isBatchToolCallsEnabled,
+  isDisableWaitAgentEnabled,
   readEnhancementsState,
   estimateTextTokens,
 } from './enhancements.mjs'
@@ -164,6 +166,9 @@ const healthState = {
   ok: false,
   total: 0,
   failed: [],
+  // 事件注册失败明细（2026-12-24，A3）：`safeOn` 失败时记录的原因，
+  // 由 `runHealthCheck` 写入，供 `/state` 的 health 与面板查看。
+  registrationErrors: [],
   checkedAt: undefined,
   // 心跳（2026-11-16 22:35）：最近一次周期心跳的时间戳（epoch ms）。
   //
@@ -541,6 +546,23 @@ let migrateWindowLog = () => {}
 
 /** 是否正处于迁移窗口（同步标志，不是 Promise 状态）。 */
 let migratingWindow = false
+
+/**
+ * 是否已有 `/root/move` 正在执行（2026-12-24 P2-1）。
+ * 与 `migratingWindow` 互补：从路由检查到 `beginMigrateWindow()` 同步不可交错；
+ * 同时 `migratingWindow === true` 也能拦下通过 `store.migrateWindow.begin()` 已开的窗口。
+ */
+let rootMoveInFlight = false
+
+/**
+ * 迁移根目录前等待在途的增强配置写入落盘（2026-12-24，B5）。
+ *
+ * 由 apply 装配为当前的 `enhancementWriteQueue`（闭包读取最新队列）。
+ * 迁移窗口的 409 只拦新请求；已经进入串行队列的写可能还在
+ * 「读旧根配置 → 写盘」途中。不等它，新根会复制到旧值。
+ * 默认 resolve：store 被独立使用（没有 apply）时也能正常迁移。
+ */
+let awaitEnhancementWrites = () => Promise.resolve()
 
 /** 窗口内已落旧库、还需补写进新库的写。 */
 const pendingReplay = []
@@ -1840,6 +1862,17 @@ async function promoteScriptIntegrity(scriptPath, log) {
   }
 }
 
+/**
+ * 注入路径的同步读缓存（组装回调必须同步返回）。
+ *
+ * 声明在 `atomicWrite` 之前：`atomicWrite` 每次落盘成功后必须
+ * `syncCache.delete(path)` 清掉对应缓存项（2026-12-24 P1-3）。
+ * 不清的后果：`readCached` 只看 `mtimeMs + size`，两次同字节数写落在
+ * 同一毫秒时命中旧缓存，`writeEnhancementConfig` 串行队列会把前一个
+ * 补丁静默回滚（实测 100 次出现 12 次）。
+ */
+const syncCache = new Map()
+
 async function atomicWrite(path, content) {
   await mkdir(dirname(path), { recursive: true })
   const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
@@ -1847,6 +1880,8 @@ async function atomicWrite(path, content) {
   // 2026-11-16：搬文件的逻辑抽到 replaceFile，两处共用。
   // 原来这里内联的 `unlink(path)` 是个数据丢失窗口，见 replaceFile 的注释。
   await replaceFile(temp, path)
+  // 2026-12-24：写后立刻失效缓存，避免紧随其后的 readCached 读到旧内容。
+  syncCache.delete(path)
 }
 
 /**
@@ -1974,9 +2009,6 @@ async function backupDbFile(from, to) {
     db.close()
   }
 }
-
-/** 注入路径的同步读缓存（组装回调必须同步返回）。 */
-const syncCache = new Map()
 
 function readCached(path) {
   try {
@@ -3218,13 +3250,17 @@ export function createStore(config) {
 
   let writeQueue = Promise.resolve()
 
-  /** 当前是否有一个 serialize 任务正在执行（同步标志，**不是** Promise 状态）。 */
-  let inSerialize = false
+  /**
+   * 当前正在执行的 serialize 任务令牌（仅在 `task()` 执行期间非空）。
+   * 配合下面的 `AsyncLocalStorage` 区分「真重入」与「锁忙时的合法并发」。
+   */
+  let currentOwner = null
+  const serializeAls = new AsyncLocalStorage()
 
   /**
    * 所有 `state.json` 读-改-写的唯一队列（D13）。
    *
-   * ⚠️ 2026-11-28 修（待办 J / A1）：**重入会永久死锁，且完全静默。**
+   * ⚠️ 2026-11-28 修（待办 J / A1）：**真重入会永久死锁，且完全静默。**
    *
    * 原实现是三行：
    *
@@ -3243,17 +3279,23 @@ export function createStore(config) {
    *   而不是把调用方挂在那里 —— 挂住的表现是「写记忆没生效，但一切看着正常」，
    *   属于硬约束 15 那类「该写却没写」的数据丢失形态。
    *
-   * ⚠️ 加锁/解锁必须放在 `try/finally` 里：`task()` 同步抛错时也要复位，
-   *   否则一次失败就把标志永久留成 true，之后**所有写入全部被误判为重入**。
-   *   那种坏法比原 bug 更隐蔽（原 bug 只卡一次，这个卡到底）。
+   * ⚠️ 2026-12-24 修（P1-1）：**区分真重入与锁忙时的并发调用。**
+   *   旧实现只用一个全局布尔 `inSerialize`，只要任务 1 还在 `await readState()`，
+   *   另一个独立调用方（别的会话启动、另一个 HTTP 请求）进来也会被当成重入直接
+   *   `SERIALIZE_REENTRY` 拒掉 —— `registerProject` 静默丢项目登记，`/scope/rename`
+   *   曾因此漏同步 `state.json`。生产里 6 处 serialize 任务内部都没有嵌套调用，
+   *   旧逻辑拒掉的全是合法并发。
+   *   现在用 `AsyncLocalStorage` 携带当前任务的 token：只有 `getStore() === currentOwner`
+   *   （同一执行链在任务内部再调）才判重入；其它异步上下文一律正常排队。
+   *   `finally` 里复位 `currentOwner = null`，任务结束后遗留的定时器回调再调也正常排队。
    *
    * @param {() => Promise<any>} task
    */
   function serialize(task) {
-    // 重入：立刻拒绝，并把「谁撞的」交给调用方留痕。
-    if (inSerialize) {
+    // 真重入：立刻拒绝，并把「谁撞的」交给调用方留痕（不污染 writeQueue）。
+    if (currentOwner !== null && serializeAls.getStore() === currentOwner) {
       const err = new Error(
-        'serialize() 不允许重入：锁内再调会永久死锁。' +
+        'serialize() 不允许重入：同一任务内部再调会永久死锁。' +
           '请把嵌套的那段逻辑并入同一次读-改-写，或拆成两个独立任务。',
       )
       err.code = 'SERIALIZE_REENTRY'
@@ -3268,14 +3310,17 @@ export function createStore(config) {
       return Promise.reject(err)
     }
 
-    const run = writeQueue.then(async () => {
-      inSerialize = true
-      try {
-        return await task()
-      } finally {
-        inSerialize = false
-      }
-    })
+    const token = Symbol('serialize-owner')
+    const run = writeQueue.then(() =>
+      serializeAls.run(token, async () => {
+        currentOwner = token
+        try {
+          return await task()
+        } finally {
+          currentOwner = null
+        }
+      }),
+    )
     writeQueue = run.then(() => undefined, () => undefined)
     return run
   }
@@ -4145,6 +4190,11 @@ export function createStore(config) {
     // 收集起来随返回值给上层，由它 diag 一条 —— 绝不静默丢失。
     const skippedEntries = []
 
+    // 迁移前等在途的增强配置写入落盘（2026-12-24，B5）。
+    // 必须放在复制根级文件**之前**：下面第 1 步会复制 enhancements.json，
+    // 若队列里的写还没落盘，新根拿到的是旧值，旧根的新值随后被丢弃。
+    await awaitEnhancementWrites()
+
     // 1. 根级文件
     //
     // ⚠️ memory.db 刻意不在这里 —— 它是二进制 SQLite 库，
@@ -4771,8 +4821,14 @@ export function apply(ctx, rawConfig = {}) {
   config.onSerializeReentry = ({ error }) => {
     diag('state-serialize-reentry-BLOCKED', {
       message: String(error?.message ?? error),
-      // 带上调用栈首帧，能直接定位是谁在锁内又调了一次
-      at: String(error?.stack ?? '').split('\n')[1]?.trim() ?? null,
+      // 2026-12-24 修：stack[0] 是 Error 行、stack[1] 永远是 serialize 自己的栈帧，
+      // 旧写法每条日志的 at 都一模一样；跳过前两帧，取真正调用方的 3 帧定位来源。
+      at:
+        String(error?.stack ?? '')
+          .split('\n')
+          .slice(2, 5)
+          .map((s) => s.trim())
+          .join(' | ') || null,
     })
   }
   const store = createStore(config)
@@ -5073,6 +5129,113 @@ export function apply(ctx, rawConfig = {}) {
         )
       }
     }, 'dsh-memory: batch-tool-calls section')
+  }
+
+  // ---- 增强功能②：隐藏 wait_agent（2026-12-24）----
+  //
+  // 用 DSH 原生的 `tools.restrict({ deny: ['wait_agent'] })` 把 wait_agent
+  // 从该 agent 的工具表隐藏（效果等同未注册；run_code 程序绑定同样生效；
+  // 限制随 agent scope 自动解除）。不注册工具、不写系统提示、不碰宿主内部 API。
+  // 与 batchToolCalls 一样只在装载时读一次配置；关闭时零操作
+  // （不 inject、不挂事件监听、不 diag）。
+  const disableWaitAgentAtMount = isDisableWaitAgentEnabled(enhancementsAtMount.config)
+  // 当前进程里限制是否真的挂上了（2026-12-24 P2-2：初值必须为 false，
+  // 只有 agents 服务注入就绪且本轮零失败才置 true —— 否则 ctx.inject 未回调 /
+  // 服务缺失时会因为「没抛错」误报 effective=true 与 health OK）。
+  let disableWaitAgentEffective = false
+  let waitAgentScopeReady = false
+  let disableWaitAgentError = null
+  // agent -> `tools.restrict()` 返回的释放函数；卸载时统一释放。
+  const waitAgentMasks = new Map()
+  let waitAgentToolHintLogged = false
+  /**
+   * 给单个 agent 挂上 wait_agent 限制（幂等）。
+   *
+   * ⚠️ 任何异常都必须吞掉并记录，绝不向上抛：本函数在 `agent/created`
+   * 监听器里同步调用，监听器抛错会让整个会话创建失败。
+   */
+  const restrictWaitAgent = (agent) => {
+    if (!disableWaitAgentAtMount) return
+    if (agent === null || agent === undefined) return
+    if (waitAgentMasks.has(agent)) return
+    try {
+      const tools = agent.ctx?.get?.('tools')
+      if (tools === undefined || typeof tools.restrict !== 'function') {
+        throw new Error('agent.ctx.get("tools").restrict 不可用')
+      }
+      const off = tools.restrict({ deny: ['wait_agent'] })
+      if (typeof off !== 'function') {
+        throw new Error('tools.restrict() 没有返回释放函数')
+      }
+      waitAgentMasks.set(agent, off)
+      // P2-2：deny 按宿主契约接受不存在的工具名（DSH 若把 wait_agent 改名会静默无效）。
+      // 只在支持 tools.get() 时查一次并记提示，绝不判失败 —— 有些预设本来就不含 wait_agent。
+      if (!waitAgentToolHintLogged && typeof tools.get === 'function') {
+        try {
+          if (!tools.get('wait_agent')) {
+            waitAgentToolHintLogged = true
+            diag('enhancement-wait-agent-tool-absent', {
+              hint: 'deny 目标 wait_agent 未在当前工具注册表出现（当前预设未提供，或宿主已改名）',
+            })
+          }
+        } catch {
+          /* 查询工具表失败不影响已挂上的 restrict */
+        }
+      }
+      // 失败是进程级 sticky，直到重启；成功不能把之前的失败抹掉。
+      // 因此成功分支只登记释放函数，不改 disableWaitAgentEffective /
+      // disableWaitAgentError（effective=true 只由下方 agents 注入完成后统一确认）。
+      //
+      // 清理改用 agent 自己的 ctx（2026-12-24，A3）：agent 销毁时随 scope
+      // 释放，不再依赖插件的 `agent/disposed` 监听。清理登记失败只记 diag，
+      // 绝不能让「清理登记失败」反过来把已经成功的 restrict 判成失败。
+      try {
+        agent.ctx.effect(
+          () => () => {
+            waitAgentMasks.delete(agent)
+          },
+          'dsh-memory: wait-agent mask entry',
+        )
+      } catch (cleanupError) {
+        diag('enhancement-wait-agent-cleanup-FAILED', {
+          message: String(cleanupError?.message ?? cleanupError),
+        })
+      }
+    } catch (error) {
+      disableWaitAgentEffective = false
+      disableWaitAgentError = String(error?.message ?? error)
+      diag('enhancement-wait-agent-FAILED', { message: disableWaitAgentError })
+      logger.warn?.(`[dsh-memory] 隐藏 wait_agent 失败：${disableWaitAgentError}`)
+    }
+  }
+  if (disableWaitAgentAtMount) {
+    ctx.effect(
+      () => () => {
+        for (const off of waitAgentMasks.values()) {
+          try {
+            off()
+          } catch {
+            /* 释放失败不影响插件卸载 */
+          }
+        }
+        waitAgentMasks.clear()
+      },
+      'dsh-memory: wait-agent masks',
+    )
+    // 装载时已在线的 agent 补挂（`agent/created` 只覆盖之后新建的）。
+    ctx.inject(['agents'], (scope) => {
+      try {
+        const list = scope?.agents?.list?.()
+        if (!Array.isArray(list)) throw new Error('scope.agents.list() 未返回数组')
+        waitAgentScopeReady = true
+        for (const agent of list) restrictWaitAgent(agent)
+        if (disableWaitAgentError === null) disableWaitAgentEffective = true
+      } catch (error) {
+        disableWaitAgentEffective = false
+        disableWaitAgentError = String(error?.message ?? error)
+        diag('enhancement-wait-agent-FAILED', { message: disableWaitAgentError })
+      }
+    })
   }
 
   // ---- L0 注入层：记忆内容 + 使用协议 ----
@@ -7798,6 +7961,9 @@ export function apply(ctx, rawConfig = {}) {
 
   // ---- 会话建立：落工作区脚本 + 登记项目 + 隔天整理提醒 ----
   safeOn('agent/created', async ({ agent, source }) => {
+    // 同步挂 wait_agent 限制（开关关闭时直接 return）：宿主会等监听器跑完
+    // 才放行首条消息，所以第一条请求前工具已隐藏。
+    restrictWaitAgent(agent)
     // ---- 工作区短命令脚本（2026-11-18）----
     //
     // ## 解决什么问题
@@ -8468,7 +8634,15 @@ export function apply(ctx, rawConfig = {}) {
 
     const readBody = async (req) => {
       const chunks = []; let total = 0
-      for await (const c of req) { total += c.length; if (total > MAX_REQUEST_BODY_BYTES) throw new Error('请求体过大（上限 8MB）'); chunks.push(c) }
+      for await (const c of req) {
+        total += c.length
+        if (total > MAX_REQUEST_BODY_BYTES) {
+          const err = new Error('请求体过大（上限 8MB）')
+          err.code = 'BODY_TOO_LARGE'
+          throw err
+        }
+        chunks.push(c)
+      }
       // 2026-12-11：解析/校验逻辑抽到顶层纯函数 `interpretRequestBody`（便于单测 + 故障注入）。
       // 这里仍保留**流式早停**：超上限立刻抛，不把超大 body 全读进内存。
       //
@@ -8648,6 +8822,9 @@ export function apply(ctx, rawConfig = {}) {
         kind: 'exact',
         path: '/api/dsh-memory/scope/delete/delete',
         handler: async (req, res) => {
+          // 2026-12-24：与 rootMoveInFlight 同构 —— 只有本请求认领过 busy 才在 finally 复位，
+          // 否则并发进来的 409 请求也会把别人持有的锁清成 false。
+          let claimedScopeDelete = false
           try {
             if (!dbStoreExists()) return json(res, 400, { ok: false, error: '记忆库不可用' })
             if (req.method !== 'POST') {
@@ -8665,6 +8842,7 @@ export function apply(ctx, rawConfig = {}) {
             // `finally` 在内层 try 里，busy 不会复位 → 删除功能永久卡住。
             // 现在：同步占位 → 外层 finally 保证复位。
             scopeDeleteBusy = true
+            claimedScopeDelete = true
             const body = await readBody(req)
             const scope = typeof body.scope === 'string' ? body.scope.trim() : ''
             const before = dbStore.snapshotScope(scope)
@@ -8753,7 +8931,7 @@ export function apply(ctx, rawConfig = {}) {
             json(res, 400, { ok: false, error: String(error?.message ?? error) })
           } finally {
             // 无论成功 / 校验失败 / readBody 抛错，都必须复位，否则删除功能永久卡在 409。
-            scopeDeleteBusy = false
+            if (claimedScopeDelete) scopeDeleteBusy = false
           }
         },
       },
@@ -8764,10 +8942,26 @@ export function apply(ctx, rawConfig = {}) {
     // 开关重启后生效：GET 返回文件里的保存值 + 当前进程实际生效值；
     // POST 只写文件，不改变运行中的 section。
     let enhancementWriteQueue = Promise.resolve()
-    const writeEnhancementConfig = (enabled) => {
+    // 迁移前等待在途写入：闭包读取最新队列，由 migrateRoot 调用（B5）。
+    awaitEnhancementWrites = () => enhancementWriteQueue
+    /** 把补丁合并进当前配置后落盘（串行队列，避免并发 POST 互相覆盖）。 */
+    const writeEnhancementConfig = (patch) => {
       const run = enhancementWriteQueue.then(async () => {
+        // 队列里的写可能晚于窗口打开才轮到：POST 开头那层预检查拦不住它。
+        // 此时必须拒绝，否则会写旧根，迁移复制完 enhancements.json 后新根
+        // 仍是旧值（B5）。
+        if (migratingWindow === true) {
+          const error = new Error('记忆根目录正在迁移，请等迁移完成后再切换增强功能')
+          error.code = 'ENHANCEMENT_MIGRATING'
+          throw error
+        }
         const current = readEnhancementsConfig()
-        const next = normalizeEnhancements({ ...current.config, batchToolCalls: enabled })
+        // 读盘错误（不是 JSON 损坏）时绝不能拿默认配置合并后写回 ——
+        // 那会把用户已有配置覆盖成默认值（B6）。损坏仍按原设计写干净文件。
+        if (current.error && current.corrupt !== true) {
+          throw new Error(`读取增强功能配置失败：${current.error}`)
+        }
+        const next = normalizeEnhancements({ ...current.config, ...patch })
         await atomicWrite(enhancementsPath(), `${JSON.stringify(next, null, 2)}\n`)
         return next
       })
@@ -8776,14 +8970,26 @@ export function apply(ctx, rawConfig = {}) {
     }
     const enhancementPayload = (state) => {
       const saved = state.config.batchToolCalls === true
+      const savedWaitAgent = state.config.disableWaitAgent === true
+      // restartRequired 表示「保存值与本进程装载时的值不同，重启后生效」。
+      // 不拿 effective 比较：注册失败导致的 effective=false 不是「待重启」，
+      // 重启也修不好（由 health 的 enhancement:* 项报告），否则会被误报成待重启。
       return {
         ok: true,
         batchToolCalls: {
           enabled: saved,
           effective: batchToolCallsEffective,
-          restartRequired: saved !== batchToolCallsEffective,
+          restartRequired: saved !== batchToolCallsAtMount,
           bytes: Buffer.byteLength(BATCH_TOOL_CALLS_TEXT, 'utf8'),
           textTokensEst: estimateTextTokens(BATCH_TOOL_CALLS_TEXT),
+        },
+        disableWaitAgent: {
+          enabled: savedWaitAgent,
+          effective: disableWaitAgentEffective,
+          restartRequired: savedWaitAgent !== disableWaitAgentAtMount,
+          error: disableWaitAgentError,
+          agentsRestricted: waitAgentMasks.size,
+          agentsScopeReady: waitAgentScopeReady,
         },
         corrupt: state.corrupt === true,
         sectionError: batchToolCallsSectionError,
@@ -9939,6 +10145,9 @@ export function apply(ctx, rawConfig = {}) {
           // 取一次快照，此后整条路径都用它。
           const sourceRoot = store.root
           let rawTarget = ''
+          // 2026-12-24（复核 🔴1）：只有本请求真正认领了 rootMoveInFlight，才在外层 finally 复位。
+          // 否则请求 A 关窗后还在 await editor.edit 时，请求 B 因 405/400/409 提前 return 也会把 A 的占位清掉。
+          let claimedRootMove = false
           try {
             // ⚠️ 最危险的写路由：误触发会真的搬走整个记忆目录。
             // 空 body 会让 target 变成空串 → 走 expandRoot 的默认值分支，
@@ -9975,6 +10184,19 @@ export function apply(ctx, rawConfig = {}) {
             if (rawTarget === '' || !looksAbsolute) {
               return json(res, 400, { ok: false, error: '需要绝对路径（或用 ~ 开头的路径）' })
             }
+            // 2026-12-24 P2-1：并发 /root/move 互斥。
+            // 从这里的检查到 beginMigrateWindow() 之间没有任何 await（同步原子段），
+            // 两个并发请求不会同时越过检查。否则第二次 begin 会清空第一次的
+            // pendingReplay，先完成者还会提前 endMigrateWindow 关窗并覆盖根路径。
+            if (migratingWindow === true || rootMoveInFlight === true) {
+              return json(res, 409, {
+                ok: false,
+                code: 'ROOT_MOVE_IN_PROGRESS',
+                error: '已有根目录迁移正在进行中，请等它完成后再试',
+              })
+            }
+            rootMoveInFlight = true
+            claimedRootMove = true
             // ⚠️ 待办 B（2026-12-03）：**开窗必须在这里，不能只罩 migrateRoot。**
             //
             // 真实窗口是「migrateRoot 定格快照 → rebindDbStore 完成」，
@@ -10100,6 +10322,9 @@ export function apply(ctx, rawConfig = {}) {
               sourceRoot,
               sourceIntact: true,
             })
+          } finally {
+            // 无论成功 / 失败 / 中途 return 都释放根迁移占位（关窗在内部 finally 已完成）。
+            if (claimedRootMove) rootMoveInFlight = false
           }
         },
       },
@@ -10281,7 +10506,22 @@ export function apply(ctx, rawConfig = {}) {
                 stateSynced = { key, scope: key === to ? null : to }
               })
             } catch (error) {
-              logger.warn?.(`[dsh-memory] scope 改名后同步 state.json 失败：${error?.message ?? error}`)
+              // 2026-12-24 修（P1-2）：库已改名但 state.json 没同步时，绝不能再返回
+              // `200 ok:true` —— 旧行为只 logger.warn，GUI 仍显示迁移成功且静默写保证语，
+              // 导致库在新 scope、state.json 仍指旧 scope（项目结论看起来「消失」）。
+              const msg = String(error?.message ?? error)
+              logger.warn?.(`[dsh-memory] scope 改名后同步 state.json 失败：${msg}`)
+              diag('scope-rename-state-sync-FAILED', { from, to, message: msg })
+              return json(res, 500, {
+                ...result,
+                // 注意放在 ...result 之后：result 自带 ok:true，不能被它覆盖回成功。
+                ok: false,
+                partial: true,
+                renamed: true,
+                error: `数据库已改名为「${to}」，但 state.json 映射同步失败：${msg}`,
+                stateSynced: null,
+                stateSyncError: msg,
+              })
             }
 
             json(res, 200, { ok: true, ...result, stateSynced })
@@ -10338,14 +10578,49 @@ export function apply(ctx, rawConfig = {}) {
               })
             }
             const body = await readBody(req)
-            if (typeof body?.enabled !== 'boolean') {
-              return json(res, 400, { ok: false, error: 'enabled 必须是布尔值' })
+            if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+              return json(res, 400, { ok: false, error: '请求体必须是 JSON 对象' })
             }
-            const next = await writeEnhancementConfig(body.enabled)
+            const has = (key) => Object.prototype.hasOwnProperty.call(body, key)
+            const patch = {}
+            // batchToolCalls：新字段名；enabled 是旧别名（仅当 batchToolCalls 未给出时生效）。
+            if (has('batchToolCalls')) {
+              if (typeof body.batchToolCalls !== 'boolean') {
+                return json(res, 400, { ok: false, error: 'batchToolCalls 必须是布尔值' })
+              }
+              patch.batchToolCalls = body.batchToolCalls
+            }
+            if (has('enabled')) {
+              if (typeof body.enabled !== 'boolean') {
+                return json(res, 400, {
+                  ok: false,
+                  error: 'enabled 必须是布尔值（旧别名，等价于 batchToolCalls）',
+                })
+              }
+              if (patch.batchToolCalls === undefined) patch.batchToolCalls = body.enabled
+            }
+            if (has('disableWaitAgent')) {
+              if (typeof body.disableWaitAgent !== 'boolean') {
+                return json(res, 400, { ok: false, error: 'disableWaitAgent 必须是布尔值' })
+              }
+              patch.disableWaitAgent = body.disableWaitAgent
+            }
+            if (Object.keys(patch).length === 0) {
+              return json(res, 400, {
+                ok: false,
+                error:
+                  '没有可写入的开关：需要 batchToolCalls 或 disableWaitAgent（布尔值；enabled 是 batchToolCalls 的旧别名）',
+              })
+            }
+            const next = await writeEnhancementConfig(patch)
+            const savedWaitAgent = next.disableWaitAgent === true
             diag('enhancement-saved', {
               enabled: next.batchToolCalls,
               effective: batchToolCallsEffective,
-              restartRequired: next.batchToolCalls !== batchToolCallsEffective,
+              restartRequired: next.batchToolCalls !== batchToolCallsAtMount,
+              disableWaitAgent: savedWaitAgent,
+              disableWaitAgentEffective,
+              disableWaitAgentRestartRequired: savedWaitAgent !== disableWaitAgentAtMount,
             })
             return json(res, 200, enhancementPayload({
               config: next,
@@ -10353,6 +10628,20 @@ export function apply(ctx, rawConfig = {}) {
               corrupt: false,
             }))
           } catch (error) {
+            if (error?.code === 'ENHANCEMENT_MIGRATING') {
+              return json(res, 409, {
+                ok: false,
+                error: '记忆根目录正在迁移，请等迁移完成后再切换增强功能',
+              })
+            }
+            // 2026-12-24 P2-3：readBody/interpretRequestBody 抛出的输入错误是客户端 4xx，
+            // 不该落进通用 500（原先 handler 里 L10475 的 400 检查成了死分支）。
+            if (error?.code === 'BODY_TOO_LARGE') {
+              return json(res, 413, { ok: false, error: String(error?.message ?? error) })
+            }
+            if (error?.code === 'INVALID_BODY_JSON' || error?.code === 'INVALID_BODY_TYPE') {
+              return json(res, 400, { ok: false, error: String(error?.message ?? error) })
+            }
             json(res, 500, { ok: false, error: String(error?.message ?? error) })
           }
         },
@@ -10436,7 +10725,15 @@ export function apply(ctx, rawConfig = {}) {
       ]
       for (const name of expectedEvents) {
         const attached = attachedEvents.has(name)
-        checks.push({ name: `event:${name}`, ok: attached })
+        // 注册失败原因由 safeOn 记进 registrationErrors（`事件名: 原因`）。
+        // 同一事件可能挂多个 handler（如 session/event），只要有一条失败就
+        // 不能算全好；把原因放进 detail 让日志/面板能看出坏在哪。
+        const regErr = registrationErrors.find((e) => e.startsWith(`${name}: `))
+        checks.push({
+          name: `event:${name}`,
+          ok: attached && regErr === undefined,
+          detail: regErr ?? '',
+        })
       }
 
       // 2. 注入层
@@ -10504,6 +10801,27 @@ export function apply(ctx, rawConfig = {}) {
         detail: writableProbe.ok ? '' : writableProbe.message,
       })
 
+      // 7. 增强功能（2026-12-24，A3）：装载时开启就必须真的生效。
+      //    新增在原有 11 项之后，不改前面各项的名称与顺序。
+      //    batchToolCalls 失败原因在 batchToolCallsSectionError；
+      //    disableWaitAgent 的失败是进程级 sticky，记在 disableWaitAgentError。
+      checks.push({
+        name: 'enhancement:batchToolCalls',
+        ok: !batchToolCallsAtMount || batchToolCallsEffective,
+        detail: batchToolCallsSectionError ?? '',
+      })
+      checks.push({
+        name: 'enhancement:disableWaitAgent',
+        ok:
+          !disableWaitAgentAtMount ||
+          (disableWaitAgentEffective && disableWaitAgentError === null),
+        detail:
+          disableWaitAgentError ??
+          (disableWaitAgentAtMount && !waitAgentScopeReady
+            ? 'agents 服务注入未就绪（ctx.inject 回调未执行或 agents 不可用）'
+            : ''),
+      })
+
       const failed = checks.filter((c) => !c.ok)
 
       // ★ 2026-12-14：明细里带上 `detail`（若该检查项提供了）。
@@ -10521,6 +10839,7 @@ export function apply(ctx, rawConfig = {}) {
       healthState.ok = failed.length === 0
       healthState.total = checks.length
       healthState.failed = failed.map((c) => c.name)
+      healthState.registrationErrors = [...registrationErrors]
       healthState.checkedAt = new Date().toISOString()
       healthState.detail = checks.map(detailOf)
 
@@ -10528,6 +10847,9 @@ export function apply(ctx, rawConfig = {}) {
         total: checks.length,
         failed: failed.length,
         detail: checks.map(detailOf),
+        ...(registrationErrors.length > 0
+          ? { registrationErrors: [...registrationErrors] }
+          : {}),
       })
 
       if (failed.length > 0) {
@@ -11548,12 +11870,19 @@ function classifyCloseResult(closed, closeThrew = false) {
  */
 export const MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024
 export function interpretRequestBody(buffer, maxBytes = MAX_REQUEST_BODY_BYTES) {
-  if (buffer.length > maxBytes) throw new Error('请求体过大（上限 8MB）')
+  // 2026-12-24 P2-3：错误对象带 code，让路由能把「输入不合法」映射 400/413 而不是一律 500。
+  if (buffer.length > maxBytes) {
+    const err = new Error('请求体过大（上限 8MB）')
+    err.code = 'BODY_TOO_LARGE'
+    throw err
+  }
   let parsed
   try {
     parsed = parseJson(buffer.toString('utf8') || '{}')
   } catch (e) {
-    throw new Error(`请求体不是合法 JSON：${String(e?.message ?? e)}`)
+    const err = new Error(`请求体不是合法 JSON：${String(e?.message ?? e)}`)
+    err.code = 'INVALID_BODY_JSON'
+    throw err
   }
   // ⚠️ 2026-12-14（Y7）：**数组也要拒**。
   //
@@ -11569,7 +11898,9 @@ export function interpretRequestBody(buffer, maxBytes = MAX_REQUEST_BODY_BYTES) 
   // 判据：合法请求体只有两种形态 —— `{}` 或 `{"k":v,...}`。
   // 数组、字符串、数字、布尔、null 一律拒（它们都不是「对象」的语义）。
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('请求体必须是 JSON 对象')
+    const err = new Error('请求体必须是 JSON 对象')
+    err.code = 'INVALID_BODY_TYPE'
+    throw err
   }
   return parsed
 }

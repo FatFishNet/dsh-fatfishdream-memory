@@ -36,9 +36,23 @@
  * 做法见 `_dbpreview/faultinject-batch5-20261117.mjs` 的同款思路，
  * 但这里不碰磁盘上的源文件 —— 改为在内存里对抽出的函数体做替换，
  * 所以不需要 sha256 还原，也不会和其他脚本抢文件。
+ *
+ * ## 2026-12-24 增补（P1-4：空查询不能退化成全量）
+ *
+ * 上面 ①/② 只测了 `buildMatchQuery` 本身；② 里的 `matchCount` 还替调用方
+ * 写了 `if (mq === null) return 0`，于是**从没测过生产方法拿到 null 后怎么办**。
+ * 结果 `listEntries` / `listArchive` 把 null 当「没有查询词」，`q='   '`
+ * 或 `q='\u0000'` 直接返回全表。本文件为此新增：
+ *   - ②-b：用临时库 + 真实 `createDbStore`，断言空查询返回 0 条、
+ *          空 q / 不传 q 仍返回全部、正常词仍能命中；
+ *   - ④：把插件 `*.mjs` 拷到临时目录，删掉副本里两处空查询护栏，
+ *        跑同一批 store 级断言，必须至少 5 条变红（证明断言不是恒真）。
+ * 全程只用系统临时目录，不碰仓库里的 `db-store.mjs` 与任何真实库。
  */
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..')
@@ -194,6 +208,108 @@ console.log('\n=== ② 真实 FTS5：MATCH 不再抛错 ===\n')
   db.close()
 }
 
+// ---------------------------------------------------------------- ②-b 真实 store 方法
+//
+// 2026-12-24（P1-4）：契约见 `db-schema.mjs` 的 `buildMatchQuery` —— 清洗后
+// 没有词可查时返回 null，**调用方必须返回 0 条**，不能漏掉过滤条件退化成全表。
+// 这里直接调真实 `createDbStore` 的 `listEntries` / `listArchive`。
+// 用系统临时目录里的临时库，不碰用户的 `memory.db`。
+
+const STORE_PATH = path.join(ROOT, 'dsh-fatfishdream-memory', 'db-store.mjs')
+const STORE_SEED_SCOPE = 'projA'
+// 2026-12-24 P1-4 在 listEntries / listArchive 各加 1 行；④ 靠它做副本故障注入。
+// 注意：注释里不要出现这段完整字符串，否则 split 计数会超过 2。
+const GUARD_LINE = 'if (!mq) return { rows: [], total: 0 }'
+
+/**
+ * 对任意一个 store 对象跑「空查询」断言组。
+ * 返回 [{ name, ok, detail }]，不直接 check —— ④ 的副本也要用同一批判定，
+ * 只统计变红条数，不污染主断言的 pass/fail。
+ */
+function checkStoreEmptyQuery(store) {
+  const out = []
+  const probe = (name, fn) => {
+    try {
+      const { ok, detail } = fn()
+      out.push({ name, ok: !!ok, detail: detail ?? '' })
+    } catch (e) {
+      out.push({ name, ok: false, detail: `抛错：${e?.message ?? e}` })
+    }
+  }
+  const shape = (r) => `rows=${r?.rows?.length} total=${r?.total}`
+  const expectEmpty = (name, fn) => probe(name, () => {
+    const r = fn()
+    return { ok: r?.rows?.length === 0 && r?.total === 0, detail: shape(r) }
+  })
+  const expectCount = (name, fn, want) => probe(name, () => {
+    const r = fn()
+    return { ok: r?.rows?.length === want && r?.total === want, detail: shape(r) }
+  })
+  const expectHit = (name, fn) => probe(name, () => {
+    const r = fn()
+    return { ok: (r?.rows?.length ?? 0) > 0 && (r?.total ?? 0) > 0, detail: shape(r) }
+  })
+
+  // a–e：q 非空但清洗后为空 —— 必须是空结果，不能返回全量 2 条
+  expectEmpty("a) listEntries logs q='   ' → 空", () =>
+    store.listEntries('logs', { scope: STORE_SEED_SCOPE, q: '   ' }))
+  expectEmpty("b) listEntries logs q='\\u0000' → 空", () =>
+    store.listEntries('logs', { scope: STORE_SEED_SCOPE, q: '\u0000' }))
+  expectEmpty("c) listEntries logs q='\\u0000\\u0001' → 空", () =>
+    store.listEntries('logs', { scope: STORE_SEED_SCOPE, q: '\u0000\u0001' }))
+  expectEmpty("d) listArchive q='   ' → 空", () =>
+    store.listArchive({ scope: STORE_SEED_SCOPE, q: '   ' }))
+  expectEmpty("e) listArchive q='\\u0000' → 空", () =>
+    store.listArchive({ scope: STORE_SEED_SCOPE, q: '\u0000' }))
+
+  // f：反向对照 —— 空 q / 不传 q 仍是「不筛选」，不能被误伤成恒空
+  expectCount("f1) listEntries logs q='' 仍返回全部 2 条", () =>
+    store.listEntries('logs', { scope: STORE_SEED_SCOPE, q: '' }), 2)
+  expectCount('f2) listEntries logs 不传 q 仍返回全部 2 条', () =>
+    store.listEntries('logs', { scope: STORE_SEED_SCOPE }), 2)
+  expectCount("f3) listArchive q='' 仍返回全部 2 条", () =>
+    store.listArchive({ scope: STORE_SEED_SCOPE, q: '' }), 2)
+  expectCount('f4) listArchive 不传 q 仍返回全部 2 条', () =>
+    store.listArchive({ scope: STORE_SEED_SCOPE }), 2)
+
+  // g：正常词查询还能命中，证明 FTS 没有被改成恒空
+  expectHit("g1) listEntries logs q='沙箱' 仍能命中", () =>
+    store.listEntries('logs', { scope: STORE_SEED_SCOPE, q: '沙箱' }))
+  expectHit("g2) listArchive q='沙箱' 仍能命中", () =>
+    store.listArchive({ scope: STORE_SEED_SCOPE, q: '沙箱' }))
+
+  return out
+}
+
+console.log('\n=== ②-b 真实 store 方法：清洗后为空的查询必须返回 0 条 ===\n')
+
+{
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-query-nul-'))
+  let store = null
+  try {
+    const mod = await import(pathToFileURL(STORE_PATH).href)
+    store = mod.createDbStore(path.join(tmpRoot, 'query-nul.db'), {}, () => {})
+    store.appendLog(STORE_SEED_SCOPE, '沙箱测试 第一条', {
+      topic: '技术讨论', summary: '沙箱测试种子', keywords: '沙箱',
+    })
+    store.appendLog(STORE_SEED_SCOPE, '第二条普通流水', {
+      topic: '技术讨论', summary: '普通种子',
+    })
+    const arch1 = store.appendArchive({ scope: STORE_SEED_SCOPE, role: 'user', text: '原文沙箱' })
+    const arch2 = store.appendArchive({ scope: STORE_SEED_SCOPE, role: 'assistant', text: '另一段原文' })
+    check('种子数据写入成功（2 条 logs + 2 条 archive）',
+      arch1.written === true && arch2.written === true,
+      `archive: ${JSON.stringify(arch1)} / ${JSON.stringify(arch2)}`)
+
+    for (const result of checkStoreEmptyQuery(store)) {
+      check(result.name, result.ok, result.detail)
+    }
+  } finally {
+    try { store?.close() } catch {}
+    fs.rmSync(tmpRoot, { recursive: true, force: true })
+  }
+}
+
 // ---------------------------------------------------------------- ③ 故障注入自证
 //
 // AGENTS.md 的硬规矩：新增断言必须能证明它会红。
@@ -239,6 +355,63 @@ console.log('\n=== ③ 自证：撤掉清洗后断言必须变红 ===\n')
     }
     check('撤掉清洗后真实 FTS5 会抛错（证明 ② 的断言能红）', threw === true)
     db2.close()
+  }
+}
+
+// ---------------------------------------------------------------- ④ 自证：副本故障注入
+//
+// 2026-12-24（P1-4）：把插件 `*.mjs` 全部拷到临时目录 `pkg/`，
+// 在**副本**的 `db-store.mjs` 里删掉 ②-b 守的那两行护栏，再用同一批
+// store 级断言去跑副本 —— 至少 5 条必须变红。
+// 全程不碰仓库里的 `db-store.mjs`，也不需要还原。
+
+console.log('\n=== ④ 自证：撤掉 db-store 的两处空查询护栏后，store 级断言必须变红 ===\n')
+
+{
+  const repoStoreSrc = fs.readFileSync(STORE_PATH, 'utf8')
+  const repoGuardCount = repoStoreSrc.split(GUARD_LINE).length - 1
+  check('护栏锚点在 db-store.mjs 中恰好出现 2 次', repoGuardCount === 2, `出现 ${repoGuardCount} 次`)
+
+  const tmpPkgRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-query-nul-mut-'))
+  const pkgDir = path.join(tmpPkgRoot, 'pkg')
+  try {
+    fs.mkdirSync(pkgDir, { recursive: true })
+    const pluginDir = path.join(ROOT, 'dsh-fatfishdream-memory')
+    for (const name of fs.readdirSync(pluginDir)) {
+      if (name.endsWith('.mjs')) fs.copyFileSync(path.join(pluginDir, name), path.join(pkgDir, name))
+    }
+    const mutatedStorePath = path.join(pkgDir, 'db-store.mjs')
+    const mutatedSrc = fs.readFileSync(mutatedStorePath, 'utf8')
+    const guardCount = mutatedSrc.split(GUARD_LINE).length - 1
+    check('护栏锚点在副本中恰好出现 2 次（否则无法自证）', guardCount === 2, `出现 ${guardCount} 次`)
+
+    if (repoGuardCount !== 2 || guardCount !== 2) {
+      console.log('   ⚠️ 锚点次数不为 2，跳过副本故障注入（上面已有 FAIL，本段无法自证）')
+    } else {
+      fs.writeFileSync(mutatedStorePath, mutatedSrc.split(GUARD_LINE).join(''), 'utf8')
+      let mutantStore = null
+      try {
+        const mod = await import(pathToFileURL(mutatedStorePath).href)
+        mutantStore = mod.createDbStore(path.join(tmpPkgRoot, 'mutant.db'), {}, () => {})
+        mutantStore.appendLog(STORE_SEED_SCOPE, '沙箱测试 第一条', {
+          topic: '技术讨论', summary: '沙箱测试种子', keywords: '沙箱',
+        })
+        mutantStore.appendLog(STORE_SEED_SCOPE, '第二条普通流水', {
+          topic: '技术讨论', summary: '普通种子',
+        })
+        mutantStore.appendArchive({ scope: STORE_SEED_SCOPE, role: 'user', text: '原文沙箱' })
+        mutantStore.appendArchive({ scope: STORE_SEED_SCOPE, role: 'assistant', text: '另一段原文' })
+        const reds = checkStoreEmptyQuery(mutantStore).filter((r) => !r.ok)
+        for (const r of reds) console.log(`   红: ${r.name} — ${r.detail}`)
+        check('撤掉护栏后至少 5 条 store 级断言变红（证明新断言能抓到这个 bug）',
+          reds.length >= 5,
+          `变红 ${reds.length} 条：${reds.map((r) => r.name).join('；')}`)
+      } finally {
+        try { mutantStore?.close() } catch {}
+      }
+    }
+  } finally {
+    fs.rmSync(tmpPkgRoot, { recursive: true, force: true })
   }
 }
 

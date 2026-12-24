@@ -32,7 +32,13 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
 import { runCaptured } from './lib-spawn-capture.mjs'
+
+// 2026-12-24（P0 事故后）：把脚本位置与仓库根钉成常量，
+// 后续所有读写都用绝对路径（不再依赖 process.cwd()）。
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const REPO = path.resolve(HERE, '..')
 
 // ⚠️ 2026-12-12 修（C 盘污染事故）：变异体里**不许出现盘符绝对路径**。
 //
@@ -69,36 +75,21 @@ function sha256(text) {
   return createHash('sha256').update(text, 'utf8').digest('hex')
 }
 
-// ---- 启动自检：上一轮若被 kill，finally 可能没执行 ----
-//
-// 残留的 .mutbak 是**危险信号**：说明磁盘上的生产文件可能仍是被改坏的状态。
-// 此时跑变异测试只会让「坏文件」被当成「原文」备份一次，把问题固化。
-const leftover = []
-;(function scanLeftovers() {
-  const dir = 'dsh-fatfishdream-memory'
-  if (!fs.existsSync(dir)) return
-  for (const f of fs.readdirSync(dir)) {
-    if (f.endsWith('.mutbak')) leftover.push(`${dir}/${f}`)
-  }
-})()
+// 供自检脚本只读引用（对照恢复前的原文哈希）
+export { sha256 }
 
-if (leftover.length > 0) {
-  console.log('💥 检测到上一轮残留的备份文件，拒绝运行：')
-  for (const f of leftover) console.log(`   - ${f}`)
-  console.log('')
-  console.log('这说明上一次运行被中断（进程被 kill），生产文件可能还停在被改坏的状态。')
-  console.log('处理顺序：')
-  console.log('  1. 检查该生产文件是否异常（git diff 看差异）')
-  console.log('  2. 需要恢复就 `git checkout -- <文件>`（工作区必须干净才安全）')
-  console.log('  3. 确认无误后删除 .mutbak，再重跑本脚本')
-  process.exit(1)
-}
+// ---- 残留扫描与启动自检（2026-12-24 从顶层移入函数）----
+//
+// 事故背景：今天 19:24 一个代理只想 `import()` 读 MUTATIONS，却因为本文件顶层
+// 直接扫描 → 改文件 → 跑回归 → process.exit，导致生产源码被改坏、.mutbak 残留。
+// 所以顶层只保留常量与纯函数声明；残留扫描 / dry-run / 变异循环全部收进 main()，
+// 并且只有主入口守卫 isMainModule() 为真才调用。见 MUTATIONS 之后的实现。
 
 // 变异清单：每项改一处特定的语义，看测试能不能抓到。
 //
 // 选取原则：**只挑「改坏了会真的出错」的点**，
 // 不挑格式/注释（那些改了本来就不该让测试红）。
-const MUTATIONS = [
+export const MUTATIONS = [
   {
     id: 'scrubber-guard',
     file: 'dsh-fatfishdream-memory/client.js',
@@ -696,45 +687,178 @@ const MUTATIONS = [
   },
 ]
 
-// ---- --dry-run：只列出会改哪里，不动任何文件 ----
+// ---- 2026-12-24（P0）：主入口守卫、单实例锁、残留扫描、中断恢复 ----
 //
-// 2026-11-15 加。这个工具是唯一会改生产文件的脚本，
-// 需要一个「先看看会动什么」的开关。放在 MUTATIONS 之后是有意的：
-// 引用 const 声明必须先声明后使用，否则 TDZ 报错。
-if (process.argv.includes('--dry-run')) {
-  console.log('=== 变异测试（DRY-RUN）：只列出会改哪里，不动任何文件 ===\n')
-  let matchedAll = 0
-  for (const m of MUTATIONS) {
-    let matched = false
-    try {
-      matched = fs.readFileSync(m.file, 'utf8').includes(m.from)
-    } catch {
-      matched = false
-    }
-    if (matched) matchedAll += 1
-    console.log(`  ${m.id.padEnd(26)} ${m.file}`)
-    console.log(`    ${m.desc}`)
-    console.log(`    变异点${matched ? '已匹配 ✅' : '未匹配 ⚠️（源码变了，真跑会是 SKIP）'}`)
-  }
-  console.log(`\n共 ${MUTATIONS.length} 个变异，${matchedAll} 个变异点已匹配。`)
-  console.log('去掉 --dry-run 才会真的改文件。')
-  // ⚠️ 2026-11-16 改：原来无条件 exit(0)，于是「锚点失配」在自动检查里看不见。
-  //
-  // 它虽然不改文件，但**它就是这条防线是否存在的判据**：
-  // 未匹配的变异在真跑时是 SKIP（= 没验证），与「通过了」完全相反。
-  // 所以让它也能当把关用：全匹配才 0。
-  if (matchedAll !== MUTATIONS.length) {
-    const bad = MUTATIONS.length - matchedAll
-    console.log(`\n❌ ${bad} 个变异点未匹配 —— 这些变异真跑会是 SKIP（防线不存在），先修锚点。`)
-    process.exit(1)
-  }
-  process.exit(0)
-}
-
-const results = []
+// 背景：今天 19:24 另一个代理只执行了
+//   node -e "import('./_dbpreview/meta-mutation-test.mjs')..."
+// 以为只是读一读 MUTATIONS；但本文件当时顶层直接执行变异循环、**没有 main 守卫**，
+// 结果生产源码被改坏、.mutbak 残留。
+//
+// 所以现在：顶层只留常量与纯函数，所有副作用（锁 / 残留扫描 / dry-run /
+// 信号处理 / 变异循环 / 汇总退出）一律收进 main()，只有 isMainModule() 为真才调用。
+//
+// 为什么用「解析 argv[1] 与 import.meta.url 比较」而不是 endsWith：
+//   `node -e "import(...)"` 时 process.argv[1] 是 undefined（实测），
+//   旧式字符串判断会直接 TypeError；这里必须先把「为空」当成「不是主模块」。
 
 /**
- * 清掉变异沙箱（2026-12-12 加，C 盘污染事故的配套）。
+ * 当前是否以「主脚本」身份运行。
+ *
+ * @param {string|undefined} argv1  默认 process.argv[1]；`node -e` / `import()` 时为 undefined
+ * @returns {boolean}
+ */
+export function isMainModule(argv1 = process.argv[1]) {
+  if (!argv1) return false
+  const norm = (p) => {
+    const abs = path.resolve(p)
+    // Windows 路径大小写不敏感（盘符 / 目录大小写常不一致），其余平台保持原样
+    return process.platform === 'win32' ? abs.toLowerCase() : abs
+  }
+  return norm(argv1) === norm(fileURLToPath(import.meta.url))
+}
+
+/**
+ * 查上一轮可能留下的 .mutbak 残留（纯函数：不打印、不 exit）。
+ *
+ * 为什么必须是纯函数：import 本模块只读 MUTATIONS 时，不能因为工作区里有残留
+ * 就当场 process.exit(1)（那正是 2026-12-24 事故的一半形态）。
+ * 兼容旧命名 `.mutbak` 与新命名 `.mutbak.<pid>`（2026-12-24 起备份带 pid，
+ * 避免并发实例互相覆盖同一个备份）。
+ *
+ * @returns {string[]} 文件名（不含目录），按字典序稳定排列
+ */
+export function scanLeftovers() {
+  const dir = path.join(REPO, 'dsh-fatfishdream-memory')
+  if (!fs.existsSync(dir)) return []
+  return fs
+    .readdirSync(dir, { withFileTypes: true })
+    .filter((e) => e.isFile() && e.name.includes('.mutbak'))
+    .map((e) => e.name)
+    .sort()
+}
+
+// ---- 单实例锁：两个变异进程同时跑，会互相覆盖备份 / 恢复对方正在用的文件 ----
+//
+// 2026-12-24 加。锁文件路径：DSH_MUTATION_LOCK_PATH（自检用）或系统临时目录。
+// 关键判定是「不能误删活锁」：EEXIST 时必须探活 PID，
+// 只有 ESRCH（进程不存在）才算陈旧锁；EPERM 说明进程在但无权限发信号，按活着处理。
+let lockAcquired = false
+let activeMutation = null
+
+function lockFilePath() {
+  return process.env.DSH_MUTATION_LOCK_PATH || path.join(os.tmpdir(), 'dsh-meta-mutation-test.lock')
+}
+
+function tryCreateLock(lockPath) {
+  try {
+    const fd = fs.openSync(lockPath, 'wx')
+    try {
+      fs.writeSync(fd, `${process.pid}\n`)
+    } finally {
+      fs.closeSync(fd)
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+function acquireLock() {
+  const lockPath = lockFilePath()
+  if (tryCreateLock(lockPath)) {
+    lockAcquired = true
+    return true
+  }
+
+  // 锁已存在：先探活。读不到 / 解析不出 PID 一律按「活着」处理 ——
+  // 宁可拒绝运行，也不能误删别人正在用的锁（否则两个进程会同时改生产文件）。
+  let alive = true
+  try {
+    const raw = fs.readFileSync(lockPath, 'utf8').trim()
+    const pid = Number.parseInt(raw, 10)
+    if (Number.isInteger(pid) && pid > 0) {
+      try {
+        process.kill(pid, 0)
+        alive = true
+      } catch (err) {
+        // ESRCH：进程不存在 → 陈旧锁；EPERM 等：进程存在（或无权限探测）→ 按活着
+        alive = err?.code !== 'ESRCH'
+      }
+    }
+  } catch {
+    alive = true
+  }
+  if (alive) return false
+
+  // 陈旧锁：删掉后重试一次；重试失败（可能被别人抢先）就返回 false
+  try {
+    fs.unlinkSync(lockPath)
+  } catch {
+    return false
+  }
+  if (tryCreateLock(lockPath)) {
+    lockAcquired = true
+    return true
+  }
+  return false
+}
+
+function releaseLock() {
+  if (!lockAcquired) return
+  const lockPath = lockFilePath()
+  try {
+    const raw = fs.readFileSync(lockPath, 'utf8').trim()
+    // 只删「自己的」锁：PID 必须是本进程，避免误删其他实例的锁
+    if (Number.parseInt(raw, 10) === process.pid) fs.unlinkSync(lockPath)
+  } catch {
+    // 锁已被删 / 读不到：静默容错
+  } finally {
+    lockAcquired = false
+  }
+}
+
+/**
+ * 用「内存里的原文」把目标文件恢复回去，并校验 sha256、删除备份。
+ *
+ * 为什么抽成导出函数：restoreActiveMutation 与自检脚本必须走**同一份**恢复逻辑，
+ * 否则自检测的是抄来的假实现，真正中断时跑的仍是另一条路径（盲区）。
+ *
+ * @param {string} target    被改写的生产文件（绝对路径）
+ * @param {string} original  原文内容
+ * @param {string} [backup]  备份文件路径；存在则恢复成功后删除
+ */
+export function restoreFileFromBackup(target, original, backup) {
+  fs.writeFileSync(target, original, 'utf8')
+  const restored = fs.readFileSync(target, 'utf8')
+  const restoredHash = sha256(restored)
+  const origHash = sha256(original)
+  if (restoredHash !== origHash) {
+    // 大声报错：生产文件可能停留在被改坏的状态（沿用原 finally 的报错文案）
+    throw new Error(
+      `恢复失败！${target} 与原文不一致（orig=${origHash.slice(0, 12)} restored=${restoredHash.slice(0, 12)}）。` +
+      `请立即手动恢复：git checkout -- ${path.relative(REPO, target)}`,
+    )
+  }
+  if (backup && fs.existsSync(backup)) {
+    fs.unlinkSync(backup)
+  }
+}
+
+/**
+ * 从当前活动变异恢复（信号处理器 / finally 共用）。
+ *
+ * @returns {boolean} 有活动变异并恢复成功返回 true；没有活动变异返回 false
+ */
+export function restoreActiveMutation() {
+  const cur = activeMutation
+  if (!cur) return false
+  restoreFileFromBackup(cur.target, cur.original, cur.backup)
+  activeMutation = null
+  return true
+}
+
+/**
+ * 清掉变异沙箱（2026-12-12 加，C 盘污染事故的配套；2026-12-24 改为只在 main 里注册）。
  *
  * 为什么必须有：变异体把 `pointerPath()` 指到 `MUT_SANDBOX`，
  * 而回归里的 `selfcheck-migrate-root` / `selfcheck-migrate-window` 会**真调**
@@ -754,19 +878,20 @@ function cleanupMutSandbox() {
     console.log(`  ⚠️ 变异沙箱没删干净，可手动删：${MUT_SANDBOX}`)
   }
 }
-process.on('exit', cleanupMutSandbox)
-for (const sig of ['SIGINT', 'SIGTERM']) {
-  process.on(sig, () => {
-    cleanupMutSandbox()
-    process.exit(130)
-  })
-}
 
 function backupAndRun(m) {
-  const orig = fs.readFileSync(m.file, 'utf8')
-  const backup = `${m.file}.mutbak`
-  fs.writeFileSync(backup, orig)
+  // 2026-12-24：目标一律用绝对路径（path.resolve(REPO, ...)），
+  // 不再依赖运行时 cwd —— cwd 换了也不会改错文件 / 把备份写进别处。
+  const target = path.resolve(REPO, m.file)
+  const orig = fs.readFileSync(target, 'utf8')
+  // 2026-12-24：备份名带 pid（旧名 `${target}.mutbak` 在并发时会被后一个实例覆盖）。
+  // scanLeftovers() 兼容 `.mutbak` 与 `.mutbak.<pid>` 两种残留。
+  const backup = `${target}.mutbak.${process.pid}`
+  fs.writeFileSync(backup, orig, 'utf8')
   const origHash = sha256(orig)
+  // 在写变异体**之前**登记活动变异：信号处理器与 finally 都靠这条记录恢复。
+  // 登记放在匹配检查之前，是为了让 SKIP 分支也能按原逻辑清掉备份文件。
+  activeMutation = { target, original: orig, backup }
   try {
     if (!orig.includes(m.from)) {
       return { id: m.id, desc: m.desc, status: 'SKIP', note: '变异点未匹配（源码已变）' }
@@ -775,7 +900,7 @@ function backupAndRun(m) {
     if (mutated === orig) {
       return { id: m.id, desc: m.desc, status: 'SKIP', note: '替换后无变化' }
     }
-    fs.writeFileSync(m.file, mutated)
+    fs.writeFileSync(target, mutated, 'utf8')
 
     // 跑全量回归
     //
@@ -790,7 +915,7 @@ function backupAndRun(m) {
     let status
     let note
     const r = runCaptured(['_dbpreview/run-all.mjs'], {
-      cwd: process.cwd(),
+      cwd: REPO,
       timeout: 240000,
       env: { ...process.env, DSH_BASE: process.env.DSH_BASE || process.env.DSH_WEB_URL || '' },
     })
@@ -822,69 +947,150 @@ function backupAndRun(m) {
     }
     return { id: m.id, desc: m.desc, status, note }
   } finally {
-    // 从备份恢复，并**真的校验**（此前注释声称校验、代码没有）
-    fs.writeFileSync(m.file, fs.readFileSync(backup, 'utf8'))
-    const restored = fs.readFileSync(m.file, 'utf8')
-    const restoredHash = sha256(restored)
-    try { fs.unlinkSync(backup) } catch { /* 已删 */ }
-    if (restoredHash !== origHash) {
-      // 大声报错：生产文件可能停留在被改坏的状态
-      throw new Error(
-        `恢复失败！${m.file} 与原文不一致（orig=${origHash.slice(0, 12)} restored=${restoredHash.slice(0, 12)}）。` +
-        `请立即手动恢复：git checkout -- ${m.file}`,
-      )
+    // 统一恢复：写回原文 + sha256 校验 + 删备份都在 restoreFileFromBackup 里
+    // （此前注释声称校验、代码其实没有；2026-11-15 才补上，2026-12-24 抽成统一入口）。
+    // 恢复失败时大声抛错；activeMutation 无论成败都清空，避免留下陈旧状态。
+    try {
+      restoreActiveMutation()
+    } finally {
+      activeMutation = null
     }
   }
 }
 
 
-console.log('=== 变异测试：改坏代码，看测试管不管用 ===\n')
-for (const m of MUTATIONS) {
-  process.stdout.write(`  ${m.id.padEnd(26)} `)
-  const r = backupAndRun(m)
-  results.push(r)
-  const icon = r.status === 'KILLED' ? '✅' : r.status === 'SKIP' ? '⏭️ ' : r.status === 'ERROR' ? '💥' : '❌'
-  console.log(`${icon} ${r.status.padEnd(10)} ${r.note}`)
+function main() {
+  // ① 单实例锁：已有活实例在跑就拒绝启动（绝不碰任何生产文件）
+  if (!acquireLock()) {
+    console.log(`❌ 已有变异测试实例在运行（锁 ${lockFilePath()}），拒绝启动。`)
+    process.exit(1)
+  }
+
+  // ② 残留扫描（原顶层启动自检）：上一轮若被 kill，finally 可能没执行。
+  //    残留的 .mutbak 是**危险信号**：说明磁盘上的生产文件可能仍是被改坏的状态。
+  //    此时跑变异测试只会让「坏文件」被当成「原文」备份一次，把问题固化。
+  const leftover = scanLeftovers()
+  if (leftover.length > 0) {
+    console.log('💥 检测到上一轮残留的备份文件，拒绝运行：')
+    for (const f of leftover) console.log(`   - dsh-fatfishdream-memory/${f}`)
+    console.log('')
+    console.log('这说明上一次运行被中断（进程被 kill），生产文件可能还停在被改坏的状态。')
+    console.log('处理顺序：')
+    console.log('  1. 检查该生产文件是否异常（git diff 看差异）')
+    console.log('  2. 需要恢复就 `git checkout -- <文件>`（工作区必须干净才安全）')
+    console.log('  3. 确认无误后删除 .mutbak，再重跑本脚本')
+    releaseLock()
+    process.exit(1)
+  }
+
+  // ③ --dry-run：只列出会改哪里，不动任何文件。
+  //    2026-11-15 加：这个工具是唯一会改生产文件的脚本，需要「先看看会动什么」。
+  //    ⚠️ 2026-11-16：全匹配才 exit 0 —— 未匹配的变异真跑是 SKIP（= 没验证），
+  //    不能让锚点失配在自动检查里看不见。
+  if (process.argv.includes('--dry-run')) {
+    console.log('=== 变异测试（DRY-RUN）：只列出会改哪里，不动任何文件 ===\n')
+    let matchedAll = 0
+    for (const m of MUTATIONS) {
+      let matched = false
+      try {
+        matched = fs.readFileSync(path.resolve(REPO, m.file), 'utf8').includes(m.from)
+      } catch {
+        matched = false
+      }
+      if (matched) matchedAll += 1
+      console.log(`  ${m.id.padEnd(26)} ${m.file}`)
+      console.log(`    ${m.desc}`)
+      console.log(`    变异点${matched ? '已匹配 ✅' : '未匹配 ⚠️（源码变了，真跑会是 SKIP）'}`)
+    }
+    console.log(`\n共 ${MUTATIONS.length} 个变异，${matchedAll} 个变异点已匹配。`)
+    console.log('去掉 --dry-run 才会真的改文件。')
+    if (matchedAll !== MUTATIONS.length) {
+      const bad = MUTATIONS.length - matchedAll
+      console.log(`\n❌ ${bad} 个变异点未匹配 —— 这些变异真跑会是 SKIP（防线不存在），先修锚点。`)
+      releaseLock()
+      process.exit(1)
+    }
+    releaseLock()
+    process.exit(0)
+  }
+
+  // ④ 退出 / 信号处理只在 main 里注册：import 本模块不该往调用方进程上挂 handler。
+  process.on('exit', () => {
+    cleanupMutSandbox()
+    releaseLock()
+  })
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, () => {
+      // 2026-12-24：被 Ctrl+C / kill 时先恢复正在改的生产文件，再清沙箱、放锁。
+      // 恢复失败只打印不抛出（已经在退出路径上，别让异常吞掉 exit(130)）。
+      try {
+        restoreActiveMutation()
+      } catch (e) {
+        console.log(`  ⚠️ 中断恢复失败：${e?.message || e}`)
+      }
+      cleanupMutSandbox()
+      releaseLock()
+      process.exit(130)
+    })
+  }
+
+  // ⑤ 跑原变异循环（汇总与退出码规则不变：errored / survived / skipped 全 0 才 exit 0）
+  const results = []
+  console.log('=== 变异测试：改坏代码，看测试管不管用 ===\n')
+  for (const m of MUTATIONS) {
+    process.stdout.write(`  ${m.id.padEnd(26)} `)
+    const r = backupAndRun(m)
+    results.push(r)
+    const icon = r.status === 'KILLED' ? '✅' : r.status === 'SKIP' ? '⏭️ ' : r.status === 'ERROR' ? '💥' : '❌'
+    console.log(`${icon} ${r.status.padEnd(10)} ${r.note}`)
+  }
+
+  const killed = results.filter((r) => r.status === 'KILLED').length
+  const survived = results.filter((r) => r.status === 'SURVIVED').length
+  const skipped = results.filter((r) => r.status === 'SKIP').length
+  const errored = results.filter((r) => r.status === 'ERROR').length
+
+  console.log(`\n${'='.repeat(56)}`)
+  console.log(`共 ${results.length} 个变异：KILLED ${killed} / SURVIVED ${survived} / SKIP ${skipped} / ERROR ${errored}`)
+  if (killed + survived > 0) {
+    console.log(`变异杀伤率 = ${Math.round(killed / (killed + survived) * 100)}%`)
+  }
+  if (survived > 0) {
+    console.log('\n⚠️ 存活的变异 = 测试盲区：')
+    for (const r of results.filter((x) => x.status === 'SURVIVED')) {
+      console.log(`  - ${r.id}: ${r.desc}`)
+    }
+  }
+  if (skipped > 0) {
+    console.log('\n⏭️  SKIP = 这条防线不存在（不是「通过」）：')
+    for (const r of results.filter((x) => x.status === 'SKIP')) {
+      console.log(`  - ${r.id}: ${r.note}`)
+    }
+    console.log('   修法：把该变异的 \`from\` 片段更新成当前源码。')
+  }
+  if (errored > 0) {
+    console.log('\n💥 ERROR = 这次结果不可信，先修 runner：')
+    for (const r of results.filter((x) => x.status === 'ERROR')) {
+      console.log(`  - ${r.id}: ${r.note}`)
+    }
+  }
+
+  // ⚠️ 2026-11-16 改：SKIP 也算失败。
+  //
+  // 原逻辑只把 ERROR / SURVIVED 计入失败，**SKIP 不进任何计数** ——
+  // 于是锚点失配时输出「KILLED 26 / SURVIVED 0 / SKIP 1」并 exit 0，
+  // 看上去一切正常，而那条防线其实根本没被验证过。
+  // 实际踩过：`log-alive-write-broken` 的锚点因 `cleaned` → `finalText` 改名而失配，
+  // 流水写入链路的守护被静默移除，连续几轮回归全绿。
+  //
+  // SKIP 与 SURVIVED 的语义差别只在「原因」，相同的是**这一项没被验证**。
+  // 所以：没验证 = 不通过。
+  releaseLock()
+  process.exit(errored === 0 && survived === 0 && skipped === 0 ? 0 : 1)
 }
 
-const killed = results.filter((r) => r.status === 'KILLED').length
-const survived = results.filter((r) => r.status === 'SURVIVED').length
-const skipped = results.filter((r) => r.status === 'SKIP').length
-const errored = results.filter((r) => r.status === 'ERROR').length
-
-console.log(`\n${'='.repeat(56)}`)
-console.log(`共 ${results.length} 个变异：KILLED ${killed} / SURVIVED ${survived} / SKIP ${skipped} / ERROR ${errored}`)
-if (killed + survived > 0) {
-  console.log(`变异杀伤率 = ${Math.round(killed / (killed + survived) * 100)}%`)
+// 主入口守卫（2026-12-24）：只有 `node _dbpreview/meta-mutation-test.mjs ...` 才执行；
+// `import()` / `node -e` 只拿到导出，无任何副作用。
+if (isMainModule()) {
+  main()
 }
-if (survived > 0) {
-  console.log('\n⚠️ 存活的变异 = 测试盲区：')
-  for (const r of results.filter((x) => x.status === 'SURVIVED')) {
-    console.log(`  - ${r.id}: ${r.desc}`)
-  }
-}
-if (skipped > 0) {
-  console.log('\n⏭️  SKIP = 这条防线不存在（不是「通过」）：')
-  for (const r of results.filter((x) => x.status === 'SKIP')) {
-    console.log(`  - ${r.id}: ${r.note}`)
-  }
-  console.log('   修法：把该变异的 \`from\` 片段更新成当前源码。')
-}
-if (errored > 0) {
-  console.log('\n💥 ERROR = 这次结果不可信，先修 runner：')
-  for (const r of results.filter((x) => x.status === 'ERROR')) {
-    console.log(`  - ${r.id}: ${r.note}`)
-  }
-}
-
-// ⚠️ 2026-11-16 改：SKIP 也算失败。
-//
-// 原逻辑只把 ERROR / SURVIVED 计入失败，**SKIP 不进任何计数** ——
-// 于是锚点失配时输出「KILLED 26 / SURVIVED 0 / SKIP 1」并 exit 0，
-// 看上去一切正常，而那条防线其实根本没被验证过。
-// 实际踩过：`log-alive-write-broken` 的锚点因 `cleaned` → `finalText` 改名而失配，
-// 流水写入链路的守护被静默移除，连续几轮回归全绿。
-//
-// SKIP 与 SURVIVED 的语义差别只在「原因」，相同的是**这一项没被验证**。
-// 所以：没验证 = 不通过。
-process.exit(errored === 0 && survived === 0 && skipped === 0 ? 0 : 1)

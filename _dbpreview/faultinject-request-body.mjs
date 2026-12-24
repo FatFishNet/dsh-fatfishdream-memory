@@ -68,7 +68,7 @@ console.log('=== 改造 interpretRequestBody，selfcheck-request-body 必须变�
 
 trial(
   'M1 删体积上限判断',
-  "  if (buffer.length > maxBytes) throw new Error('请求体过大（上限 8MB）')\n",
+  "  if (buffer.length > maxBytes) {\n    const err = new Error('请求体过大（上限 8MB）')\n    err.code = 'BODY_TOO_LARGE'\n    throw err\n  }\n",
   '',
 )
 
@@ -94,7 +94,7 @@ trial(
 
 trial(
   'M3 去掉 parseJson 的 try/catch',
-  "  try {\n    parsed = parseJson(buffer.toString('utf8') || '{}')\n  } catch (e) {\n    throw new Error(`请求体不是合法 JSON：${String(e?.message ?? e)}`)\n  }\n",
+  "  try {\n    parsed = parseJson(buffer.toString('utf8') || '{}')\n  } catch (e) {\n    const err = new Error(`请求体不是合法 JSON：${String(e?.message ?? e)}`)\n    err.code = 'INVALID_BODY_JSON'\n    throw err\n  }\n",
   "  parsed = parseJson(buffer.toString('utf8') || '{}')\n",
 )
 

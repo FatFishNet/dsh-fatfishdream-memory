@@ -192,8 +192,8 @@ DeepSeek Harness 记忆插件（`dsh-fatfishdream-memory`，显示名「大肥�
 升级 DSH 后先看日志的 `health-check-verdict`：开头是「通过：N 项全部就位」还是
 「发现 N 项异常」—— **只看措辞，别看项数**。
 
-43 条「不报错」类坑的**完整清单**见 [`docs/踩坑清单.md`](docs/踩坑清单.md)（判据一句）/
-[`docs/踩坑详录.md`](docs/踩坑详录.md)（完整案例），两份同序、标题一字不差；
+43 条「不报错」类坑的**清单**见 [`docs/踩坑清单.md`](docs/踩坑清单.md)（判据速查）/
+[`docs/踩坑详录.md`](docs/踩坑详录.md)（对应案例，个别拆成独立小节、标题略有差异），按标题对照查阅；
 其余坑（中文检索 / contentless FTS / junction / 依赖面 / 日志路径）见
 [`docs/维护手册.md`](docs/维护手册.md) §3。
 
@@ -223,7 +223,7 @@ DeepSeek Harness 记忆插件（`dsh-fatfishdream-memory`，显示名「大肥�
 
 ## 卡住的时候：先找现成的，别自己推（2026-11-17 用户定）
 
-用户原话：**「需要什么先从 github 上拿现成的案例参考。」** 顺序：① 本机已装插件（`$env:DSH_PROFILE_DIR/node_modules/`）→ ② `cordis_inspect_query`（查 DSH 契约）→ ③ GitHub / 插件市场 → ④ 联网。说「我要自己写一个 X」前，先答「本机 / GitHub 有没有 X」，答不上就是没查。⚠️ **抄不等于照单全收**：别人的代码有自己的版本约束，抄完在本机验一遍。
+用户原话：**「需要什么先从 github 上拿现成的案例参考。」** 顺序：① 本机已装插件（`$env:DSH_PROFILE_DIR/node_modules/`）→ ② `cordis_inspect`（查 DSH 契约）→ ③ GitHub / 插件市场 → ④ 联网。说「我要自己写一个 X」前，先答「本机 / GitHub 有没有 X」，答不上就是没查。⚠️ **抄不等于照单全收**：别人的代码有自己的版本约束，抄完在本机验一遍。
 
 ## 文档与记忆的边界
 

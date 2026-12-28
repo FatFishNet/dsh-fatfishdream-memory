@@ -132,3 +132,4 @@ fatfishpic/
 #    所以不需要 `git rm --cached` —— 它只是还没被提交过。
 _market/
 
+/docs/代码审计修复清单.md

@@ -24,6 +24,7 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
+    "assets/banner.png",
     "README.md",
     "STORAGE.md",
     "RESTORE.md",
@@ -52,12 +53,20 @@
     "type": "git",
     "url": "https://github.com/FatFishNet/dsh-fatfishdream-memory"
   },
+  "homepage": "https://github.com/FatFishNet/dsh-fatfishdream-memory#readme",
+  "bugs": {
+    "url": "https://github.com/FatFishNet/dsh-fatfishdream-memory/issues"
+  },
   "keywords": [
+    "deepseek",
     "deepseek-harness",
     "dsh",
     "dsh-plugin",
     "memory",
+    "ai-memory",
     "sqlite",
-    "long-term-memory"
+    "long-term-memory",
+    "local-first",
+    "context-management"
   ]
 }

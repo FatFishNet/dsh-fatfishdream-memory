@@ -16,14 +16,24 @@
  * ① **源目录绝不被删** —— 这是失败提示里那句「你的记忆没有动」的依据。
  *    判据是**字节级**：跑之前记下源目录每个文件的 sha256 与条数，跑完再比。
  *    ⚠️ 不能只断言「文件还在」—— 内容被改写同样算坏。
- * ② **成功路径真的搬过去** —— 库、policy.md、state.json、logs 都要在新根。
- * ③ **失败路径：源完好、目标留残骸** —— 后者是**刻意的取舍**（见 migrateRoot
- *    的 docstring：宁留垃圾也不递归删用户指定的目录）。这条断言是**反向**的：
- *    如果哪天有人给 migrateRoot 加了失败清理，这里会变红 —— 那时应该
- *    先回来读 docstring 并同步更新 B2 的结论，而不是直接改绿。
+ * ② **成功路径真的搬过去** —— 库、policy.md、state.json、logs 都要在新根，
+ *    且成功后哨兵已被删。
+ * ③ **失败路径：源完好、目标留残骸 + 哨兵** —— 残骸是**刻意的取舍**（见
+ *    migrateRoot 的 docstring：宁留垃圾也不递归删用户指定的目录）。这条断言是
+ *    **反向**的：如果哪天有人给 migrateRoot 加了失败清理，这里会变红 —— 那时
+ *    应该先回来读 docstring，而不是直接改绿。
  * ④ **报错文案指向正确的下一步** —— 「目标目录非空」必须告诉用户
  *    「可能是上次失败留下的、删掉可重试」，且必须说源目录没动。
  *    判据同 `/log` 的 topic 白名单那次教训：提示写错方向 = 照做仍失败。
+ * ⑤ **B2 哨兵 + 幂等重试**（2026-12-27）：
+ *    · 失败后目标里必须有哨兵 `.dsh-migrate-in-progress`，内容标识当前源 root；
+ *    · 把源库修成有效 SQLite 后，对**同一目标**再次 migrateRoot 必须成功
+ *      （放行的是整个半成品目录，不是「只有哨兵」的目录）；
+ *    · 成功后哨兵删掉、源仍逐字节完好、新库数据在；
+ *    · 任意非空无哨兵 / 哨兵指向别的源 / 哨兵内容损坏 → 仍被拒，且不碰用户文件。
+ * ⑥ **源码级删除纪律**：migrateRoot 体内唯一允许的删除是对哨兵的单文件
+ *    `unlink`（且包在 try/catch 里）；禁止 rm / rmSync / rmdir / 递归删除。
+ *    哨兵写入必须在 `awaitEnhancementWrites()` 之后、复制根级文件之前（B5 时序）。
  *
  * ⚠️ 全部在临时目录里跑，**不碰真实记忆根**。
  * `writePointer` 会写 `~/.dsh/memory-root.json` —— 所以先把 `USERPROFILE`
@@ -92,6 +102,17 @@ function makeRoot(dir) {
 
 const INDEX = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '../dsh-fatfishdream-memory/index.js'), 'utf8')
 
+const SENTINEL = '.dsh-migrate-in-progress'
+
+/** 在临时根里建一个有效的 SQLite 库并放一条种子流水。 */
+function seedDb(dir) {
+  const db = openMemoryDb(DatabaseSync, path.join(dir, 'memory.db'))
+  db.prepare(
+    `INSERT INTO logs(scope,ts,topic,text,status,writer) VALUES(?,?,?,?,?,?)`,
+  ).run('seed', '2026-11-28T00:00:00.000Z', '开发日志', '种子流水', 'active', 'model')
+  db.close()
+}
+
 try {
   // ============================================================
   console.log('\n=== 1. 成功路径：真的搬过去，源一字节不动 ===\n')
@@ -109,6 +130,7 @@ try {
     check('新根有 policy.md', fs.existsSync(path.join(dst, 'policy.md')))
     check('新根有 state.json', fs.existsSync(path.join(dst, 'state.json')))
     check('新根有 logs/', fs.existsSync(path.join(dst, 'logs', '2026-11-28.log')))
+    check('成功路径哨兵已删', !fs.existsSync(path.join(dst, SENTINEL)))
 
     // ★ 最关键的一条：源目录**少了任何一个文件**都算失败
     const after = fingerprint(src)
@@ -148,7 +170,7 @@ try {
   }
 
   // ============================================================
-  console.log('\n=== 2. 失败路径：源完好，目标留残骸（刻意不清理）===\n')
+  console.log('\n=== 2. 失败路径：源完好，目标留残骸 + 哨兵（刻意不清理）===\n')
   {
     const src = makeRoot(path.join(TMP, 'bad-src'))
     // 用一个「不是 SQLite」的文件冒充库 → VACUUM INTO 必然抛错。
@@ -183,6 +205,72 @@ try {
     check('失败后目标里留着半成品（policy.md 已搬过去）',
       fs.existsSync(path.join(dst, 'policy.md')),
       '如果这里为 false，说明实现已改成「失败清理」—— 请回来核对 B2 的结论')
+
+    const sentinelFile = path.join(dst, SENTINEL)
+    check('失败后目标留有哨兵（下一次可幂等重试）', fs.existsSync(sentinelFile))
+    const stext = fs.existsSync(sentinelFile) ? fs.readFileSync(sentinelFile, 'utf8') : ''
+    check('哨兵内容标识当前源 root', stext.split(/\r?\n/).includes(`source=${src}`), stext)
+    check('哨兵带 startedAt（ISO 时间）',
+      /^startedAt=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/m.test(stext), stext)
+
+    // ============================================================
+    console.log('\n=== 2b. 重试：修好源库后对同一目标再次 migrateRoot 必须成功 ===\n')
+    //
+    // 这正是 B2 要修的场景：失败后目标里已经躺着 policy.md / state.json，
+    // 而重试用的是**同一个目标路径**。哨兵只放行「只含哨兵」的目录是不够的。
+    {
+      check('失败后 store.root 仍指向源根（失败发生在 setRoot 之前）', store.root === src)
+
+      // 修好源库：删掉冒充库的文本文件，用 openMemoryDb 建真库并放种子数据
+      fs.rmSync(path.join(src, 'memory.db'), { force: true })
+      seedDb(src)
+      const goodBefore = fingerprint(src)
+
+      // 把半成品里的文件改成陈旧内容，证明重试是覆盖而不是「当作不存在」
+      fs.writeFileSync(path.join(dst, 'policy.md'), 'STALE POLICY FROM FAILED MIGRATION\n', 'utf8')
+      fs.writeFileSync(path.join(dst, 'state.json'), '{"stale":true}\n', 'utf8')
+      check('重试前哨兵仍在', fs.existsSync(sentinelFile))
+      check('重试前目标是非空半成品（不是「只有哨兵」的目录）',
+        fs.readdirSync(dst).filter((n) => n !== SENTINEL).length > 0,
+        fs.readdirSync(dst).join(', '))
+
+      let threw2 = null
+      let res2 = null
+      try {
+        res2 = await store.migrateRoot(dst, () => {})
+      } catch (e) {
+        threw2 = e
+      }
+      check('修好源库后对同一目标重试成功（不再被非空闸拒）',
+        threw2 === null, String(threw2?.message ?? ''))
+      check('重试返回 root 是目标目录', res2?.root === dst, String(res2?.root))
+      check('重试后 store.root 切到新位置', store.root === dst, store.root)
+      check('重试后哨兵已删', !fs.existsSync(sentinelFile))
+      check('重试覆盖了半成品 policy.md（不是保留旧残骸）',
+        fs.readFileSync(path.join(dst, 'policy.md'), 'utf8') ===
+          fs.readFileSync(path.join(src, 'policy.md'), 'utf8'))
+      check('重试后新根有 logs/', fs.existsSync(path.join(dst, 'logs', '2026-11-28.log')))
+
+      // ★ 重试后源仍逐字节完好
+      const goodAfter = fingerprint(src)
+      const lost2 = [...goodBefore.keys()].filter((k) => !goodAfter.has(k))
+      check('重试后源目录没少任何文件', lost2.length === 0, lost2.join(', '))
+      let same2 = true
+      for (const [k, v] of goodBefore) {
+        if (goodAfter.get(k) !== v) { same2 = false; console.log('   变了：' + k) }
+      }
+      check('重试后源目录原有文件 sha256 完全一致', same2)
+      const added2 = [...goodAfter.keys()].filter((k) => !goodBefore.has(k))
+      const allowedAdded2 = added2.filter((k) => /[\\/]?memory\.db-(wal|shm)$/.test(k))
+      check('重试后源目录新增的只有 sqlite 旁路文件（-wal / -shm）',
+        added2.length === allowedAdded2.length,
+        added2.filter((k) => !allowedAdded2.includes(k)).join(', '))
+
+      const nd2 = openMemoryDb(DatabaseSync, path.join(dst, 'memory.db'))
+      const row2 = nd2.prepare(`SELECT text FROM logs WHERE scope='seed'`).get()
+      check('重试后新库能独立打开且种子数据在', row2?.text === '种子流水', JSON.stringify(row2))
+      nd2.close()
+    }
   }
 
   // ============================================================
@@ -208,10 +296,44 @@ try {
     check('用户原有文件没被碰', fs.readFileSync(path.join(dst, 'someone-else.txt'), 'utf8') === 'keep me')
     check('拒绝发生时没有把 policy.md 搬进去',
       !fs.existsSync(path.join(dst, 'policy.md')))
+
+    // 稳健性：哨兵存在但标识的是**别的源 root** → 仍必须拒绝。
+    // 否则别处迁失败留下的目录会被误当成「本次的半成品」而覆盖。
+    const otherSrc = makeRoot(path.join(TMP, 'other-src'))
+    const dst2 = path.join(TMP, 'mismatch-dst')
+    fs.mkdirSync(dst2, { recursive: true })
+    fs.writeFileSync(path.join(dst2, SENTINEL),
+      `source=${otherSrc}\nstartedAt=2026-12-27T00:00:00.000Z\n`, 'utf8')
+    fs.writeFileSync(path.join(dst2, 'policy.md'), 'someone else policy\n', 'utf8')
+    let threw2 = null
+    try {
+      await createStore({ root: src }).migrateRoot(dst2, () => {})
+    } catch (e) {
+      threw2 = e
+    }
+    check('哨兵标识的是别的源 root → 仍被拒', threw2 !== null)
+    check('错源哨兵的拒绝文案指向「删掉该目录后重试」',
+      /删掉该目录后重试/.test(String(threw2?.message ?? '')))
+    check('错源哨兵没有被删除', fs.existsSync(path.join(dst2, SENTINEL)))
+    check('错源哨兵拒绝时没把当前源 policy.md 搬进去',
+      fs.readFileSync(path.join(dst2, 'policy.md'), 'utf8') === 'someone else policy\n')
+
+    // 稳健性：哨兵存在但内容损坏（没有 source 行）→ 仍必须拒绝。
+    const dst3 = path.join(TMP, 'corrupt-sentinel-dst')
+    fs.mkdirSync(dst3, { recursive: true })
+    fs.writeFileSync(path.join(dst3, SENTINEL), 'not a sentinel\n', 'utf8')
+    let threw3 = null
+    try {
+      await createStore({ root: src }).migrateRoot(dst3, () => {})
+    } catch (e) {
+      threw3 = e
+    }
+    check('哨兵内容损坏（无 source 行）→ 仍被拒', threw3 !== null)
+    check('损坏哨兵没有被删除', fs.existsSync(path.join(dst3, SENTINEL)))
   }
 
   // ============================================================
-  console.log('\n=== 4. 源码级：migrateRoot 体内不许有删除调用 ===\n')
+  console.log('\n=== 4. 源码级：只允许对哨兵的单文件 unlink，禁止递归删除 ===\n')
   {
     const lines = INDEX.split('\n')
     const start = lines.findIndex((l) => l.includes('async function migrateRoot('))
@@ -221,16 +343,53 @@ try {
     }
     check('能定位 migrateRoot 函数体', start >= 0 && end > start, `L${start + 1}–L${end + 1}`)
 
-    const body = lines.slice(start, end + 1)
-    const offenders = body
-      .map((l, i) => ({ l, no: start + i + 1 }))
-      // 排除注释行：docstring 里会提到 rm / unlink
-      .filter((x) => !/^\s*(\*|\/\/)/.test(x.l))
-      .filter((x) => /\brm\(|rmSync\(|\bunlink\(|unlinkSync\(|rmdir/.test(x.l))
+    // 去掉行尾 `//` 注释再找删除调用（函数体内只有行注释，docstring 在函数体外）。
+    // 注释里提到 rm / unlink 不算调用。
+    const rawLines = lines.slice(start, end + 1)
+    const code = rawLines.map((l, i) => ({
+      no: start + i + 1,
+      text: l.replace(/\s*\/\/.*$/, ''),
+    }))
+    const bodyText = code.map((x) => x.text).join('\n')
 
-    check('migrateRoot 体内没有 rm / unlink / rmdir（源侧只读）',
-      offenders.length === 0,
-      offenders.map((x) => `L${x.no}: ${x.l.trim()}`).join(' | '))
+    const deletionCalls = []
+    for (const { no, text } of code) {
+      for (const m of text.matchAll(
+        /\b(?:rm|rmSync|rmdir|rmdirSync|unlink|unlinkSync|remove|del|trash)\s*\(/g,
+      )) {
+        deletionCalls.push({ no, text: text.trim(), token: m[0] })
+      }
+    }
+    const nonUnlink = deletionCalls.filter((x) => x.token !== 'unlink(')
+    check('禁止 rm / rmSync / rmdir / 递归删除（源侧只读）',
+      nonUnlink.length === 0,
+      nonUnlink.map((x) => `L${x.no}: ${x.text}`).join(' | '))
+    check('删除调用只有一个，且是对哨兵的单文件 unlink',
+      deletionCalls.length === 1 &&
+        deletionCalls[0].text === 'await unlink(sentinelPath)',
+      deletionCalls.map((x) => `L${x.no}: ${x.text}`).join(' | ') || '（一个都没有）')
+    check('哨兵的 unlink 行不含 recursive / rmdir / rm',
+      deletionCalls.length === 1 &&
+        !/recursive|rmdir|rmSync|\brm\(/.test(deletionCalls[0].text),
+      deletionCalls[0]?.text ?? '')
+
+    // 删不掉哨兵不能让已成功的迁移失败：unlink 必须包在 try/catch 里
+    const unlinkNo = deletionCalls.find((x) => x.token === 'unlink(')?.no ?? -1
+    const codeAt = (no) => code.find((x) => x.no === no)?.text.trim() ?? ''
+    check('哨兵的 unlink 包在 try/catch 里（删不掉不会让迁移失败）',
+      unlinkNo > 0 && codeAt(unlinkNo - 1) === 'try {' && codeAt(unlinkNo + 1) === '} catch {',
+      `上一行=${JSON.stringify(codeAt(unlinkNo - 1))} 下一行=${JSON.stringify(codeAt(unlinkNo + 1))}`)
+
+    // B5 时序：等完在途增强配置写入 → 写哨兵 → 复制根级文件
+    const posWait = bodyText.indexOf('await awaitEnhancementWrites()')
+    const posSentinelWrite = bodyText.indexOf('`source=${root}\\nstartedAt=')
+    const posCopyLoop = bodyText.indexOf(
+      "for (const file of ['policy.md', 'state.json', 'enhancements.json'])",
+    )
+    check('哨兵写入晚于 awaitEnhancementWrites() 且早于复制根级文件（B5 时序）',
+      posWait > 0 && posSentinelWrite > 0 && posCopyLoop > 0 &&
+        posWait < posSentinelWrite && posSentinelWrite < posCopyLoop,
+      `wait=${posWait} sentinel=${posSentinelWrite} copyLoop=${posCopyLoop}`)
   }
 
   // ============================================================

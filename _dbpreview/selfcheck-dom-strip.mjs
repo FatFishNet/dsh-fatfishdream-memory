@@ -13,13 +13,14 @@
 // ⚠️ `MEM_PARTIAL_RE` **刻意保持原样**：待办原提的「尾巴改 `[^\n]*$`」实测是错的 ——
 //   未闭合标记后面那些行本来就在标记正文里，改了会把它们露到界面上。
 //   现有用例「未闭合标记整段擦除」当场变红。修好上游那条，这条不需要动。
-// ⚠️ 2026-12-14 C1 修（O(n²) 回溯）：`MEM_STRIP_RE` 惰性体换成
-//   `(?!^[ \t]*<!--mem-)`（遇下一个潜在标记起点终止，与起点模式同口径）
-//   + `{0,5000}?`（无下一个起点时的扫描上界）。合法标记匹配结果逐字节不变
-//   （24 形态 corpus 比对），未知觉的漂移由下面的源码一致性断言拦住。
-//   `MEM_PARTIAL_RE` 实测无 O(n²)（单次 exec、无多起点问题），仍保持原样。
-const MEM_STRIP_RE = /^[ \t]*<!--mem-(?:log|fact|note|fix)\b(?:(?!^[ \t]*<!--mem-)[\s\S]){0,5000}?-->[ \t]*$/gm
-const MEM_PARTIAL_RE = /^[ \t]*<!--mem-(?:l(?:og)?|f(?:act|ix)?|n(?:ote)?)?[\s\S]*$/m
+// ⚠️ 2026-12-27 A14/C16 唯一标记规范（D02=A、D03=A，与 client.js 同源一致性断言）：
+//   · 行首严格 `^<!--mem-log\b`（无缩进、只认 mem-log）；
+//   · STRIP 收尾为第一个 `-->`，不要求行尾，不吞 `-->` 后同行正文；
+//   · PARTIAL /gm + tempered：流式未闭合整段擦，遇下一条行首标记即停，
+//     且前置断言保证已闭合标记不被它碰（避免吞后文）。
+//   · 剥除顺序改为 PARTIAL → STRIP → COMMENT_LIKE（见 client.js 注释）。
+const MEM_STRIP_RE = /^<!--mem-log\b(?:(?!^<!--mem-log)[\s\S]){0,5000}?-->/gm
+const MEM_PARTIAL_RE = /^<!--mem-log\b(?!(?:(?!^<!--mem-log)[\s\S])*?-->)(?:(?!^<!--mem-log)[\s\S])*/gm
 
 /**
  * 「假装是标记的命令式注释」—— 2026-11-21 用户实报后新增。
@@ -29,20 +30,23 @@ const MEM_PARTIAL_RE = /^[ \t]*<!--mem-(?:l(?:og)?|f(?:act|ix)?|n(?:ote)?)?[\s\S
  */
 const MEM_COMMENT_LIKE_RE = /^[ \t]*<!--[ \t]+[^`\n]{2,}?-->[ \t]*$/gm
 
-/** 复刻 client.js 里的剥离逻辑 */
+/** 与 client.js stripMemMarkers 同序的等价 harness */
 function strip(src, opts = {}) {
-  let after = src.replace(MEM_STRIP_RE, '')
-  // ★ 2026-11-21：与 client.js 同序 —— 完整标记 → 命令式注释 → 未闭合尾巴
-  after = after.replace(MEM_COMMENT_LIKE_RE, '')
+  let after = src
+  // ★ 2026-12-27 A14/C16：未闭合尾巴先于完整标记处理（保留后续完整标记的尾段）
   // ★ 2026-11-28：补 `skipPartial` —— 原来本脚本**根本没有这个分支**，
   //   于是 client.js 里两条路径（延迟全量擦 / 切会话快擦）只有一条被测，
   //   另一条走 `skipPartial:true` 的缺陷永远看不见。与 client.js 保持同序同构。
   if (opts.skipPartial !== true) {
+    MEM_PARTIAL_RE.lastIndex = 0
     const partial = MEM_PARTIAL_RE.exec(after)
     if (partial) {
       after = after.slice(0, partial.index) + after.slice(partial.index + partial[0].length)
     }
   }
+  after = after.replace(MEM_STRIP_RE, '')
+  // ★ 2026-11-21：命令式注释在完整标记之后处理
+  after = after.replace(MEM_COMMENT_LIKE_RE, '')
   return after
 }
 
@@ -75,14 +79,20 @@ check(
 
 check(
   '一条回复里有两个标记',
-  strip('X\n<!--mem-log topic=a\n- 1\n-->\nY\n<!--mem-note topic=b\n- 2\n-->\nZ'),
+  strip('X\n<!--mem-log topic=a\n- 1\n-->\nY\n<!--mem-log topic=b\n- 2\n-->\nZ'),
   'X\n\nY\n\nZ',
 )
 
 check(
-  '四种 kind 都认',
+  '只认 mem-log，旧 kind fact/note/fix 不擦（D02=A）',
   strip('<!--mem-log a\n1\n-->\n<!--mem-fact b\n2\n-->\n<!--mem-note c\n3\n-->\n<!--mem-fix d\n4\n-->'),
-  '\n\n\n',
+  '\n<!--mem-fact b\n2\n-->\n<!--mem-note c\n3\n-->\n<!--mem-fix d\n4\n-->',
+)
+
+check(
+  '闭合标记后同行正文保留，只剥标记（A14）',
+  strip('<!--mem-log topic=开发日志 summary=摘要 --> 后文'),
+  ' 后文',
 )
 
 console.log('\n=== 1.1 ★ 标记正文含反引号（2026-11-28 补，原 FOR-A2 零覆盖）===\n')
@@ -201,7 +211,6 @@ check(
 
 // 只敲到 `<!--mem` 时还没出现 kind，无法判断这是标记还是正文，
 // 所以故意不擦（宁可闪一下，也不要误伤正文）。
-// 一旦 `-l` / `-f` / `-n` 出现就确定了。
 check(
   '只敲到 <!--mem（还没 kind）→ 不擦',
   strip('正文\n<!--mem'),
@@ -209,8 +218,8 @@ check(
 )
 
 check(
-  '敲出 <!--mem-l（kind 开头）→ 擦',
-  strip('正文\n<!--mem-l'),
+  '敲出 <!--mem-log（行首标记开头，未闭合）→ 整段擦',
+  strip('正文\n<!--mem-log'),
   '正文\n',
 )
 
@@ -389,9 +398,9 @@ check(
   '',
 )
 check(
-  'C1 锚点：起点行带缩进（[ \\t]* 口径）仍整段擦',
+  'D03=A：起点行带缩进 → 两端都不认，不擦',
   strip('前文\n\t<!--mem-log topic=闲聊\n缩进标记正文\n-->\n后文'),
-  '前文\n\n后文',
+  '前文\n\t<!--mem-log topic=闲聊\n缩进标记正文\n-->\n后文',
 )
 // N=5000 上界的边界锚点：正文 2580 字符（纪律 ≤150 字的 17 倍）仍在 N 内。
 check(
@@ -399,15 +408,10 @@ check(
   strip('<!--mem-log topic=开发日志 summary=超长\n' + '很长的正文。'.repeat(430) + '\n-->\n尾段'),
   '\n尾段',
 )
-// ⚠️ 已知边界的**新行为**锁定（如实记录，不是理想行为）：
-//   同一文本节点内「未闭合 x + 完整 y」—— 旧版把 x 擦到 y 的 `-->`（尾段保留）；
-//   新版 x 在 y 行首阻断失败、y 独立擦、x 被 MEM_PARTIAL_RE 吞到末尾 → 尾段丢显。
-//   数据无损（y 正文已随 x 入库），真实流水一条消息一条标记，此形态趋零。
-//   未来若改擦除架构（如 PARTIAL 接手前重扫），这条要跟着重审。
 check(
-  'C1 已知边界：未闭合 x + 完整 y 连写 → x 阻断、y 独立擦、PARTIAL 吞到末尾（尾段丢显）',
+  'A14/C16：未闭合 x + 完整 y 连写 → x 在 y 行首停、y 独立擦、尾段保留',
   strip('<!--mem-log topic=x\n正文A\n正文B\n<!--mem-log topic=y\ny正文\n-->\n尾段\n'),
-  '',
+  '\n尾段\n',
 )
 
 // ★ 源码一致性：本脚本复刻了三条正则，必须与 client.js 逐字一致。
@@ -422,7 +426,7 @@ check(
 
   check(
     '源码一致性：client.js 里的 MEM_STRIP_RE 与本脚本相同',
-    src.includes('const MEM_STRIP_RE = /^[ \\t]*<!--mem-(?:log|fact|note|fix)\\b(?:(?!^[ \\t]*<!--mem-)[\\s\\S]){0,5000}?-->[ \\t]*$/gm'),
+    src.includes('const MEM_STRIP_RE = /^<!--mem-log\\b(?:(?!^<!--mem-log)[\\s\\S]){0,5000}?-->/gm'),
     true,
   )
   check(
@@ -436,13 +440,18 @@ check(
   //   同口径纪律：client.js 改它，这里必须同步；两边不同步这条就红。
   check(
     '源码一致性：client.js 里的 MEM_PARTIAL_RE 与本脚本相同',
-    src.includes('const MEM_PARTIAL_RE = /^[ \\t]*<!--mem-(?:l(?:og)?|f(?:act|ix)?|n(?:ote)?)?[\\s\\S]*$/m'),
+    src.includes('const MEM_PARTIAL_RE = /^<!--mem-log\\b(?!(?:(?!^<!--mem-log)[\\s\\S])*?-->)(?:(?!^<!--mem-log)[\\s\\S])*/gm'),
     true,
   )
   // 接线核对：新正则必须**真的被用上**，不能只是定义了
   check(
     '接线：MEM_COMMENT_LIKE_RE 在 stripMemMarkers 里被 replace 调用',
-    /after\.replace\(MEM_COMMENT_LIKE_RE/.test(src),
+    /afterStrip\.replace\(MEM_COMMENT_LIKE_RE/.test(src),
+    true,
+  )
+  check(
+    '接线：PARTIAL 先于 STRIP、且先重置 lastIndex',
+    /MEM_PARTIAL_RE\.lastIndex = 0[\s\S]{0,400}?MEM_PARTIAL_RE\.exec\(after\)[\s\S]{0,800}?after\.replace\(MEM_STRIP_RE/.test(src),
     true,
   )
 
@@ -457,22 +466,24 @@ check(
   //   ① acceptNode 的候选筛  ② MEM_STRIP_RE  ③ MEM_COMMENT_LIKE_RE
   //   ④ hasMarker  ⑤ COMPLETE_MARKER_HINT（这两个决定「要不要处理」）
   {
-    // hasMarker 必须认 `<!-- ` 带空格
+    // hasMarker 必须认 `<!--` 后空格或 Tab（与 MEM_COMMENT_LIKE_RE 谓语一致）
     const hasMarkerSrc = (() => {
       const at = src.indexOf('const hasMarker = (node) =>')
       return at < 0 ? '' : src.slice(at, at + 900)
     })()
-    check('hasMarker 认「命令式注释」形态（<!-- 带空格）',
-      hasMarkerSrc.includes("includes('<!-- ')"),
+    const markerHintM = src.match(/const MARKER_HINT_RE = (\/.*?\/[a-z]*)/)
+    check('hasMarker 用 MARKER_HINT_RE 闸门', hasMarkerSrc.includes('MARKER_HINT_RE.test'), true)
+    check('hasMarker 认「命令式注释」形态（<!-- 带空格或 Tab）',
+      markerHintM !== null && markerHintM[1].includes('<!--[ \\t]'),
       true)
 
-    // COMPLETE_MARKER_HINT 必须同时含 mem- 与 `<!-- `
+    // COMPLETE_MARKER_HINT 必须同时认行首 mem-log 与 `<!--` + 空白
     const m = src.match(/const COMPLETE_MARKER_HINT = \/(.+?)\/([a-z]*)/)
     check('能解析 COMPLETE_MARKER_HINT 正则', m !== null, true)
     if (m) {
       const body = m[1]
-      check('COMPLETE_MARKER_HINT 含 mem- 分支', body.includes('mem-'), true)
-      check('COMPLETE_MARKER_HINT 含「<!-- 」分支', body.includes('<!-- '), true)
+      check('COMPLETE_MARKER_HINT 含行首 mem-log 分支', body.includes('^<!--mem-log'), true)
+      check('COMPLETE_MARKER_HINT 含「<!-- 后空白」分支', body.includes('<!--[ \\t]'), true)
 
       // ★★ 2026-11-28：闸门必须与 MEM_STRIP_RE 同口径。
       //
@@ -488,7 +499,7 @@ check(
       //   后者改成正则的等价写法就会误报。
       let hintRe = null
       try {
-        hintRe = new RegExp(body)
+        hintRe = new RegExp(body, m[2])
       } catch {
         hintRe = null
       }
@@ -501,6 +512,16 @@ check(
       check(
         '闸门（COMPLETE_MARKER_HINT）认：「命令式注释」',
         HINT_PROBE('<!-- 记忆写入命令：x -->'),
+        true,
+      )
+      check(
+        '闸门（COMPLETE_MARKER_HINT）认：Tab 命令式注释',
+        HINT_PROBE('<!--\t记忆写入命令：x -->'),
+        true,
+      )
+      check(
+        '闸门（COMPLETE_MARKER_HINT）不认：缩进标记与旧 kind',
+        !HINT_PROBE('  <!--mem-log topic=a\n正文\n-->') && !HINT_PROBE('<!--mem-note topic=a\n正文\n-->'),
         true,
       )
       check(

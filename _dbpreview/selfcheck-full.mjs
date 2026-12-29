@@ -97,7 +97,7 @@ check('index.js 两处写 archive（user + assistant）',
   `${(indexSrc.match(/dbStore\.appendArchive\(/g) ?? []).length} 处`)
 // 顺序判据用「user 归档块」与「情绪闸门」在源码里的相对位置。
 // 用角色字面量定位归档块：user 侧那处带有 `role: 'user',` 且紧跟 text。
-const userArchAt = indexSrc.indexOf("role: 'user',\n            text,")
+const userArchAt = indexSrc.indexOf("role: 'user',\n            text: archiveText,")
 const gateAt = indexSrc.indexOf('const skipReason = (() => {')
 check('user 归档在情绪闸门之前（被拦下的提示词也要留档）',
   userArchAt > -1 && gateAt > -1 && userArchAt < gateAt,
@@ -251,4 +251,3 @@ d.close()
 
 console.log(`\n${fail === 0 ? '✅ 全部通过' : '❌ 有失败'}：${pass} 通过 / ${fail} 失败`)
 process.exit(fail === 0 ? 0 : 1)
-

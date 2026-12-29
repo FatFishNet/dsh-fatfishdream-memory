@@ -75,7 +75,9 @@ const ANCHORS = [
   ['index', /safeOn\('tools\/result'/, 'tools/result', 'tools/result 监听'],
   ['index', /safeOn\('agent\/turn-stopping'/, 'turn-stopping', 'turn-stopping 监听'],
   ['index', /safeOn\('agent\/created'/, 'agent/created', 'agent/created 监听'],
-  ['index', /^\s*return injected\.commands\.register\(\{/, 'commands.register', '/memory 命令注册'],
+  // ⚠️ 2026-12-28 B01：注册点改成 `const disposer = injected.commands.register({`
+  //    （成功后才置 registeredCommand），与前文同样放宽可选 `const <name> = ` 前缀。
+  ['index', /^\s*(?:const \w+ = )?injected\.commands\.register\(\{/, 'commands.register', '/memory 命令注册'],
   ['index', /ctx\.inject\(\['webServer'\]/, 'webServer', 'HTTP 路由注入'],
   ['index', /^\s*const routes = \[/, 'const routes', 'routes 数组'],
   // ⚠️ 2026-12-04：同上 —— 注册点变成 `withSourceCheck(route)`。

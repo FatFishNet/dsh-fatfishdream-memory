@@ -18,6 +18,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { createDbStore } from '../dsh-fatfishdream-memory/db-store.mjs'
+import { collectProjectsForScope } from '../dsh-fatfishdream-memory/scope-delete.mjs'
 
 let pass = 0
 let fail = 0
@@ -306,7 +307,10 @@ check(
 // 所以不能用 [^)]* 匹配 —— 2026-11-15 这条断言自己踩过一次。
 check(
   '归档写入用 scope（不是目录名 key）',
-  /const projKey\s*=\s*store\.resolveProjectKey\([\s\S]{0,80}?\?\.scope/.test(idx),
+  // A07 把 state 读取包进 try 后，assistant handler 改成先算 projResolved 再取 ?.scope；
+  // 两种写法都断言「用 scope、不是 key」，业务判据未削弱。
+  /const projKey\s*=\s*store\.resolveProjectKey\([\s\S]{0,80}?\?\.scope/.test(idx) ||
+    /projectKey\s*=\s*projResolved\?\.scope/.test(idx),
   '归档仍在用 ?.key',
 )
 check(
@@ -334,15 +338,30 @@ check(
 
 // 「源键不一定是 from」——2026-11-15 实测踩到：SoftTest→SoftTestX 再改回来时，
 // 源键 SoftTestX 不存在，整段同步被跳过，scope 字段残留旧值。
+// A12（2026-12-27）：改为复用 `collectProjectsForScope(projects, from)` 按**有效 scope**
+// 枚举所有命中（含缺省跟随键、键===to 的反向映射），不再按键名优先、单命中 break。
+const syncAt = idx.indexOf("path: '/api/dsh-memory/scope/rename'")
+const syncEnd = idx.indexOf("path: '/api/dsh-memory/scope/list'", syncAt)
+const syncSeg = syncAt >= 0 ? idx.slice(syncAt, syncEnd > syncAt ? syncEnd : syncAt + 8000) : ''
+const syncCode = syncSeg
+  .split('\n')
+  .filter((l) => !l.trim().startsWith('//') && !l.trim().startsWith('*'))
+  .join('\n')
 check(
-  '同步逻辑会按 .scope 反查源条目（键===from 找不到时）',
-  /v\.scope\s*===\s*from/.test(idx),
-  '没有按 .scope 反查的逻辑，改回旧名时会残留 mapping',
+  '同步逻辑按有效 scope 枚举全部源条目（键===from 找不到时也能反查）',
+  /collectProjectsForScope\(projects,\s*from\)/.test(syncCode),
+  '没有复用 collectProjectsForScope(projects, from) 枚举源条目',
 )
 check(
-  '同步逻辑也会尝试 键===to',
-  /else if \(projects\[to\] !== undefined\) key = to/.test(idx),
-  '没有尝试键===to 的分支',
+  '同步逻辑覆盖键===to 的条目且不按键名优先/单命中 break',
+  !/if \(projects\[from\] !== undefined\) key = from/.test(syncCode) &&
+    !/else if \(projects\[to\] !== undefined\) key = to/.test(syncCode) &&
+    !/\.scope === from[\s\S]{0,40}?break/.test(syncCode) &&
+    collectProjectsForScope(
+      { OldScope: {}, NewScope: { scope: 'OldScope' } },
+      'OldScope',
+    ).keys.length === 2,
+  '仍存在键名优先/单命中 break，或有效 scope 枚举漏掉键===to',
 )
 check(
   '记忆名回到目录名时删除 scope 字段（缺省=跟随）',

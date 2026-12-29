@@ -106,21 +106,26 @@ try {
   // ============================================================
   console.log('\n=== A：迁移失败必须关闭连接 ===\n')
   {
-    // [回退验证] 把 catch 里的 db.close() 去掉，本段红。
+    // [回退验证] 把外层 catch 里的 db.close() 去掉，本段红。
     //
-    // ⚠️ 判据不能写成 `schema 迁移到 v[\s\S]{0,600}?` —— 那个 catch 块现在
-    //    带了大段注释，600 字符根本不够（第一版就是这么误报的）。
-    //    改成：先定位到 `catch (e) {` 的**位置**，再取它之后 1500 字符作为块。
-    const anchor = /} catch \(e\) \{/
-    const m = anchor.exec(SCHEMA_SRC)
-    check('能定位到迁移失败的 catch (e) 块', m !== null, m === null ? '源码结构变了' : '')
-    if (m) {
-      // 从 catch 开始往后取一段，直到遇到「下一个顶层 for/try/函数」都不算越界
-      const block = SCHEMA_SRC.slice(m.index, m.index + 1500)
-      check('catch 块里有 db.close()', /db\.close\(\)/.test(block), '缺它 → Windows 上锁库，备份/再迁移全失败')
-      check('close 被 try 包住（不让它顶掉原始错误）', /try\s*\{\s*db\.close\(\)\s*\}\s*catch/.test(block))
-      check('ROLLBACK 也被 try 包住', /try\s*\{\s*db\.exec\('ROLLBACK'\)\s*\}\s*catch/.test(block))
-      check('close 在 throw 之前（顺序不可反）', block.indexOf('db.close()') < block.indexOf('throw new Error'))
+    // B12（2026-12-27）把 openMemoryDb 的全部初始化步骤（PRAGMA / 版本查询 /
+    // 迁移 BEGIN）包进一个外层 try/catch，失败时由外层统一 close 再重抛；
+    // 迁移内层 catch 只负责 ROLLBACK。所以这里要分别定位**内层**与**外层**
+    // 两个 catch (e) 块，不能再只取第一个（第一版取的正是内层，B12 后必假红）。
+    const anchors = [...SCHEMA_SRC.matchAll(/\} catch \(e\) \{/g)]
+    check('能定位到内层与外层 catch (e) 块', anchors.length >= 2, `实际 ${anchors.length} 个`)
+    if (anchors.length >= 2) {
+      // 内层：迁移失败 → ROLLBACK（被 try 包住）
+      const inner = SCHEMA_SRC.slice(anchors[0].index, anchors[0].index + 1500)
+      check('内层 catch 有 ROLLBACK 且被 try 包住', /try\s*\{\s*db\.exec\('ROLLBACK'\)\s*\}\s*catch/.test(inner))
+      // 外层：统一 close 再 throw（openMemoryDb 末尾那个 catch）
+      const outer = SCHEMA_SRC.slice(anchors[anchors.length - 1].index, anchors[anchors.length - 1].index + 1200)
+      check('外层 catch 里有 db.close()', /db\.close\(\)/.test(outer), '缺它 → Windows 上锁库，备份/再迁移全失败')
+      check('close 被 try 包住（不让它顶掉原始错误）', /try\s*\{\s*db\.close\(\)\s*\}\s*catch/.test(outer))
+      check(
+        'close 在 throw 之前（顺序不可反）',
+        outer.indexOf('db.close()') >= 0 && outer.indexOf('db.close()') < outer.indexOf('throw e'),
+      )
     }
   }
 

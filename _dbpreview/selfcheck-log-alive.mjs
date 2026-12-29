@@ -401,8 +401,14 @@ if (src !== '') {
   check('HTTP 通道复用 sanitizeKeywords', /sanitizeKeywords\(/.test(logRoute))
   // 没有这一步，新通道写完流水后 turn-stopping 仍认为「本轮没写」，
   // 连续 4 轮就会插一条「你忘了写流水」的提醒 —— 换通道反而被自己的兜底骂。
-  check('HTTP 通道会把 wroteLog 置位（防 writeFailStreak 误报）',
-    /turnActivity\.get\(sid\)[\s\S]{0,200}?wroteLog = true/.test(logRoute))
+  // A06：wroteLog 置位已收口到 apply 内的 recordTurnLogWrite，路由必须真的调用它，
+  // 且该入口确实更新 turnActivity.wroteLog（两处一起断言，防止防线挪走后假绿）。
+  check('HTTP 通道走 recordTurnLogWrite 统一记账入口（A06）',
+    /recordTurnLogWrite\(sid,\s*currentTurn\.get\(sid\)/.test(logRoute))
+  const helperAt = src.indexOf('function recordTurnLogWrite(')
+  const helperBody = helperAt >= 0 ? src.slice(helperAt, helperAt + 1400) : ''
+  check('统一入口会把 wroteLog 置位（防 writeFailStreak 误报）',
+    /turnActivity\.get\(sid\)[\s\S]{0,160}?wroteLog = true/.test(helperBody))
   // 拒绝 GET：写流水有副作用，GET 可能被浏览器预取/缓存重复触发。
   check('HTTP 通道拒绝非 POST', /req\.method !== 'POST'/.test(logRoute))
   // 2026-11-16 自测发现的坑：resolveProjectKey 对任何路径都算 basename，

@@ -360,7 +360,7 @@ export const MUTATIONS = [
     // 这也是把「两种写法并存」写进注入的代价：多一条要守的路，就多一条变异。
     // 记住判据：**变异要打的那一行，删掉之后行为必须真的变差。**
     from:
-      '            `\\`Invoke-RestMethod -Method Post "$env:DSH_WEB_URL/api/dsh-memory/log" -ContentType \'application/json\' -Body (@{text=\'本轮正文\';cwd=(Get-Location).Path;sessionId=$env:DSH_SESSION_ID} | ConvertTo-Json)\\`` +\n',
+      '            `\\`Invoke-RestMethod -Method Post "$env:DSH_WEB_URL/api/dsh-memory/log" -ContentType \'application/json; charset=utf-8\' -Body ([System.Text.Encoding]::UTF8.GetBytes((@{text=\'本轮正文\';cwd=(Get-Location).Path;sessionId=$env:DSH_SESSION_ID} | ConvertTo-Json)))\\`` +\n',
     to: '',
   },
   {
@@ -548,9 +548,18 @@ export const MUTATIONS = [
   {
     id: 'log-http-no-streak-mark',
     file: 'dsh-fatfishdream-memory/index.js',
-    desc: 'HTTP 写完不置 wroteLog（turn-stopping 会误报「你忘了写流水」）',
-    from: '              rec.wroteLog = true\n              turnActivity.set(sid, rec)',
-    to: '              turnActivity.set(sid, rec)',
+    desc: 'HTTP 写完不走统一记账入口（只置 wroteLog，turnLogWrites 漏记 → 重复补记）',
+    // A06 起 /log 与标记通道共用 recordTurnLogWrite；这里退回「只手工置 wroteLog」的旧形态。
+    // C26 起该调用位于 `if (!fromBackfill)` 分支内，锚点缩进随之更新。
+    from: `                const accounted = recordTurnLogWrite(sid, currentTurn.get(sid), {
+                  via: 'log',
+                  count: 1,
+                  logId: r.id,
+                })`,
+    to: `                const accounted = { turnOfLog: null, turnWrites: null }
+                const rec = turnActivity.get(sid) ?? { writes: 0, wroteMemory: false, wroteLog: false }
+                rec.wroteLog = true
+                turnActivity.set(sid, rec)`,
   },
   // ---- 2026-11-16 第六代：切会话闪烁（完整标记同步快擦）----
   //

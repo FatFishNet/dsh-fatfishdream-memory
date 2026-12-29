@@ -1,5 +1,5 @@
 /**
- * 2026-12-15 三项修复的**行为级**回归：policy 重建判据 / 删除令牌顺序 / UNC 拒收。
+ * 2026-12-15 三项修复 + 2026-12-27 `/search` 拒绝 `topic` 的**行为级**回归（真实路由）。
  *
  * ## 为什么必须真跑（而不是查源码文本）
  *
@@ -17,7 +17,9 @@
  * 所以本脚本分三段，**全部执行生产代码**：
  *   A. 直接 `createStore`（临时根）跑 `ensurePolicyFile()` 的五种根状态；
  *   B. 用假 ctx 真调 `apply()` 捕获**真实路由 handler**，发真请求测令牌顺序；
- *   C. 同一条链路测 `/root/move` 的 UNC 拒收。
+ *   C. 同一条链路测 `/root/move` 的 UNC 拒收；
+ *   E. 同一条链路测 `/api/dsh-memory/search` 传 `topic`（含空值）必须 400、
+ *      不带 `topic` 的正常 q+scope 仍是 200。
  *
  * ## 安全边界（这一条最要紧）
  *
@@ -282,10 +284,11 @@ function makeFakeContext() {
 }
 
 /** 造一个可被 `for await (const c of req)` 读取的请求（带本机 Host + 意图头） */
-function makeReq({ method = 'POST', headers = {}, body = {} } = {}) {
+function makeReq({ method = 'POST', headers = {}, body = {}, urlPath = '/' } = {}) {
   const buf = Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8')
   return {
     method,
+    url: urlPath,
     headers: {
       host: '127.0.0.1:7859',
       // 删除四件套与 /root/move 都是危险路由，必须带意图头（withSourceCheck 会先查）
@@ -666,6 +669,129 @@ const CODE = stripComments(INDEX)
   check('D2 前置 check 只对 no-token / expired 提前返回（不拦指纹不符）',
     /preTok\.reason === 'no-token' \|\| preTok\.reason === 'expired'/.test(region),
     '若把 fingerprint-mismatch 也提前返回，TOCTOU 的错误码会从 409 变成 400')
+}
+
+// ============================================================
+// 段 E：/api/dsh-memory/search 显式拒绝 topic（真实路由）
+// ============================================================
+//
+// 2026-12-27：`dbStore.search` 本来就没有 topic 过滤，旧行为是「传了 topic 静默忽略」
+// （`topic=闲聊` 与不带 topic 返回同样的 hits）。现在要求：
+//   · 只要传了 topic（含空值 `topic=`、无值 `topic`）→ HTTP 400，文案说明
+//     「search 不支持 topic 过滤」，且不返回 hits；
+//   · 不带 topic 的 q+scope 正常请求仍然 200，结果里的 `topic` 字段照常展示；
+//   · 参数检查在 q 校验**之前**（尽早拒绝）：缺 q 但带 topic 时，错误应是 topic 文案。
+//   · 参数检查也在 dbStoreExists() **之前**（库不可用时带 topic 仍先 400，
+//     不落回 503「记忆库不可用」）；不带 topic 时库不可用按 B16 走 503。
+console.log('\n=== 段 E：/search 显式拒绝 topic（真实路由）===\n')
+
+const searchRoute = routeMap.get('/api/dsh-memory/search')
+const S_SEARCH = 'ScopeSearchTopic'
+const SEARCH_TERM = '话题检索'
+{
+  // 种一条带 topic 的流水：既保证正常请求有 hits，也证明 topic 仍作为展示字段返回
+  const db = createDbStore(path.join(APPLY_ROOT, 'memory.db'), {}, () => {})
+  try {
+    db.appendLog(S_SEARCH, `${SEARCH_TERM} 的种子流水：搜索样例`, {
+      topic: '闲聊', summary: '话题检索种子', keywords: '话题检索',
+    })
+  } finally {
+    db.close()
+  }
+  check('E0 前置：捕获到 /search 真实路由', typeof searchRoute?.handler === 'function')
+}
+
+const SEARCH_BASE = `/api/dsh-memory/search?q=${encodeURIComponent(SEARCH_TERM)}&scope=${encodeURIComponent(S_SEARCH)}`
+const TOPIC_ERR_RE = /search 不支持 topic 过滤/
+const TOPIC_DISPLAY_RE = /仅用于展示/
+
+{
+  // E-1 带 topic=闲聊 → 400（修复前是 200 且 hits 与不带 topic 相同）
+  const r = await callRoute(searchRoute, {
+    method: 'GET', urlPath: `${SEARCH_BASE}&topic=${encodeURIComponent('闲聊')}`,
+  })
+  check('E1 带 topic=闲聊 → 400', r.status === 400, String(r.status))
+  check('E1 带 topic=闲聊 → ok:false', r.payload?.ok === false, JSON.stringify(r.payload).slice(0, 200))
+  check('E1 带 topic=闲聊 → 文案说明 search 不支持 topic 过滤',
+    TOPIC_ERR_RE.test(String(r.payload?.error ?? '')), String(r.payload?.error))
+  check('E1 带 topic=闲聊 → 文案说明 topic 字段仅用于展示',
+    TOPIC_DISPLAY_RE.test(String(r.payload?.error ?? '')), String(r.payload?.error))
+  check('E1 带 topic=闲聊 → 不返回 hits', r.payload?.hits === undefined,
+    JSON.stringify(r.payload).slice(0, 200))
+
+  // E-2 空值 topic= → 同样 400（口径统一，不把空值当「没传」）
+  const r2 = await callRoute(searchRoute, { method: 'GET', urlPath: `${SEARCH_BASE}&topic=` })
+  check('E2 带 topic=（空值）→ 400', r2.status === 400, String(r2.status))
+  check('E2 带 topic=（空值）→ 文案含「不支持 topic 过滤」',
+    TOPIC_ERR_RE.test(String(r2.payload?.error ?? '')), String(r2.payload?.error))
+  check('E2 带 topic=（空值）→ 不返回 hits', r2.payload?.hits === undefined)
+
+  // E-2b 无值 topic（没有等号）→ 通过 has() 同样命中
+  const r2b = await callRoute(searchRoute, { method: 'GET', urlPath: `${SEARCH_BASE}&topic` })
+  check('E2b 带 topic（无值）→ 400', r2b.status === 400, String(r2b.status))
+  check('E2b 带 topic（无值）→ 文案含「不支持 topic 过滤」',
+    TOPIC_ERR_RE.test(String(r2b.payload?.error ?? '')), String(r2b.payload?.error))
+
+  // E-3 反向对照：不带 topic 的正常 q+scope 必须仍然 200，且结果里 topic 照常展示
+  const ok = await callRoute(searchRoute, { method: 'GET', urlPath: SEARCH_BASE })
+  check('E3 不带 topic 的正常 q+scope → 200', ok.status === 200, String(ok.status))
+  check('E3 带回 ok:true 与 hits 数组',
+    ok.payload?.ok === true && Array.isArray(ok.payload?.hits), JSON.stringify(ok.payload).slice(0, 200))
+  const hits = Array.isArray(ok.payload?.hits) ? ok.payload.hits : []
+  check('E3 种子流水能被检索到（hits 非空）', hits.length > 0, `hits=${hits.length}`)
+  check('E3 结果里的 topic 字段仍用于展示（=闲聊）',
+    hits.some((h) => h?.topic === '闲聊'), hits.slice(0, 2).map((h) => h?.topic).join(','))
+  // 带 summary=1 的另一种正常形态也不受影响
+  const sum = await callRoute(searchRoute, { method: 'GET', urlPath: `${SEARCH_BASE}&summary=1` })
+  check('E3b 不带 topic 的 summary=1 正常形态仍 200',
+    sum.status === 200 && sum.payload?.summary === true && Array.isArray(sum.payload?.hits),
+    JSON.stringify(sum.payload).slice(0, 200))
+
+  // E-4 尽早拒绝：缺 q 但带 topic 时，先报 topic 不支持，而不是「需要 q 参数」
+  const early = await callRoute(searchRoute, {
+    method: 'GET',
+    urlPath: `/api/dsh-memory/search?scope=${encodeURIComponent(S_SEARCH)}&topic=${encodeURIComponent('闲聊')}`,
+  })
+  check('E4 缺 q 但带 topic → 400', early.status === 400, String(early.status))
+  check('E4 缺 q 但带 topic → 报的是 topic 文案（检查在 q 校验之前）',
+    TOPIC_ERR_RE.test(String(early.payload?.error ?? '')) && !String(early.payload?.error ?? '').includes('需要 q 参数'),
+    String(early.payload?.error))
+}
+
+{
+  // E-5 库不可用（dbStoreExists() === false）时，带 topic 仍必须先 400。
+  //     `dbStoreExists` 是 apply 闭包里的 `dbStore !== undefined`，外部改不了；
+  //     把临时根的 `memory.db` 造成**目录**，`initDbStore()` 必失败（SQLite 打不开目录）
+  //     → dbStore 保持 undefined，路由照常注册。真实路由、临时根、不碰真实库。
+  const badRoot = tmpDir('db-unavailable')
+  fs.mkdirSync(path.join(badRoot, 'memory.db'))
+  const bad = makeFakeContext()
+  apply(bad.ctx, { root: badRoot })
+  const badSearch = bad.routes.find((r) => r.path === '/api/dsh-memory/search')
+  check('E5 前置：库不可用场景捕获到 /search 真实路由', typeof badSearch?.handler === 'function')
+
+  // 先把「库确实不可用」钉死：不带 topic 的请求必须走 B16 的 503「记忆库不可用」分支
+  const downPlain = await callRoute(badSearch, { method: 'GET', urlPath: SEARCH_BASE })
+  check('E5 前置：dbStoreExists() 确实为 false（不带 topic 仍 503「记忆库不可用」）',
+    downPlain.status === 503 &&
+      downPlain.payload?.ok === false &&
+      String(downPlain.payload?.error ?? '').includes('记忆库不可用'),
+    `status=${downPlain.status} error=${downPlain.payload?.error}`)
+
+  const downWithTopic = await callRoute(badSearch, {
+    method: 'GET', urlPath: `${SEARCH_BASE}&topic=${encodeURIComponent('闲聊')}`,
+  })
+  check('E5 库不可用 + 带 topic=闲聊 → 400', downWithTopic.status === 400, String(downWithTopic.status))
+  check('E5 库不可用 + 带 topic → 文案是「不支持 topic 过滤」，不是「记忆库不可用」',
+    TOPIC_ERR_RE.test(String(downWithTopic.payload?.error ?? '')) &&
+      !String(downWithTopic.payload?.error ?? '').includes('记忆库不可用'),
+    String(downWithTopic.payload?.error))
+  check('E5 库不可用 + 带 topic → 不返回 hits', downWithTopic.payload?.hits === undefined)
+
+  const downEmpty = await callRoute(badSearch, { method: 'GET', urlPath: `${SEARCH_BASE}&topic=` })
+  check('E5b 库不可用 + 带空值 topic= → 400', downEmpty.status === 400, String(downEmpty.status))
+  check('E5b 库不可用 + 带空值 topic= → 文案是 topic 不支持',
+    TOPIC_ERR_RE.test(String(downEmpty.payload?.error ?? '')), String(downEmpty.payload?.error))
 }
 
 // ============================================================

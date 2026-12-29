@@ -29,7 +29,9 @@ function check(name, ok, detail) {
 }
 
 console.log('=== 0. 捕获组下标锁定（事故防线）===\n')
-const groupCount = (m[1].match(/\((?!\?:)/g) || []).length
+// 2026-12-27 C16：正文改用 tempered 负向先行断言 `(?!^<!--mem-log)` 防跨吞，
+// 计数须排除全部 `(?…)` 特殊组（不只是 `(?:`），否则会把断言误算成捕获组。
+const groupCount = (m[1].match(/\((?!\?[:=!])/g) || []).length
 check('正则恰好 5 个捕获组', groupCount === 5,
   `实际 ${groupCount} 个 —— 处理代码按 [1]=kind [2]=topic [3]=summary [4]=keywords [5]=body 取值`)
 

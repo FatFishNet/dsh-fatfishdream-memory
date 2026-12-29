@@ -390,7 +390,12 @@ async function scenarioP23(mod, t) {
   const streamRoute = f.routes.find((r) => r.path === ep)
   const customReq = {
     method: 'POST',
-    headers: { host: '127.0.0.1:7859', origin: 'http://127.0.0.1:7859' },
+    headers: {
+      host: '127.0.0.1:7859',
+      origin: 'http://127.0.0.1:7859',
+      // B04：/enhancements 的 POST 已入 DANGER_ROUTES，真实 GUI 的 post() 会带这个头
+      'x-dsh-memory-intent': '1',
+    },
     async *[Symbol.asyncIterator]() {
       pulled.push(1)
       yield Buffer.alloc(mod.MAX_REQUEST_BODY_BYTES + 32, 0x62)

@@ -108,7 +108,8 @@ console.log('=== ① logRouteHits 的清理必须在 turn/end，不能在 turn-s
         `read=${readAt} delete=${delAt}`)
 
       // ★ 清理必须在所有 return 之前 —— 也就是在第一个 `if (wroteCount` 之前
-      const firstReturnAt = backfillSeg.indexOf('if (wroteCount > 0 || routeHits > 0)')
+      //   A06：补记判定只看写入凭据 wroteCount，不再把 routeHits 当「写了」的凭据
+      const firstReturnAt = backfillSeg.indexOf('if (wroteCount > 0)')
       check('清理早于「本轮写了」那个 return', delAt < firstReturnAt,
         `delete=${delAt} return=${firstReturnAt}（晚于它 → 写过的那轮把计数留给下一轮）`)
     }
@@ -300,9 +301,10 @@ console.log('\n=== ⑦ 反向守卫：旧行为不许被「修过头」 ===\n')
 
 {
   // 修 ① 时最容易修过头：把「本轮写了」那条分支整个删掉。
-  check('「本轮写了就跳过」这个判断还在',
-    CODE.includes('if (wroteCount > 0 || routeHits > 0)'),
-    '缺它 = 每轮都会补记，包括已经写过的')
+  // A06：判据收紧为只看 wroteCount（单一记账入口的结果），但「本轮写了就跳过」语义不变。
+  check('「本轮写了就跳过」这个判断还在（只看 wroteCount）',
+    CODE.includes('if (wroteCount > 0)') && !CODE.includes('if (wroteCount > 0 || routeHits > 0)'),
+    '缺它 = 每轮都会补记，包括已经写过的；若仍带 || routeHits > 0 = 尝试次数冒充写入凭据')
 
   // 修 ② 时最容易修过头：把 busy 判断删掉 → 并发跑多条抢配额。
   const pumpAt = indexOfCode('const pumpBackfill = async () =>')
@@ -426,11 +428,21 @@ async function runB1Suite(sourceText) {
   if (enqEnd < 0) throw new Error('B1 抽取失败：enqueueBackfill 括号没配对')
   const region = sourceText.slice(startAt, enqEnd + 1)
   eq('行为级前提：抽取区间 ≥2000 字符（切片非空，防断言退化成恒真）', region.length >= 2000, String(region.length))
+  const scopeFnMatch = sourceText.match(/export function validateLogScopeName\(scope\) \{[\s\S]*?\n\}/)
+  eq('行为级前提：从源码抽到 validateLogScopeName 纯函数', scopeFnMatch !== null, '')
+  const validateLogScopeName = new Function(
+    `return (${scopeFnMatch ? scopeFnMatch[0].replace(/^export\s+/, '') : '() => false'})`,
+  )()
+  // C26：runBackfillTask 现在带内部 nonce 请求头，夹具注入真正的头名与测试 nonce。
+  const headerMatch = sourceText.match(/const BACKFILL_AUTH_HEADER = '([^']+)'/)
+  const BACKFILL_AUTH_HEADER = headerMatch ? headerMatch[1] : 'x-dsh-memory-backfill'
+  const BACKFILL_NONCE = 'b1-test-nonce'
   for (const must of ['BACKFILL_RETRY_MAX', 'BACKFILL_RETRY_DELAY_MS', 'scheduleBackfillRetry', 'pumpBackfill', 'enqueueBackfill', 'releaseBackfillKey', 'runBackfillTask']) {
     eq(`行为级前提：抽取区间含 ${must}`, region.includes(must), '')
   }
 
-  const factory = new Function('diag', 'ctx', 'fetch', 'setTimeout', 'clearTimeout', 'Date',
+  const factory = new Function('diag', 'ctx', 'fetch', 'setTimeout', 'clearTimeout', 'Date', 'validateLogScopeName',
+    'BACKFILL_AUTH_HEADER', 'BACKFILL_NONCE',
     '"use strict";\n' + region +
     '\nreturn { BACKFILL_RETRY_MAX, BACKFILL_RETRY_DELAY_MS, backfillQueue, backfillDone, isBusy: () => backfillBusy, enqueueBackfill, pumpBackfill, releaseBackfillKey, scheduleBackfillRetry }')
 
@@ -504,7 +516,7 @@ async function runB1Suite(sourceText) {
   // S1：POST 超时（retryable）→ 重入队 → 延迟再泵 → 两次后 gave-up
   {
     const h = makeHarness()
-    const m = factory(h.diag, h.ctx, h.fetch, h.setTimeout, h.clearTimeout, h.fakeDate)
+    const m = factory(h.diag, h.ctx, h.fetch, h.setTimeout, h.clearTimeout, h.fakeDate, validateLogScopeName, BACKFILL_AUTH_HEADER, BACKFILL_NONCE)
     eq('S1：新任务入队成功（幂等检查不拦新 key）', m.enqueueBackfill(makeTask(h, 'sessA:5')) === true, '')
     await m.pumpBackfill()
     await flush()
@@ -558,7 +570,7 @@ async function runB1Suite(sourceText) {
   // S2：4xx 不可重试 → 不重入队、没有 retry/gave-up 痕迹（反向守卫：不许修过头）
   {
     const h = makeHarness({ fetchImpl: () => ({ ok: false, status: 400, text: async () => 'bad request' }) })
-    const m = factory(h.diag, h.ctx, h.fetch, h.setTimeout, h.clearTimeout, h.fakeDate)
+    const m = factory(h.diag, h.ctx, h.fetch, h.setTimeout, h.clearTimeout, h.fakeDate, validateLogScopeName, BACKFILL_AUTH_HEADER, BACKFILL_NONCE)
     m.enqueueBackfill(makeTask(h, 'sessB:7'))
     await m.pumpBackfill()
     await flush()
@@ -574,7 +586,7 @@ async function runB1Suite(sourceText) {
   // S3：stream failure（生成阶段 transient）→ 同样重试，且不消耗 POST
   {
     const h = makeHarness({ streamError: true })
-    const m = factory(h.diag, h.ctx, h.fetch, h.setTimeout, h.clearTimeout, h.fakeDate)
+    const m = factory(h.diag, h.ctx, h.fetch, h.setTimeout, h.clearTimeout, h.fakeDate, validateLogScopeName, BACKFILL_AUTH_HEADER, BACKFILL_NONCE)
     m.enqueueBackfill(makeTask(h, 'sessC:9'))
     await m.pumpBackfill()
     await flush()
@@ -596,7 +608,7 @@ async function runB1Suite(sourceText) {
   // S4：runBackfillTask 自身抛出（pump 的 catch 分支）→ 也要重试
   {
     const h = makeHarness({ throwInCtx: true })
-    const m = factory(h.diag, h.ctx, h.fetch, h.setTimeout, h.clearTimeout, h.fakeDate)
+    const m = factory(h.diag, h.ctx, h.fetch, h.setTimeout, h.clearTimeout, h.fakeDate, validateLogScopeName, BACKFILL_AUTH_HEADER, BACKFILL_NONCE)
     m.enqueueBackfill(makeTask(h, 'sessD:3'))
     await m.pumpBackfill()
     await flush()

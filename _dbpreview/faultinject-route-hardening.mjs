@@ -1,5 +1,5 @@
 /**
- * 故障注入：确认 `selfcheck-route-hardening.mjs` 的三段行为断言真的会变红（2026-12-15）。
+ * 故障注入：确认 `selfcheck-route-hardening.mjs` 的行为断言真的会变红（2026-12-15；2026-12-27 增补 /search topic）。
  *
  * ## 为什么必须有
  *
@@ -28,6 +28,12 @@
  *       → A4 必红，A1 保持绿
  *   M5 前置检查把 `fingerprint-mismatch` 也提前返回（400）
  *       → B4 必红（TOCTOU 的状态码从 409 变成 400）
+ *   M6 `/search` 的 topic 拒收整段删掉（≈ 修复前静默忽略 topic）
+ *       → E1/E2/E2b/E4/E5 必红（又变回 200 或落到「需要 q 参数」）
+ *       → 反向：E3「不带 topic 的正常 q+scope 仍 200」必须保持**绿**（证明没误伤正常请求）
+ *   M7 把 `dbStoreExists()` 提前到 topic 检查之前（只错顺序，代码还在 ≈ 旧顺序）
+ *       → E5 必红（库不可用时带 topic 又落回 200「记忆库不可用」）
+ *       → 反向：E1（库可用时带 topic → 400）保持**绿**（证明 E5 守的确实是顺序）
  *
  * ## 安全
  *
@@ -125,7 +131,7 @@ function trial(label, from, to, { expectRed, expectGreen = null }) {
   }
 }
 
-console.log('=== 撤掉三处修复，selfcheck-route-hardening 必须变红 ===\n')
+console.log('=== 撤掉修复，selfcheck-route-hardening 必须变红 ===\n')
 
 // 基线：不改任何东西时必须绿（否则后面的「红」不说明任何事）
 {
@@ -251,6 +257,36 @@ trial(
   {
     expectRed: /B4 TOCTOU：返回 409|D2 前置 check 只对 no-token/,
     expectGreen: /B2 ★ 重放旧令牌 → reason === no-token/,
+  },
+)
+
+console.log('\n--- M6：/search 的 topic 拒收整段删掉（≈ 修复前静默忽略 topic）---')
+trial(
+  'M6 删掉 search 的 topic 拒收',
+  `            if (url.searchParams.has('topic')) {
+              return json(res, 400, {
+                ok: false,
+                error: 'search 不支持 topic 过滤（结果里的 topic 字段仅用于展示）；请去掉 topic 参数',
+              })
+            }
+`,
+  '            // mutation: topic 拒收整段删除（≈ 修复前静默忽略 topic）\n',
+  {
+    expectRed: /E1 带 topic=闲聊 → (400|文案)|E2 带 topic=（空值）→ 400|E4 缺 q 但带 topic → 400|E5 库不可用 \+ 带 topic=闲聊 → 400/,
+    // 对照组：不带 topic 的正常请求不该因为这条变异变红
+    expectGreen: /E3 不带 topic 的正常 q\+scope → 200/,
+  },
+)
+
+console.log('\n--- M7：把 dbStoreExists() 提前到 topic 检查之前（只错顺序 ≈ 旧顺序）---')
+trial(
+  'M7 dbStoreExists 抢在 topic 检查之前',
+  "            if (url.searchParams.has('topic')) {\n",
+  "            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '记忆库不可用' })\n            if (url.searchParams.has('topic')) {\n",
+  {
+    expectRed: /E5 库不可用 \+ 带 topic=闲聊 → 400|E5b 库不可用 \+ 带空值 topic= → 400/,
+    // 对照组：库可用时带 topic 仍 400 —— 证明 E5 守的是「检查时机」而不是「有没有这段代码」
+    expectGreen: /E1 带 topic=闲聊 → 400/,
   },
 )
 

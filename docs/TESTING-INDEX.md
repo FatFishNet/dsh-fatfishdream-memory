@@ -5,7 +5,7 @@
 > 说明列取自各脚本**源码头部第一行注释**，跟着脚本走、不会另存漂移。
 > 想要「每条脚本完整讲什么、补过哪些盲区」的手工精编说明 → 见 [`TESTING.md`](TESTING.md)。
 
-**当前脚本数：125**
+**当前脚本数：175**
 
 | 脚本 | 种类 | 首行说明 |
 |---|---|---|
@@ -72,6 +72,7 @@
 | `verify-l-ranges` | 校验/回归 | 核对文档里 `L####–####` 这种**区间写法**（2026-11-28）。 |
 | `selfcheck-heartbeat-delete` | 校验/回归 | 收尾语「删除」路径的安全网 + FTS 删除的参数纪律（待办 E / N，2026-11-28）。 |
 | `selfcheck-migrate-root` | 校验/回归 | `migrateRoot` 的**真执行**回归（2026-11-28 新增，待办 C / B2 的护栏）。 |
+| `faultinject-migrate-sentinel` | 故障注入 | 故障注入：确认 `selfcheck-migrate-root.mjs` 的哨兵/重试断言真的会变红（2026-12-27，待办 B2）。 |
 | `selfcheck-migrate-window` | 校验/回归 | 待办 B 的回归：迁移窗口内的写，切库后必须出现在**新库**（2026-12-03 新增）。 |
 | `selfcheck-route-guard` | 校验/回归 | HTTP 路由准入检查的回归（2026-12-04，对应市场安全提示）。 |
 | `selfcheck-danger-routes` | 校验/回归 | 危险路由「有意调用」闸门的回归（2026-12-04）。 |
@@ -124,8 +125,8 @@
 | `selfcheck-fts-safe-delete` | 校验/回归 | 回归：purgeByStatus / hardDeleteOne 复用 removeFtsRowSafe（A2，2026-12-14 新增）。 |
 | `selfcheck-heartbeat-readcached` | 校验/回归 | C3：`readHeartbeat` 必须走 `readCached`（mtime+size 双校验缓存），不许裸 `readFileSync`（批 3 / C3，2026-12-14 新增）。 |
 | `selfcheck-c6-steerguard-cleanup` | 校验/回归 | C6：fatfishSteerGuard 会话键必须在 turn/end 清理（批 4 / C6，2026-12-14 新增）。 |
-| `selfcheck-route-hardening` | 校验/回归 | 2026-12-15 三项修复的**行为级**回归：policy 重建判据 / 删除令牌顺序 / UNC 拒收。 |
-| `faultinject-route-hardening` | 故障注入 | 故障注入：确认 `selfcheck-route-hardening.mjs` 的三段行为断言真的会变红（2026-12-15）。 |
+| `selfcheck-route-hardening` | 校验/回归 | 2026-12-15 三项修复 + 2026-12-27 `/search` 拒绝 `topic` 的**行为级**回归（真实路由）。 |
+| `faultinject-route-hardening` | 故障注入 | 故障注入：确认 `selfcheck-route-hardening.mjs` 的行为断言真的会变红（2026-12-15；2026-12-27 增补 /search topic）。 |
 | `selfcheck-enhancements` | 校验/回归 | 增强功能（第 9 页签 + 工具并发调用提示段 + 隐藏 wait_agent）回归（2026-12-18 新增）。 |
 | `selfcheck-enhancements-runtime` | 校验/回归 | 增强功能（第 9 页签 + 工具并发调用提示段 + 隐藏 wait_agent）的运行时回归（2026-12-22 并入，源自 12-18 临时验证脚本）。 |
 | `selfcheck-enhancements-migrate` | 校验/回归 | 增强功能的根目录迁移回归（2026-12-22 并入，源自 12-18 临时验证脚本）。 |
@@ -133,4 +134,53 @@
 | `selfcheck-b5-migration-race` | 校验/回归 | 自检：B5 迁移窗口增强配置并发写 409、队列内检查在写盘之前与迁移前等待在途写的回归 |
 | `selfcheck-enhance-tab-status` | 校验/回归 | 自检：增强功能页两组开关状态行的真实渲染表达式行为矩阵（含故障注入自证） |
 | `selfcheck-mutation-tool-guard` | 校验/回归 | 自检：变异测试脚本的主入口守卫、单实例锁与中断恢复保护（不触发真实变异） |
+| `selfcheck-audit-a08-policy-bom` | 校验/回归 | 代码审计修复清单 A08 回归：policy.md 带 UTF-8 BOM 时读取链失效（2026-12-27） |
+| `selfcheck-audit-b09-rules-newline` | 校验/回归 | 代码审计修复清单 B09 回归：`locateRulesSection` 在 policy.md 无尾随换行时， |
+| `selfcheck-audit-b10-fallback-utf8` | 校验/回归 | 回归：B10 —— 注入兜底长命令发 UTF-8 字节；usageLines 与 /log 契约一致。 |
+| `selfcheck-audit-b08-root-paths` | 校验/回归 | B08 回归：初始记忆根目录配置只接受 auto / 绝对路径 / 精确 `~`、`~/...`、`~\...`。 |
+| `selfcheck-audit-b11-is-inside-realpath` | 校验/回归 | B11 回归：`isInside` 只是词法比较，Windows junction / 符号链接可绕过迁移守卫。 |
+| `selfcheck-audit-a02-moveproject-scope` | 校验/回归 | A02 回归：`moveProject` 重写 `state.projects[key]` 时必须保留原条目全部字段（尤其 `.scope`）。 |
+| `selfcheck-audit-b12-open-db` | 校验/回归 | B12 + C18 回归：`openMemoryDb` 错误路径 close / WAL 返回值校验 / VACUUM 失败留痕。 |
+| `selfcheck-audit-a09-fts-dirty-update` | 校验/回归 | 回归：FTS 更新路径保护历史脏行（A09，2026-12-27 新增）。 |
+| `selfcheck-audit-b13-store-guards` | 校验/回归 | B13 回归：查重看状态 / setReview 校验列与行 / hardDeleteOne 拒绝 archive。 |
+| `selfcheck-audit-a04-log-5xx` | 校验/回归 | A04 回归（行为级 + 变异自证）：`/api/dsh-memory/log` 内部错误不许再返回 400， |
+| `selfcheck-audit-a05-log-scope` | 校验/回归 | A05 回归（行为级 + 变异自证）：`/log` 必须有「已登记项目的 cwd」或「显式合法 scope」， |
+| `selfcheck-audit-a06-turn-write-accounting` | 校验/回归 | A06 回归：**本轮流水写入单一记账 + 补记判定只看写入凭据**（2026-12-27）。 |
+| `selfcheck-audit-a11-global-rule-kind` | 校验/回归 | 回归：A11 全局规则 kind 统一为 pref（D01 决策 A，2026-12-27 新增）。 |
+| `selfcheck-audit-a01-table-required` | 校验/回归 | A01 回归：四表同号 id 下强制显式 table、消除按 id 猜表、review/restore 修复。 |
+| `selfcheck-audit-a14-marker-canonical` | 校验/回归 | A14 + C16：唯一标记规范（D02=A、D03=A）的同一语料双端一致性 + 变异自证。 |
+| `selfcheck-audit-a07-state-degrade` | 校验/回归 | A07 回归：state 读取/解析降级、注入失败声明段、resolveProjectKey 防 null、情绪分支（2026-12-27）。 |
+| `selfcheck-audit-a12-scope-rename-state` | 校验/回归 | A12 回归：`/scope/rename` 的 state.json 同步必须按**有效 scope** 枚举所有项目。 |
+| `selfcheck-audit-a10-client-race` | 校验/回归 | 回归：A10 客户端页签/筛选竞态（2026-12-28 新增）。 |
+| `selfcheck-audit-a13-emotion-misjudge` | 校验/回归 | A13：情绪判定三处误判的回归 + 变异自证。 |
+| `selfcheck-audit-c30-strip-noise-quotes` | 校验/回归 | C30：stripNoise 的引号配对缺陷回归 + 变异自证。 |
+| `selfcheck-audit-c27-root-move-workspace` | 校验/回归 | C27 回归：`/root/move` 目标落在**已登记工作区**内部必须直接拒绝。 |
+| `selfcheck-audit-c33-archive-attachment-placeholder` | 校验/回归 | C33 回归：archive 只存 text block，只含图片/附件的消息完全不进 archive（D05 选 A）。 |
+| `selfcheck-audit-c26-log-session-guard` | 校验/回归 | C26 回归（行为级 + 变异自证）：`/log` 的 sid 闸门与内部补记凭据（D07）。 |
+| `selfcheck-audit-b01-health-check-completeness` | 校验/回归 | B01 回归（真实 `apply()` 行为级 + 变异自证）：健康检查漏报 / 误报全绿。 |
+| `selfcheck-audit-b02-scope-delete-fingerprint` | 校验/回归 | B02 回归（真实 apply + 真实路由行为级 + 变异自证）： |
+| `selfcheck-audit-b03-entry-topic-update` | 校验/回归 | B03 回归：/entry/topic 校验与批量原子性；/entry/update 校验与事务化。 |
+| `selfcheck-audit-b04-danger-routes-complete` | 校验/回归 | B04 回归：DANGER_ROUTES 清单完整 —— 所有非 /log 的写方法路由必须入列。 |
+| `selfcheck-audit-b05-root-move-edit-failure` | 校验/回归 | B05 回归：`/root/move` 在 migrateRoot / rebindDbStore 成功、仅 `editor.edit` |
+| `selfcheck-audit-b06-scope-encoding-validation` | 校验/回归 | 回归：B06 —— 注入示例的 scope 编码、Markdown 显示转义，以及改名 / `/log` |
+| `selfcheck-audit-b07-dir-perms-verify` | 校验/回归 | B07 回归：`dir-perms.mjs` 的三处权限加固缺陷（2026-12-28）。 |
+| `selfcheck-audit-b14-collect-turn-texts` | 校验/回归 | B14 回归：补记取文本必须限定在本 turn，且只把真实用户来源当用户说。 |
+| `selfcheck-audit-b15-memory-search-scope` | 校验/回归 | B15 回归（行为级 + 变异自证）：`/memory search` 在解析不到已登记项目时 |
+| `selfcheck-audit-b16-readonly-routes-503` | 校验/回归 | B16 回归（行为级 + 变异自证）：库不可用时 6 个只读接口必须明确 503。 |
+| `selfcheck-audit-b17-session-map-cleanup` | 校验/回归 | B17 回归：按会话/按轮 Map 的生命周期清理（2026-12-28）。 |
+| `selfcheck-audit-b18-heartbeat-status` | 校验/回归 | B18 回归：未配置收尾语时不再每轮误报 `missing`；补齐「count===1 但不在末条」的 |
+| `selfcheck-audit-b19-user-archive-turn` | 校验/回归 | B19 回归：user 侧 archive 行必须带上本轮 turn（2026-12-28 代码审计）。 |
+| `selfcheck-audit-c35-icacls-partial-apply` | 校验/回归 | C35 回归：`icacls` 非 0 退出/超时后必须回读 ACL，判断是否已部分生效（2026-12-28）。 |
+| `selfcheck-audit-a03-migration-transaction` | 校验/回归 | A03 迁移事务化回归（2026-12-28 新增）。 |
+| `selfcheck-audit-c01-truncation-hint` | 校验/回归 | 回归：C01 非流水页截断提示（2026-12-28 新增）。 |
+| `selfcheck-audit-c02-page-clamp` | 校验/回归 | 回归：C02 MemoryPanel 越界页码回收（2026-12-28 新增）。 |
+| `selfcheck-audit-c03-scope-selection` | 校验/回归 | 回归：C03 MemoryPanel 选项集变化后的 scope / logScope 选择校验（2026-12-28 新增）。 |
+| `selfcheck-audit-c05-loadinfo-error` | 校验/回归 | 回归：C05 `/state` 读取失败静默 / 头部三态（2026-12-28 新增）。 |
+| `selfcheck-audit-c06-heartbeat-bytes` | 校验/回归 | C06 回归：收尾语输入按 UTF-8 字节校验、上限由服务端 /state 派生（2026-12-28 新增）。 |
+| `selfcheck-audit-c07-dirname-placeholder` | 校验/回归 | 回归：C07 记忆根目录占位符不得硬编码旧目录名（2026-12-28 新增）。 |
+| `selfcheck-audit-c09-confirm-reset` | 校验/回归 | 回归：C09 二次确认态不随输入/preview/armed 失效而重置（2026-12-28 新增）。 |
+| `selfcheck-audit-c11-action-message` | 校验/回归 | 回归：C11 操作提示不被 load() 成功分支清掉（2026-12-28 新增）。 |
+| `selfcheck-audit-c12-domcontentloaded-cleanup` | 校验/回归 | 回归：C12 卸载时清理未触发的 DOMContentLoaded 监听 + disposed/start 幂等。 |
+| `selfcheck-audit-c20-codepoint-budget` | 校验/回归 | C20 回归：`joinWithBudget` 码点预算 + `updateText` summary 口径。 |
+| `selfcheck-audit-b04-enhancements-get-intent` | 校验/回归 | 回归：B04 把 `/api/dsh-memory/enhancements` 纳入 DANGER_ROUTES 后， |
 | `scripts-list` | 校验/回归 | 脚本索引生成器 / 新鲜度检查（批 5 精简版，2026-12-13）。 |

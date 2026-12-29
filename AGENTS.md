@@ -14,6 +14,7 @@ DeepSeek Harness 记忆插件（`dsh-fatfishdream-memory`，显示名「大肥�
 | **要改标记正则 / `mem-log`** | [`docs/维护手册.md`](docs/维护手册.md) §2 | 七种写法自检与三类事故 |
 | **要改 schema / 写迁移** | [`docs/维护手册.md`](docs/维护手册.md) §3.1 | 迁移顺序与 HMR 陷阱 |
 | **要判断「这条防线真的存在吗」** | [`docs/审查判据.md`](docs/审查判据.md) | 判据而非清单，28 KB |
+| **要跟进 / 更新代码审计修复清单** | [`docs/代码审计修复清单.md`](docs/代码审计修复清单.md) | 2026-12-27 全量只读审计的条目、最优改法与进度；每修完一项同步状态。**临时文档，整批修完即删，并移除本行** |
 | **不知道某脚本查什么 / 有多少条** | [`docs/TESTING.md`](docs/TESTING.md) | 体积以实际文件为准，脚本清单以 `run-all.mjs` 为准 |
 | **要查某个脚本登记没登记 / 想扫一眼每个脚本的一句话说明** | [`docs/TESTING-INDEX.md`](docs/TESTING-INDEX.md) | `scripts-list` 从 `SCRIPTS` 自动生成的索引，生成物别手改；查「查什么/判据」仍走上一行 |
 | **要知道某个坑的来历 / 为什么这么定** | [`docs/DECISIONS.md`](docs/DECISIONS.md) | 历史决策与事故经过 |

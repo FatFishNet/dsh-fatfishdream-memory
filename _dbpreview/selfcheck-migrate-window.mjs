@@ -274,7 +274,8 @@ try {
       .map((l, i) => ({ l, no: i + 1 }))
       .filter((x) => /^\s{10,}noteMigrateWindowWrite\(/.test(x.l))
       .filter((x) => !(testStart >= 0 && x.no - 1 >= testStart && (testEnd < 0 || x.no - 1 <= testEnd)))
-    check('四个生产写入点都调用了 noteMigrateWindowWrite', prodCalls.length === 4,
+    // A03 起多两个缓冲写点：标记通道 log、/memory append（共 6 个）。
+    check('六个生产写入点都调用了 noteMigrateWindowWrite', prodCalls.length === 6,
       `实际 ${prodCalls.length}：${prodCalls.map((x) => 'L' + x.no).join(', ')}`)
 
     check('路由里有 beginMigrateWindow', /beginMigrateWindow\(\)/.test(INDEX))
@@ -284,7 +285,9 @@ try {
     // ⚠️ 这条第一版写成 `rebindDbStore(...) [\s\S]{0,300}? endMigrateWindow(`，
     // 实测失败 —— 不是因为顺序错，而是中间隔着一整段注释（约 400+ 字符）。
     // 放宽到 1200 并**逐行**判位置差，比放宽模糊匹配更能说明问题。
-    const rebindLine = lines.findIndex((l) => /rebindDbStore\(migrateResult\.root\)/.test(l))
+    // A03：rebind 移进 migrateRoot 的提交段钩子（`rebind: (nextRoot) => …`），
+    // 不再是路由里 `rebindDbStore(migrateResult.root)` 那一行。
+    const rebindLine = lines.findIndex((l) => /rebindDbStore\(nextRoot\)/.test(l))
     // ⚠️ 这个锚点被抢了三次，全记下来免得下一个人重踩：
     //   ① 找 `endMigrateWindow(`        → 命中模块级**定义**行（形参也叫 dbStore）
     //   ② 加「非 function 行」过滤      → 命中测试钩子的 `end: (db, success) => …`

@@ -328,10 +328,19 @@ export const SCRIPTS = [
   //      setRoot() 之后，catch 里现读 store.root 会指向新根（把用户引到半成品）。
   //   B2：「目标目录非空」的文案必须说明「可能是上次失败留下的、删掉可重试」，
   //      否则用户会以为自己路径填错，而真实原因是他自己上次失败留的残骸。
+  //      2026-12-27 落地哨兵 `.dsh-migrate-in-progress`：失败后目标留哨兵，
+  //      源库修好后对同一目标重试必须成功；哨兵只在 source 行等于当前源 root
+  //      时放行整个半成品目录，成功后只单文件 unlink 哨兵。
   //   ⚠️ 另有两条**反向**断言，别改成绿：
-  //      ① migrateRoot 体内不许出现 rm/unlink（源侧只读，全仓生产码零递归删除）；
+  //      ① migrateRoot 体内唯一的删除是对哨兵的单文件 unlink（包在 try/catch），
+  //         不许出现 rm/rmSync/rmdir/递归删除（源侧只读）；
   //      ② 失败后**目标不被清理**（刻意取舍，见 migrateRoot docstring）。
   'selfcheck-migrate-root',
+  //   配套故障注入（2026-12-27，B2 哨兵）：8 个变异（删哨兵放行 / 只放行只含哨兵 /
+  //   不校验 source / 不删哨兵 / 改递归 rm / 不写哨兵 / 哨兵写在等待在途写之前 /
+  //   去掉 try-catch），每个都必须让上面变红且指定对照组仍绿。
+  //   ⚠️ 它改真实 index.js（跑完 sha256 逐字节还原），跑时不要并行改代码。
+  'faultinject-migrate-sentinel',
   // ★ 2026-12-03 新增：待办 B —— 迁移窗口内的写必须补进新库。
   //
   //   守的那个 bug：`/root/move` 里 `migrateRoot`（定格快照）与
@@ -967,6 +976,115 @@ export const SCRIPTS = [
   // ★ 2026-12-24 新增（P0）：meta-mutation-test 主入口守卫、单实例锁与中断恢复保护。
   //   import 不触发变异、--dry-run 匹配、活锁拒跑、恢复函数可用、未守卫副本自证（35 条断言）。
   'selfcheck-mutation-tool-guard',
+  // ★ 2026-12-27 阶段 1 审计修复回归（每项一个独立脚本，全部使用临时目录/临时库）：
+  //   A08 policy.md BOM 读取链；B09 locateRulesSection 无尾随换行；
+  //   B10 注入兜底命令 UTF-8 + usageLines 文案；B08 初始 root 相对路径/~foo 守卫；
+  //   B11 isInside realpath/junction 守卫；A02 moveProject 保留 .scope；
+  //   B12+C18 openMemoryDb 统一 close/WAL 校验/VACUUM 留痕；
+  //   A09 FTS 更新路径保护历史脏行；B13 查重/setReview/hardDeleteOne 守卫。
+  'selfcheck-audit-a08-policy-bom',
+  'selfcheck-audit-b09-rules-newline',
+  'selfcheck-audit-b10-fallback-utf8',
+  'selfcheck-audit-b08-root-paths',
+  'selfcheck-audit-b11-is-inside-realpath',
+  'selfcheck-audit-a02-moveproject-scope',
+  'selfcheck-audit-b12-open-db',
+  'selfcheck-audit-a09-fts-dirty-update',
+  'selfcheck-audit-b13-store-guards',
+  // ★ 2026-12-27 阶段 2 审计修复回归（A04/A05/A06，全部临时目录 + 真实源码行为断言）：
+  //   A04 /log 内部错误 503/500 + retryable 与补记重试（51/0；4 变异自证）；
+  //   A05 /log 显式 scope 校验、删 process.cwd() 回落与补记无 scope 不入队（48/48；6 变异自证）；
+  //   A06 recordTurnLogWrite 单一记账入口与补记只看 wroteCount（37/37；6 变异自证）。
+  'selfcheck-audit-a04-log-5xx',
+  'selfcheck-audit-a05-log-scope',
+  'selfcheck-audit-a06-turn-write-accounting',
+  // ★ 2026-12-27 阶段 3：A11 全局规则 kind 统一 pref（D01 选 A；53 断言，4 变异自证）。
+  //   覆盖 createEntry 服务端强制、upgradeToGlobal 同 UPDATE 置 pref、
+  //   AddRuleForm 客户端 payload 与 /entry/create diag 实际 kind；全程临时目录。
+  'selfcheck-audit-a11-global-rule-kind',
+  // ★ 2026-12-27 阶段 4：A01 四表 id 独立编号，写/删/状态/分类/审阅路由强制显式 table（48 断言，5 变异自证）。
+  //   覆盖 findTableById 歧义、四路由强制 table、批量预校验、/memory show/emotions/review、
+  //   logs 拒绝与 restoreEntry 原子恢复；内存库与临时目录，不碰真实记忆根。
+  'selfcheck-audit-a01-table-required',
+  // ★ 2026-12-27 阶段 5：A14+C16 唯一标记规范（D02/D03 选 A；150 断言，7 变异自证）。
+  //   双端 15 语料一致 + 旧 kind/缩进/Tab/未闭合语义；内存库与临时目录，不碰真实记忆根。
+  'selfcheck-audit-a14-marker-canonical',
+  // ★ 2026-12-27 阶段 6：A07 state.json 损坏/读取失败的安全降级（43 断言，6 变异自证）。
+  //   覆盖损坏 state、null cwd、注入失败最小声明段、db 不可用情绪分支；不碰真实记忆根。
+  'selfcheck-audit-a07-state-degrade',
+  // ★ 2026-12-27 阶段 7：A12 /scope/rename state.json 同步枚举所有有效 scope（48 断言，4 变异自证）。
+  //   覆盖共用 scope、键名撞 scope、合并到已有 scope、cleanup 不误删、stateSynced 兼容；不碰真实记忆根。
+  'selfcheck-audit-a12-scope-rename-state',
+  // ★ 2026-12-28 阶段 8（本批最后一项）：A10 客户端页签/筛选竞态（53 断言，5 变异自证）。
+  //   真实 client.js 在 VM 中加载（假 React hooks/fetch），覆盖旧响应乱序/失败/跨表行操作/busy 禁用；
+  //   不启浏览器/服务、不碰真实记忆根。
+  'selfcheck-audit-a10-client-race',
+  // ★ 2026-12-28 审计修复本批（A13/C30/C27/C33/C26/B01–B05，10 项全验收；全部临时目录/临时库）：
+  //   A13 情绪误判（不太/道谢反讽/转折权重/引号线性配对，34/0，M1–M7 全红）；
+  //   C30 stripNoise 线性引号配对（46/0，M1–M8 全红）；
+  //   C27 /root/move 拒绝目标落在已登记工作区（50/0，M1–M7 全红）；
+  //   C33 archive 附件/图片占位（43/0，M1–M9 全红）；
+  //   C26 /log 会话 sid 守卫 + backfill 内部 nonce（83/0，M1–M7 全红）；
+  //   B01 健康检查完整比对（46/0，M1–M6 全红）；
+  //   B02 清理 status/arm/delete 指纹一致（50/0，M1–M5 全红）；
+  //   B03 /entry/topic 与 /entry/update 守卫（39/0，M1–M7 全红）；
+  //   B04 DANGER_ROUTES 补齐 + 非 /log 写路由断言（75/0，M1–M11 全红）；
+  //   B05 /root/move 仅 editor.edit 失败的部分成功语义（36/0，M1–M7 全红）。
+  'selfcheck-audit-a13-emotion-misjudge',
+  'selfcheck-audit-c30-strip-noise-quotes',
+  'selfcheck-audit-c27-root-move-workspace',
+  'selfcheck-audit-c33-archive-attachment-placeholder',
+  'selfcheck-audit-c26-log-session-guard',
+  'selfcheck-audit-b01-health-check-completeness',
+  'selfcheck-audit-b02-scope-delete-fingerprint',
+  'selfcheck-audit-b03-entry-topic-update',
+  'selfcheck-audit-b04-danger-routes-complete',
+  'selfcheck-audit-b05-root-move-edit-failure',
+  // ★ 2026-12-28 审计修复本批（B06/B07/B14/B15/B16/B17/B18/B19/C35/A03，10 项全验收；全部临时目录/临时库）：
+  //   B06 注入示例 scope 编码 + Markdown 转义 + validateScopeName 名校验（110/0，M1–M11 全红）；
+  //   B07 dir-perms canRead 真读 / verify===null 降级 / well-known SID / hasLooseAcl（92/0，M1–M5 全红）；
+  //   B14 collectTurnTexts 限定本 turn 且只认 source.kind==='user'（74/0，M1–M8 全红）；
+  //   B15 /memory search 未登记项目明确报错不跨项目检索（33/0，M1–M7 全红）；
+  //   B16 6 个只读路由库不可用统一 503（53/0，M1–M8 全红）；
+  //   B17 会话/按轮 Map 生命周期清理与上界（97/0，M1–M11 全红）；
+  //   B18 未配置 heartbeat 不误报 missing + misplaced 判据（25/0，M1–M7 全红）；
+  //   B19 user 侧 archive 行带本轮 turn（32/0，M1–M8 全红）；
+  //   C35 icacls 非 0 退出回读 ACL / 部分生效回滚（88/0，M1–M7 全红）；
+  //   A03 migrateRoot 迁移事务化 + journal + 窗口写拦截（81/0，M1–M8 全红）。
+  'selfcheck-audit-b06-scope-encoding-validation',
+  'selfcheck-audit-b07-dir-perms-verify',
+  'selfcheck-audit-b14-collect-turn-texts',
+  'selfcheck-audit-b15-memory-search-scope',
+  'selfcheck-audit-b16-readonly-routes-503',
+  'selfcheck-audit-b17-session-map-cleanup',
+  'selfcheck-audit-b18-heartbeat-status',
+  'selfcheck-audit-b19-user-archive-turn',
+  'selfcheck-audit-c35-icacls-partial-apply',
+  'selfcheck-audit-a03-migration-transaction',
+  // ★ 2026-12-28 批 6：P2 剩余 C 系列 10 项（C01/C02/C03/C05/C06/C07/C09/C11/C12/C20）——
+  //   C01 非流水页截断提示与计数（20/0，M1–M6 全红）；
+  //   C02 删除后页码回收与分页控件条件（38/0，M1–M5 全红）；
+  //   C03 scope/logScope 选项失效校验（44/0，M1–M4 全红）；
+  //   C05 /state 读取三态（27/0，M1–M6 全红）；
+  //   C06 收尾语按 UTF-8 字节限额（52/0，M1–M8 全红）；
+  //   C07 根目录占位符由 dirName 派生（19/0，M1–M4 全红）；
+  //   C09 二次确认态随预览/武装失效重置（114/0，M1–M4 全红）；
+  //   C11 操作提示不被 load() 清掉（52/0，M1–M5 全红）；
+  //   C12 卸载移除 DOMContentLoaded 监听（30/0，M1–M6 全红）；
+  //   C20 码点预算截断与 summary 兜底对齐 SQLite（86/0，M1–M6 全红）。
+  'selfcheck-audit-c01-truncation-hint',
+  'selfcheck-audit-c02-page-clamp',
+  'selfcheck-audit-c03-scope-selection',
+  'selfcheck-audit-c05-loadinfo-error',
+  'selfcheck-audit-c06-heartbeat-bytes',
+  'selfcheck-audit-c07-dirname-placeholder',
+  'selfcheck-audit-c09-confirm-reset',
+  'selfcheck-audit-c11-action-message',
+  'selfcheck-audit-c12-domcontentloaded-cleanup',
+  'selfcheck-audit-c20-codepoint-budget',
+  // 2026-12-28 补：B04 回归补漏——增强页 GET 读配置也需带 x-dsh-memory-intent
+  //   （8/0，M1–M4 全红：去头 / 错值 / 错名 / 同类 GET 漏头）。
+  'selfcheck-audit-b04-enhancements-get-intent',
   // ★ 2026-12-15 批 5：脚本索引生成物新鲜度检查。生成 docs/TESTING-INDEX.md；
   //   SCRIPTS 或脚本首行注释变了却没 `--write`，这里就会红（生成物只能由生成器产出）。
   'scripts-list',

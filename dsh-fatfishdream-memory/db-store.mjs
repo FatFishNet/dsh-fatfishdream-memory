@@ -127,6 +127,47 @@ const DEFAULT_BUDGET = { factsBytes: 8000, policyBytes: 8000, projectBytes: 4096
 const byteLen = (s) => Buffer.byteLength(String(s ?? ''), 'utf8')
 
 /**
+ * 按 UTF-8 字节截断，**按码点**（完整 Unicode 字符）累加，绝不切开代理对/多字节序列。
+ *
+ * 与 index.js 的 `truncateBytes` 同思路（`for...of` 按码点遍历），
+ * 区别是这里只返回文本本身，供 `joinWithBudget` 的预算分配复用。
+ */
+function truncateUtf8Bytes(text, maxBytes) {
+  const s = String(text ?? '')
+  const limit = Math.max(0, Math.floor(Number(maxBytes) || 0))
+  if (byteLen(s) <= limit) return s
+  let used = 0
+  let cut = 0
+  for (const char of s) {
+    const size = byteLen(char)
+    if (used + size > limit) break
+    used += size
+    cut += char.length
+  }
+  return s.slice(0, cut)
+}
+
+/**
+ * 按码点取前 `maxChars` 个字符（对齐 SQLite `substr(text, 1, 40)` 的口径）。
+ *
+ * SQLite 的 `substr` 按 Unicode 码点计数；JS 的 `slice` 按 UTF-16 码元计数，
+ * 含 emoji 时 `slice(0, 40)` 会把代理对从中间切开。
+ */
+function sliceCodePoints(text, maxChars) {
+  const s = String(text ?? '')
+  const limit = Math.max(0, Math.floor(Number(maxChars) || 0))
+  if (limit === 0) return ''
+  let out = ''
+  let n = 0
+  for (const char of s) {
+    if (n >= limit) break
+    out += char
+    n++
+  }
+  return out
+}
+
+/**
  * 写入时间统一用**本地时间**（不带 Z），格式 `YYYY-MM-DDTHH:mm:ss.sss`。
  *
  * 为什么不用 `toISOString()`（2026-11-14 统一）：
@@ -224,7 +265,9 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
 
   const open = () => {
     if (db && !closed) return db
-    db = openMemoryDb(DatabaseSync, dbPath)
+    // 第三参把 openMemoryDb 的降级/失败诊断接到 createDbStore 的 log
+    // （index.js 把它接到 diag，落进 logs/YYYY-MM-DD.log），见 B12 / C18。
+    db = openMemoryDb(DatabaseSync, dbPath, log)
     closed = false
     return db
   }
@@ -293,12 +336,20 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
    */
   function joinWithBudget(lines, maxBytes) {
     if (lines.length === 0) return { text: '', truncated: false, count: 0 }
+    const limit = Math.max(0, Math.floor(Number(maxBytes) || 0))
     const full = lines.join('\n')
-    if (byteLen(full) <= maxBytes) {
+    if (byteLen(full) <= limit) {
       return { text: full, truncated: false, count: lines.length }
     }
-    const headBudget = Math.floor(maxBytes * 0.4)
-    const tailBudget = maxBytes - headBudget
+
+    // C20（2026-12-28）：省略标记的字节必须先**预留**（旧实现完全没把标记算进预算）。
+    // 预留按最多可能省略的条数（lines.length）估算：实际 omitted 不会超过它，
+    // 所以实际标记字节 <= 预留字节。
+    const markerFor = (n) => `…（省略 ${n} 条）…`
+    const markerReserve = byteLen(markerFor(lines.length))
+    const bodyBudget = Math.max(0, limit - markerReserve)
+    const headBudget = Math.floor(bodyBudget * 0.4)
+    const tailBudget = bodyBudget - headBudget
     const head = []
     let used = 0
     let i = 0
@@ -322,7 +373,7 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     // ① 正常情况：头尾都收到了一些
     if (head.length > 0 || tail.length > 0) {
       return {
-        text: [...head, `…（省略 ${omitted} 条）…`, ...tail].join('\n'),
+        text: [...head, markerFor(omitted), ...tail].join('\n'),
         truncated: true,
         count: lines.length,
       }
@@ -330,18 +381,32 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
 
     // ② 全军覆没：说明每条都超过预算。取最长的一条，硬截到 tailBudget。
     //    「最长」而不是「第一条」：最长的那条通常信息量最大（例如红线规则）。
+    // C20（2026-12-28）：所有截断改按码点走（truncateUtf8Bytes），不切开代理对；
+    // marker、换行、尾部省略号的字节全部计入预算；连 marker 都放不下时只保留正文，
+    // 保证任何 maxBytes（含 0/1）都不超预算、不崩、不死循环。
     let longest = lines[0]
     for (const l of lines) {
       if (byteLen(l) > byteLen(longest)) longest = l
     }
-    let cut = longest
-    // 按完整字符回退，不切断多字节
-    while (byteLen(cut) > Math.max(0, tailBudget - 20) && cut.length > 0) {
-      cut = cut.slice(0, Math.max(0, cut.length - Math.max(1, Math.ceil(cut.length / 10))))
+    const fallbackMarker = `…（超预算，已截断，共 ${lines.length} 条）…\n`
+    const marker = byteLen(fallbackMarker) <= limit ? fallbackMarker : ''
+    const room = limit - byteLen(marker)
+    let cut = truncateUtf8Bytes(longest, room)
+    let suffix = ''
+    if (cut.length < longest.length) {
+      // 尾部省略号也要占预算：能放下「内容 + 省略号」才加，否则保留已截断的正文。
+      if (byteLen(cut) + byteLen('…') <= room) {
+        suffix = '…'
+      } else {
+        const withEllipsis = truncateUtf8Bytes(longest, Math.max(0, room - byteLen('…')))
+        if (withEllipsis !== '') {
+          cut = withEllipsis
+          suffix = '…'
+        }
+      }
     }
-    const marker = omitted > 0 ? `…（超预算，已截断，共 ${lines.length} 条）…\n` : ''
     return {
-      text: marker + cut + (cut.length < longest.length ? '…' : ''),
+      text: marker + cut + suffix,
       truncated: true,
       // ⚠️ emptied 让上层能把文案改准：这不是「按头尾保留」，是「截断了一条」
       emptied: true,
@@ -359,7 +424,7 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
 
   // ================================================================ 读取
 
-  /** 全局段：画像 + 全局规则（对应旧 facts 段） */
+  /** 全局段：画像 + 全局规则（对应旧 facts 段）；D01 A 全局规则统一 pref，由 createEntry / upgradeToGlobal 强制 */
   function factsTextSync(maxBytes) {
     const b = maxBytes ?? budget.factsBytes
     const d = open()
@@ -490,29 +555,33 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
   function insertInto(table, row) {
     return withFtsTransaction((d) => {
       const ts = row.ts ?? nowIso()
+      // A03（2026-12-28）：`row.id` 仅由迁移 journal 重放传入（幂等键 = 旧库行 id）。
+      // SQLite 的 INTEGER PRIMARY KEY 遇 NULL 自动分配，所以有无 id 用同一条 SQL。
+      // 不传时行为与旧版完全一致（自增/取 max+1）。
+      const explicitId = Number.isInteger(row.id) && row.id > 0 ? row.id : null
       let id
       if (table === 'profile') {
         const r = d
-          .prepare(`INSERT INTO profile(ts,topic,text,status,writer,updated) VALUES(?,?,?,?,?,?)`)
-          .run(ts, row.topic ?? null, row.text, row.status ?? 'active', row.writer ?? 'model', nowIso())
+          .prepare(`INSERT INTO profile(id,ts,topic,text,status,writer,updated) VALUES(?,?,?,?,?,?,?)`)
+          .run(explicitId, ts, row.topic ?? null, row.text, row.status ?? 'active', row.writer ?? 'model', nowIso())
         id = Number(r.lastInsertRowid)
       } else if (table === 'rules') {
         const r = d
-          .prepare(`INSERT INTO rules(scope,kind,ts,topic,text,status,writer,updated) VALUES(?,?,?,?,?,?,?,?)`)
-          .run(row.scope ?? GLOBAL, row.kind ?? 'pref', ts, row.topic ?? null, row.text,
+          .prepare(`INSERT INTO rules(id,scope,kind,ts,topic,text,status,writer,updated) VALUES(?,?,?,?,?,?,?,?,?)`)
+          .run(explicitId, row.scope ?? GLOBAL, row.kind ?? 'pref', ts, row.topic ?? null, row.text,
                row.status ?? 'active', row.writer ?? 'model', nowIso())
         id = Number(r.lastInsertRowid)
       } else if (table === 'emotion') {
         const r = d
-          .prepare(`INSERT INTO emotion(ts,cls,quote,evidence,confidence,score,text,status,writer) VALUES(?,?,?,?,?,?,?,?,?)`)
-          .run(ts, row.cls ?? null, row.quote ?? row.text, row.evidence ?? null,
+          .prepare(`INSERT INTO emotion(id,ts,cls,quote,evidence,confidence,score,text,status,writer) VALUES(?,?,?,?,?,?,?,?,?,?)`)
+          .run(explicitId, ts, row.cls ?? null, row.quote ?? row.text, row.evidence ?? null,
                row.confidence ?? null, row.score ?? null, row.text,
                row.status ?? 'active', row.writer ?? 'plugin')
         id = Number(r.lastInsertRowid)
       } else if (table === 'logs') {
         const r = d
-          .prepare(`INSERT INTO logs(scope,ts,topic,summary,keywords,text,status,writer) VALUES(?,?,?,?,?,?,?,?)`)
-          .run(row.scope ?? GLOBAL, ts, row.topic ?? null, row.summary ?? null,
+          .prepare(`INSERT INTO logs(id,scope,ts,topic,summary,keywords,text,status,writer) VALUES(?,?,?,?,?,?,?,?,?)`)
+          .run(explicitId, row.scope ?? GLOBAL, ts, row.topic ?? null, row.summary ?? null,
                row.keywords ?? null, row.text, row.status ?? 'active', row.writer ?? 'model')
         id = Number(r.lastInsertRowid)
       } else {
@@ -539,7 +608,9 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     const body = String(content ?? '').trim()
     if (!body) throw new Error('内容为空')
     const scope = projectName || GLOBAL
+    // A03：`o.id` 仅由迁移 journal 重放传入（幂等键，见 insertInto 注释）。
     const id = insertInto('logs', {
+      id: o.id,
       scope,
       text: body,
       topic: o.topic ?? null,
@@ -549,12 +620,32 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     return { id, project: scope, bytes: byteLen(body), summary: o.summary ?? null }
   }
 
+  /**
+   * 查重只认「当前有效」的行（B13）。
+   *
+   * 软删（status='deleted'）或撤回（review='retracted'）后，同内容应该能新建，
+   * 而不是被旧行挡住、返回旧 id。条件按各表实际列拼：status='active'，
+   * 若有 review 列再要求 review IS NOT 'retracted'
+   * （SQLite 的 `IS NOT` 把 NULL 视为不等于 'retracted'，未复核的行照常判重）。
+   * 不假设所有表都有 review —— `logs` 就没有这两列。
+   */
+  function activeDupFilter(d, table) {
+    assertTable(table)
+    const cols = new Set(d.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name))
+    const parts = []
+    if (cols.has('status')) parts.push("status='active'")
+    if (cols.has('review')) parts.push("review IS NOT 'retracted'")
+    return parts.length ? ` AND ${parts.join(' AND ')}` : ''
+  }
+
   /** 追加全局偏好（进 rules，scope=__global__） */
   function appendFact(content) {
     const body = String(content ?? '').trim()
     if (!body) throw new Error('内容为空')
     const d = open()
-    const dup = d.prepare(`SELECT id FROM rules WHERE scope=? AND text=? LIMIT 1`).get(GLOBAL, body)
+    const dup = d
+      .prepare(`SELECT id FROM rules WHERE scope=? AND text=?${activeDupFilter(d, 'rules')} LIMIT 1`)
+      .get(GLOBAL, body)
     const usageOf = () => usage(factsTextSync(), budget.factsBytes)
     if (dup) return { written: false, reason: 'duplicate', added: 0, usage: usageOf() }
     insertInto('rules', { scope: GLOBAL, kind: 'pref', text: body })
@@ -567,7 +658,9 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     if (!body) throw new Error('内容为空')
     if (!projectName) throw new Error('无法确定项目')
     const d = open()
-    const dup = d.prepare(`SELECT id FROM rules WHERE scope=? AND text=? LIMIT 1`).get(projectName, body)
+    const dup = d
+      .prepare(`SELECT id FROM rules WHERE scope=? AND text=?${activeDupFilter(d, 'rules')} LIMIT 1`)
+      .get(projectName, body)
     const usageOf = () => usage(projectTextSync(projectName), budget.projectBytes)
     if (dup) {
       return { written: false, reason: 'duplicate', project: projectName, added: 0, usage: usageOf() }
@@ -583,13 +676,15 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     const detail = [evidence, confidence, score != null ? String(score) : null].filter(Boolean).join('·')
     const body = `用户表达${kind}（${detail}）：${quote}`
     const d = open()
-    const dup = d.prepare(`SELECT id FROM emotion WHERE text=? LIMIT 1`).get(body)
-    if (dup) return { written: false, reason: 'duplicate' }
-    insertInto('emotion', {
+    const dup = d
+      .prepare(`SELECT id FROM emotion WHERE text=?${activeDupFilter(d, 'emotion')} LIMIT 1`)
+      .get(body)
+    if (dup) return { written: false, reason: 'duplicate', id: dup.id }
+    const id = insertInto('emotion', {
       cls: kind, quote, evidence: evidence ?? null, confidence,
       score: score ?? null, text: body,
     })
-    return { written: true }
+    return { written: true, id }
   }
 
   /** 新增一条（GUI 用）：按传入的 kind 决定进哪张表 */
@@ -608,7 +703,9 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     }
     if (target === 'profile') {
       const d = open()
-      const dup = d.prepare(`SELECT id FROM profile WHERE text=? LIMIT 1`).get(body)
+      const dup = d
+        .prepare(`SELECT id FROM profile WHERE text=?${activeDupFilter(d, 'profile')} LIMIT 1`)
+        .get(body)
       if (dup) return { ok: true, id: dup.id, duplicate: true, table: 'profile', persona }
       const id = insertInto('profile', { text: body, topic: kind === 'profile' ? null : kind })
       return { ok: true, id, duplicate: false, table: 'profile', persona }
@@ -616,11 +713,13 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     if (target === 'rules') {
       const s = String(scope ?? '').trim()
       if (!s) throw new Error('需要 scope')
-      const d = open()
-      const dup = d.prepare(`SELECT id FROM rules WHERE scope=? AND text=? LIMIT 1`).get(s, body)
-      if (dup) return { ok: true, id: dup.id, duplicate: true, table: 'rules', persona }
-      const id = insertInto('rules', { scope: s, kind, text: body })
-      return { ok: true, id, duplicate: false, table: 'rules', persona }
+      const finalKind = s === GLOBAL ? 'pref' : kind; const d = open() // A11 / D01 A：全局统一 pref（服务端权威，项目规则不变）
+      const dup = d
+        .prepare(`SELECT id,kind FROM rules WHERE scope=? AND text=?${activeDupFilter(d, 'rules')} LIMIT 1`)
+        .get(s, body)
+      if (dup) return { ok: true, id: dup.id, duplicate: true, table: 'rules', persona, kind: dup.kind }
+      const id = insertInto('rules', { scope: s, kind: finalKind, text: body })
+      return { ok: true, id, duplicate: false, table: 'rules', persona, kind: finalKind }
     }
     throw new Error(`不支持直接创建 ${target} 类条目`)
   }
@@ -659,10 +758,17 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     // 用户/模型**手写过**的 summary 不属于兜底，保持不动。
     let nextSummary = row.summary ?? null
     if (cols.has('summary')) {
+      // C20（2026-12-28）：旧摘要兜底有两种口径，都要认，否则改正文后旧兜底摘要
+      // 永远不会刷新：
+      //   · SQLite `substr(text,1,40)`（按码点；v3 迁移写入的旧行）
+      //   · 旧 JS `slice(0,40)`（按 UTF-16 码元）
+      // 新兜底统一按码点取前 40 个字符，与 `substr` 同口径，emoji 不会被切开。
+      const oldText = String(row.text ?? '')
       const wasFallback = nextSummary === null || nextSummary === ''
-        || nextSummary === String(row.text ?? '').slice(0, 40)
+        || nextSummary === sliceCodePoints(oldText, 40)
+        || nextSummary === oldText.slice(0, 40)
       if (wasFallback) {
-        nextSummary = String(text).slice(0, 40)
+        nextSummary = sliceCodePoints(text, 40)
         sets.push('summary=?')
         params.push(nextSummary)
       }
@@ -787,6 +893,9 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     return { ok: true, table, deleted, byStatus }
   }
 
+  /** 允许物理删除的表（B13：显式白名单，明确拒绝 archive 原文层） */
+  const HARD_DELETE_TABLES = new Set(['profile', 'rules', 'emotion', 'logs'])
+
   /**
    * **物理删除单条**（2026-12-04 新增）。
    *
@@ -816,10 +925,13 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
    * @returns {{ok: true, table: string, id: number, existed: boolean, status: string|null}}
    */
   function hardDeleteOne(table, id) {
-    // 白名单：只允许**有 status 列且在 FTS_TABLE 里**的那几张。
-    // `archive` 结构不同（没有 status、按 role/turn/step 存），不在其中。
-    if (!Object.hasOwn(FTS_TABLE, table)) {
-      throw new Error(`不支持物理删除的表：${table}（仅 ${Object.keys(FTS_TABLE).join(' / ')}）`)
+    // 白名单：只允许四张业务表（都有 status 列、都有对应 FTS）。
+    // `archive` 结构不同（没有 status、按 role/turn/step 存），FTS_TABLE 里有它
+    // 也**绝不允许**从这里物理删除。
+    if (!HARD_DELETE_TABLES.has(table)) {
+      throw new Error(
+        `不支持物理删除的表：${String(table)}（仅 ${[...HARD_DELETE_TABLES].join(' / ')}；archive 原文层禁止物理删除）`,
+      )
     }
     const d = open()
     // ③ 的前置：整行取出来 —— ② 需要它做 FTS 反查
@@ -1134,11 +1246,119 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     return { ok: true, id, from: row.topic ?? null, to: next }
   }
 
+  /**
+   * 批量改 topic（B03）：先全量校验，再同一事务写入。
+   *
+   * 原实现由路由逐条调用 setTopic：第 1 条写成功、第 2 条抛错（不存在 /
+   * 表不支持 topic）时，整批报 400 但第 1 条已经生效 —— 部分写入。
+   * 现在存在性预检 + 写入都在一个 withFtsTransaction 里，任何一条失败整体回滚。
+   * 路由层负责 topic 字段的显式存在性 / 字符串 / 白名单校验。
+   */
+  function setTopics(items) {
+    if (!Array.isArray(items)) throw new Error('items 必须是数组')
+    if (items.length === 0) return []
+    const applyAll = (d) => {
+      // 先全量检查表名与行存在性，避免写了一半才发现后面有条不存在
+      for (const it of items) {
+        if (!it || typeof it !== 'object') throw new Error('items 中每项都必须是对象')
+        assertTable(it.table)
+        const exists = d.prepare(`SELECT id FROM ${it.table} WHERE id=?`).get(it.id)
+        if (!exists) {
+          const error = new Error(`条目不存在（${it.table}#${it.id}，setTopics 未更新任何行）`)
+          error.code = 'NOT_FOUND'
+          error.updated = false
+          throw error
+        }
+      }
+      return items.map((it) => ({ ...setTopic(it.table, it.id, it.topic), table: it.table }))
+    }
+    return withFtsTransaction(applyAll)
+  }
+
+  /**
+   * 撤回 / 复议（B13）。
+   *
+   * 按各表实际列能力校验：`logs` 没有 review / review_note 列，
+   * 直接 UPDATE 会抛 `no such column: review`，调用方看不出是列能力问题；
+   * 这里先按 PRAGMA table_info 检查，明确报错拒绝。
+   * 更新前先确认行存在，不存在就抛「条目不存在」，不静默返回 ok:true。
+   */
   function setReview(table, id, review, note = null) {
     assertTable(table) // 原来这里完全没有校验，子代理实测可改写全表
     const d = open()
-    d.prepare(`UPDATE ${table} SET review=?, review_note=? WHERE id=?`).run(review, note, id)
+    const cols = new Set(d.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name))
+    if (!cols.has('review') || !cols.has('review_note')) {
+      const error = new Error(`表 ${table} 不支持 setReview（缺少 review / review_note 列）`)
+      error.code = 'UNSUPPORTED_TABLE'
+      error.updated = false
+      throw error
+    }
+    const row = d.prepare(`SELECT id FROM ${table} WHERE id=?`).get(id)
+    if (!row) {
+      const error = new Error('条目不存在（setReview 未更新任何行）')
+      error.code = 'NOT_FOUND'
+      error.updated = false
+      throw error
+    }
+    d.prepare(`UPDATE ${table} SET review=?, review_note=? WHERE id=?`).run(review, note ?? null, id)
     return { ok: true, id }
+  }
+
+  /**
+   * 一次更新正文与（可选）review（B03）：两步写在同一事务里。
+   *
+   * 原路由先 updateText 再 setReview：后者失败（例如 logs 没有 review 列）
+   * 时正文已经写进去，路由却报整体 400 —— 部分生效。现在整体回滚。
+   * 路由层负责「至少有一个有效字段」的 400 与字段类型校验；本函数只负责
+   * 存在性 / 事务保护（不存在抛 code=NOT_FOUND，路由映射 404）。
+   */
+  function updateEntry(table, id, fields = {}) {
+    assertTable(table)
+    const hasText = typeof fields.text === 'string' && fields.text.trim() !== ''
+    const hasReview = Object.hasOwn(fields, 'review')
+    const writeBoth = (d) => {
+      const row = d.prepare(`SELECT id FROM ${table} WHERE id=?`).get(id)
+      if (!row) {
+        const error = new Error('条目不存在（updateEntry 未更新任何行）')
+        error.code = 'NOT_FOUND'
+        error.updated = false
+        throw error
+      }
+      if (hasText) updateText(table, id, fields.text.trim())
+      if (hasReview) setReview(table, id, fields.review ?? null, fields.reviewNote ?? null)
+      return { ok: true, id, textUpdated: hasText, reviewUpdated: hasReview }
+    }
+    return withFtsTransaction(writeBoth)
+  }
+
+  /**
+   * 原子恢复（A01）：同一条 UPDATE 把状态置回 active 并清 review / review_note。
+   *
+   * 原来 `/memory review restore` 只调 `setReview(table, id, null)`，
+   * 若该行同时是 `status='deleted'`（例如 review delete 或软删），
+   * 清完 review 仍然是 deleted —— 用户以为恢复了，实际条目还躺着。
+   * 单条 UPDATE 在 SQLite 里是原子的，不会留下「清了 review、状态没回 active」
+   * 的半状态；`logs` 没有 review / review_note 列，显式按列能力拒绝。
+   */
+  function restoreEntry(table, id) {
+    assertTable(table)
+    const d = open()
+    const cols = new Set(d.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name))
+    if (!cols.has('status') || !cols.has('review') || !cols.has('review_note')) {
+      const error = new Error(`表 ${table} 不支持 restoreEntry（缺少 status / review / review_note 列）`)
+      error.code = 'UNSUPPORTED_TABLE'
+      error.updated = false
+      throw error
+    }
+    const row = d.prepare(`SELECT id, status, review FROM ${table} WHERE id=?`).get(id)
+    if (!row) {
+      const error = new Error('条目不存在（restoreEntry 未更新任何行）')
+      error.code = 'NOT_FOUND'
+      error.updated = false
+      throw error
+    }
+    d.prepare(`UPDATE ${table} SET status='active', review=NULL, review_note=NULL WHERE id=?`).run(id)
+    return { ok: true, id, from: row.status, fromReview: row.review }
   }
 
   // ============================================================
@@ -1411,11 +1631,11 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
   /** 项目规则升级为全局（单向，不提供降级） */
   function upgradeToGlobal(id) {
     const d = open()
-    const row = d.prepare(`SELECT scope FROM rules WHERE id=?`).get(id)
+    const row = d.prepare(`SELECT scope, kind FROM rules WHERE id=?`).get(id) // A11 / D01 A：全局统一 pref
     if (!row) throw new Error('规则不存在')
-    if (row.scope === GLOBAL) return { ok: true, changed: false }
-    d.prepare(`UPDATE rules SET scope=? WHERE id=?`).run(GLOBAL, id)
-    return { ok: true, changed: true, from: row.scope }
+    if (row.scope === GLOBAL && row.kind === 'pref') return { ok: true, changed: false } // 幂等：保持原语义
+    d.prepare(`UPDATE rules SET scope=?, kind='pref' WHERE id=?`).run(GLOBAL, id)
+    return { ok: true, changed: true, from: row.scope, kind: 'pref' } // 顺手归一全局非 pref 历史坏行
   }
 
   /** 按正则软删全局规则（对应旧 mem-fix） */
@@ -2044,7 +2264,7 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
    * 这里**不做任何内容判断** —— 空文本之外一律写入。
    * 返回 written=false 只表示空内容，不是「不值得记」。
    */
-  function appendArchive({ scope, role, text, sessionId = null, turn = null, step = null } = {}) {
+  function appendArchive({ id: explicitId, scope, role, text, sessionId = null, turn = null, step = null } = {}) {
     const body = String(text ?? '')
     if (body.trim() === '') return { written: false, reason: 'empty' }
     if (role !== 'user' && role !== 'assistant') {
@@ -2066,8 +2286,18 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     // 修法照 `insertInto`：整段包进 withFtsTransaction，失败一起回滚。
     return withFtsTransaction((d) => {
       const r = d
-        .prepare(`INSERT INTO archive(ts,scope,role,text,session_id,turn,step) VALUES(?,?,?,?,?,?,?)`)
-        .run(nowIso(), scope || GLOBAL, role, body, sessionId ?? null, turn ?? null, step ?? null)
+        .prepare(`INSERT INTO archive(id,ts,scope,role,text,session_id,turn,step) VALUES(?,?,?,?,?,?,?,?)`)
+        .run(
+          // A03：重放时传入旧库行 id 作幂等键；平时为 null 走自动分配。
+          Number.isInteger(explicitId) && explicitId > 0 ? explicitId : null,
+          nowIso(),
+          scope || GLOBAL,
+          role,
+          body,
+          sessionId ?? null,
+          turn ?? null,
+          step ?? null,
+        )
       const id = Number(r.lastInsertRowid)
       syncFts(d, 'archive', id, { text: body })
       return { id, written: true, role }
@@ -2108,7 +2338,8 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     // 写入
     appendLog, appendFact, appendProjectNote, recordEmotion, createEntry, appendArchive,
     // 维护
-    setReview, softDelete, setStatus, updateText, upgradeToGlobal, removeGlobalByRegex, setTopic,
+    setReview, restoreEntry, softDelete, setStatus, updateText, upgradeToGlobal, removeGlobalByRegex, setTopic,
+    setTopics, updateEntry,
     // 物理删除单条（2026-12-04）：画像 / 规则 / 情绪 的「删除」走它，不是软删
     hardDeleteOne,
     // 工作区清理（2026-12-12）：物理删除某 scope 在三表的全部行（含备份 + VACUUM）

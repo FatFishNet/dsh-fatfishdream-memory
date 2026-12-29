@@ -405,7 +405,8 @@ function ftsValues(table, row) {
  * 旧脚本若仍传字符串，按「只有 text」处理。
  *
  * contentless 表（content=''）不能 DELETE，必须用 'delete' 命令并带原值。
- * 更新时先按旧值 delete 再插新值。
+ * 更新时先按旧值 delete 再插新值；但若该 rowid 本就没索引（历史脏行），
+ * 跳过 delete 直接插新值自愈（见函数体注释）。
  */
 export function syncFts(db, table, id, row, oldRow = null) {
   const fts = FTS_TABLE[table]
@@ -416,9 +417,16 @@ export function syncFts(db, table, id, row, oldRow = null) {
   const ph = new Array(cols.length + 1).fill('?').join(',')
   const asRow = (v) => (v !== null && typeof v === 'object' ? v : { text: v })
   if (oldRow !== null && oldRow !== undefined) {
-    db.prepare(
-      `INSERT INTO ${fts}(${fts}, rowid, ${cols.join(',')}) VALUES('delete', ${ph})`,
-    ).run(id, ...ftsValues(table, asRow(oldRow)))
+    // 历史脏行（主表有、FTS 无该 rowid）没有索引项可删；裸发 contentless
+    // 'delete' 会抛 database disk image is malformed（FTS 表为空时必现，
+    // 非空时静默 no-op）。先确认 rowid 在不在，不在就跳过 delete，
+    // 直接插新值自愈（正常行仍是 delete-insert）。
+    const exists = db.prepare(`SELECT rowid FROM ${fts} WHERE rowid=?`).get(id) !== undefined
+    if (exists) {
+      db.prepare(
+        `INSERT INTO ${fts}(${fts}, rowid, ${cols.join(',')}) VALUES('delete', ${ph})`,
+      ).run(id, ...ftsValues(table, asRow(oldRow)))
+    }
   }
   db.prepare(
     `INSERT INTO ${fts}(rowid, ${cols.join(',')}) VALUES (${ph})`,
@@ -481,84 +489,122 @@ export function removeFts(db, table, id, row) {
 /**
  * 打开数据库并升到最新 schema。
  * 版本比代码新时抛错 —— 让用户升级插件，而不是用旧代码操作新库。
+ *
+ * ## 统一错误路径：开库后的每一步失败都要 close（B12，2026-12-27）
+ *
+ * `new DatabaseSync()` 之后的所有步骤（WAL 切换、其余 PRAGMA、版本查询、
+ * 迁移的 BEGIN）都包在同一个 try 里：任一步抛错都先 `db.close()` 再重抛。
+ * 以前只有「版本过新」和「m.up() 抛错」两条分支记得 close，PRAGMA / BEGIN
+ * 失败会让打开的句柄随异常泄漏 —— Windows 上锁住 memory.db / -wal / -shm，
+ * 导致记忆目录无法移动、删除或备份（2026-11-17 迁移分支踩过同一个坑）。
+ *
+ * @param {typeof import('node:sqlite').DatabaseSync} DatabaseSync
+ * @param {string} dbPath
+ * @param {(level: string, detail: object) => void} [onWarn]
+ *   可选诊断回调：db-store.mjs 传入 createDbStore 的 log，由 index.js 接到 diag。
+ *   不传时退到 console.warn，保证直接调用者也不会静默。
  */
-export function openMemoryDb(DatabaseSync, dbPath) {
-  const db = new DatabaseSync(dbPath)
-  db.exec('PRAGMA journal_mode = WAL;')
-  // NORMAL：进程崩溃不丢数据（WAL 重放），只有断电可能丢最近几秒
-  db.exec('PRAGMA synchronous = NORMAL;')
-  db.exec('PRAGMA busy_timeout = 5000;')
-  // WAL 文件只增不减：autocheckpoint 是 PASSIVE 模式，把页写回主库但**不缩文件**。
-  // 而本插件从不在退出时 close（只有 rebindDbStore 会），所以 SQLite 那条
-  // 「最后一个连接关闭时 checkpoint 并删 WAL」永远不执行 —— 文件会永久停在
-  // 历史峰值。2026-12-11 实测真实库：37,957,592 字节里只有 686 帧有效
-  // （2.68 MB），其余 8,527 帧是上一代废弃帧（33.50 MB），纯占磁盘。
-  //
-  // journal_size_limit 让 SQLite 在**后续 checkpoint 完成后**把文件截到上限内。
-  // ⚠️ 两个实测细节（别被表面现象误导）：
-  //   ① 它是**延迟回收**，不是提交即缩：大事务提交那一刻仍是峰值，
-  //      要等下一次 autocheckpoint 才截回来。
-  //   ② 小事务下 WAL 本来就被 autocheckpoint 稳定在 1000 页，设不设都一样；
-  //      它的价值在于**大事务把峰值顶高之后**还能收回去。
-  // 4 MB ≈ 默认 autocheckpoint 阈值（1000 页 × 4 KB），设成同量级即可。
-  // 回归：_dbpreview/selfcheck-wal-size-limit.mjs（含反向验证）。
-  db.exec('PRAGMA journal_size_limit = 4194304;')
+export function openMemoryDb(DatabaseSync, dbPath, onWarn = null) {
+  const warn = (stage, detail) => {
+    if (typeof onWarn === 'function') onWarn(stage, detail)
+    else console.warn?.(`[db-schema] ${stage}`, detail)
+  }
 
-  const current = db.prepare('PRAGMA user_version').get().user_version ?? 0
-  if (current > SCHEMA_VERSION) {
-    db.close()
-    throw new Error(
-      `记忆库版本（${current}）比插件支持的（${SCHEMA_VERSION}）新，请升级插件`,
-    )
-  }
-  // 迁移里若有 DROP TABLE，删掉的是**页**不是文件 —— 不 VACUUM 的话体积一分不省，
-  // 只是变成可复用的空页（`dbstat` 里能看出来，`db.size` 看不出来）。
-  // 2026-11-14 v5 删 entries 时实测：1312 KB → 1348 KB（反而涨了），
-  // 加上这一步后才真正回落。只在**确实删过表**时跑，别让每次启动都付 VACUUM 的代价。
-  let dropped = false
-  for (const m of MIGRATIONS) {
-    if (m.version <= current) continue
-    db.exec('BEGIN')
-    try {
-      m.up(db)
-      if (m.drops === true) dropped = true
-      db.exec(`PRAGMA user_version = ${m.version}`)
-      db.exec('COMMIT')
-    } catch (e) {
-      // ⚠️ 2026-11-17 修（TODO 待办 A）：**必须先把连接关掉再抛**。
-      //
-      // 原来这里只 ROLLBACK 不 close，`db` 随异常一起被丢掉 ——
-      // 调用方（index.js 的 initDbStore）拿到错误就结束了，那个打开的
-      // SQLite 连接还挂在进程里，**没有任何路径能再关闭它**。
-      //
-      // 后果在 Windows 上尤其明确：泄漏的 DatabaseSync 持有
-      // memory.db / -wal / -shm，导致记忆目录**无法移动、无法删除、
-      // 无法 VACUUM INTO 备份** —— 而「备份」正是修好库的前提，
-      // 于是用户自己走不出这个循环。
-      //
-      // 同文件 L390-391 那条「版本过新」的分支本来就记得 close，
-      // 这里照抄它的顺序即可。
-      try {
-        db.exec('ROLLBACK')
-      } catch {
-        // 回滚失败就保持原样：不要用一个 ROLLBACK 的错误顶掉真正的迁移错误。
-        // 与 db-store.mjs 的 withFtsTransaction 同款处理。
-      }
-      // close 本身也可能失败（库被占用等），但**绝不能再掩盖原始错误**。
-      try {
-        db.close()
-      } catch {
-        /* 关不掉只能放弃：原始错误更重要，别再堆一层 */
-      }
-      throw new Error(`schema 迁移到 v${m.version} 失败：${e.message}`)
+  const db = new DatabaseSync(dbPath)
+  try {
+    // 用 prepare().get() 读回实际模式，不能 exec 完就当作 WAL 已生效：
+    // 只读库、被别的连接占用、或不支持 WAL 的文件系统可能不抛错，
+    // 而是返回当前模式（delete / truncate / persist）—— 以前这被静默当成成功。
+    const journalMode = db.prepare('PRAGMA journal_mode = WAL').get()?.journal_mode
+    if (String(journalMode ?? '').toLowerCase() !== 'wal') {
+      // 明确警告但不抛错：index.js 的 initDbStore 把任何 openMemoryDb 异常
+      // 都当作「记忆库不可用」（dbStore=undefined，整库停摆，硬约束 15）；
+      // 降级到 rollback journal 仍可读可写，代价是并发写更容易 BUSY，
+      // 所以必须留 diag 让运维看得见，而不是静默当作 WAL。
+      warn('journal-mode-NOT-WAL', { dbPath, journalMode: journalMode ?? null })
     }
-  }
-  if (dropped) {
+    // NORMAL：进程崩溃不丢数据（WAL 重放），只有断电可能丢最近几秒
+    db.exec('PRAGMA synchronous = NORMAL;')
+    db.exec('PRAGMA busy_timeout = 5000;')
+    // WAL 文件只增不减：autocheckpoint 是 PASSIVE 模式，把页写回主库但**不缩文件**。
+    // 而本插件从不在退出时 close（只有 rebindDbStore 会），所以 SQLite 那条
+    // 「最后一个连接关闭时 checkpoint 并删 WAL」永远不执行 —— 文件会永久停在
+    // 历史峰值。2026-12-11 实测真实库：37,957,592 字节里只有 686 帧有效
+    // （2.68 MB），其余 8,527 帧是上一代废弃帧（33.50 MB），纯占磁盘。
+    //
+    // journal_size_limit 让 SQLite 在**后续 checkpoint 完成后**把文件截到上限内。
+    // ⚠️ 两个实测细节（别被表面现象误导）：
+    //   ① 它是**延迟回收**，不是提交即缩：大事务提交那一刻仍是峰值，
+    //      要等下一次 autocheckpoint 才截回来。
+    //   ② 小事务下 WAL 本来就被 autocheckpoint 稳定在 1000 页，设不设都一样；
+    //      它的价值在于**大事务把峰值顶高之后**还能收回去。
+    // 4 MB ≈ 默认 autocheckpoint 阈值（1000 页 × 4 KB），设成同量级即可。
+    // 回归：_dbpreview/selfcheck-wal-size-limit.mjs（含反向验证）。
+    db.exec('PRAGMA journal_size_limit = 4194304;')
+
+    const current = db.prepare('PRAGMA user_version').get().user_version ?? 0
+    if (current > SCHEMA_VERSION) {
+      throw new Error(
+        `记忆库版本（${current}）比插件支持的（${SCHEMA_VERSION}）新，请升级插件`,
+      )
+    }
+    // 迁移里若有 DROP TABLE，删掉的是**页**不是文件 —— 不 VACUUM 的话体积一分不省，
+    // 只是变成可复用的空页（`dbstat` 里能看出来，`db.size` 看不出来）。
+    // 2026-11-14 v5 删 entries 时实测：1312 KB → 1348 KB（反而涨了），
+    // 加上这一步后才真正回落。只在**确实删过表**时跑，别让每次启动都付 VACUUM 的代价。
+    let dropped = false
+    for (const m of MIGRATIONS) {
+      if (m.version <= current) continue
+      db.exec('BEGIN')
+      try {
+        m.up(db)
+        if (m.drops === true) dropped = true
+        db.exec(`PRAGMA user_version = ${m.version}`)
+        db.exec('COMMIT')
+      } catch (e) {
+        // ⚠️ 2026-11-17 修（TODO 待办 A）：**必须先把连接关掉再抛**。
+        //
+        // 原来这里只 ROLLBACK 不 close，`db` 随异常一起被丢掉 ——
+        // 调用方（index.js 的 initDbStore）拿到错误就结束了，那个打开的
+        // SQLite 连接还挂在进程里，**没有任何路径能再关闭它**。
+        //
+        // 后果在 Windows 上尤其明确：泄漏的 DatabaseSync 持有
+        // memory.db / -wal / -shm，导致记忆目录**无法移动、无法删除、
+        // 无法 VACUUM INTO 备份** —— 而「备份」正是修好库的前提，
+        // 于是用户自己走不出这个循环。
+        //
+        // 现在外层 try/catch 统一 close；这里只负责把事务回滚，
+        // 不要用一个 ROLLBACK 的错误顶掉真正的迁移错误。
+        try {
+          db.exec('ROLLBACK')
+        } catch {
+          // 回滚失败就保持原样，交由外层 close 收尾。
+          // 与 db-store.mjs 的 withFtsTransaction 同款处理。
+        }
+        throw new Error(`schema 迁移到 v${m.version} 失败：${e.message}`)
+      }
+    }
+    // C18：VACUUM 失败不阻止启动（迁移已提交、数据是对的，只是没回收空间），
+    // 但绝不能空 catch 静默吞掉 —— 留一条诊断，便于查「删表后体积没降」。
+    if (dropped) {
+      try {
+        db.exec('VACUUM')
+      } catch (e) {
+        warn('vacuum-FAILED', {
+          dbPath,
+          message: String(e?.message ?? e),
+          note: '迁移已提交，仅空间未回收，不阻止启动',
+        })
+      }
+    }
+    return db
+  } catch (e) {
+    // close 本身也可能失败，但绝不能用它的错误掩盖原始错误。
     try {
-      db.exec('VACUUM')
+      db.close()
     } catch {
-      /* VACUUM 失败不该阻止启动：数据已经对了，只是没回收空间 */
+      /* 关不掉只能放弃：原始错误更重要 */
     }
+    throw e
   }
-  return db
 }

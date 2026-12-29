@@ -50,8 +50,8 @@
  *   R2 对照组 —— 同一个夹具**不做收窄**时，「无宽松条目」判据必须为真
  *   R3 变异模块 —— 把 `canRead` 改成恒 false，模块必须返回 `DEGRADED`
  *      （证明「改完验收 + 回滚」那条分支真的会被走到，不是死代码）
- *   R4 正则逐名验证 —— `BUILTIN\Users` / `Authenticated Users` / `Everyone`
- *      各自必须能被认出来，且当前用户行不能被误判
+ *   R4 宽松判据逐项验证 —— SDDL 里的 `BU` / `AU` / `WD`（以及原始 SID 形态）
+ *      各自必须能被认出来，且当前用户 / SYSTEM / Administrators 不能被误判
  *
  * ## 只碰临时目录
  *
@@ -109,7 +109,8 @@ async function icaclsOut(args) {
 }
 
 /**
- * 「这个目录现在还能不能用」——比模块内部的 `canRead`（只有 statSync）更严。
+ * 「这个目录现在还能不能用」——独立实现，不借用模块内部的 `canRead`
+ * （B07 起模块的 canRead 也已改成真读；测试侧仍保留自己的探针，避免两边同盲）。
  *
  * 为什么测试要更严：`statSync` 在 Windows 上**只要目录项还在就能成功**，
  * 即使你读不了里面的东西。而「锁在门外」的现实形态是
@@ -337,7 +338,7 @@ let fixtureOk = true
 let fixtureWhy = ''
 
 if (IS_WIN) {
-  const g = await icaclsOut([base, '/grant', 'BUILTIN\\Users:(OI)(CI)M'])
+  const g = await icaclsOut([base, '/grant', '*S-1-5-32-545:(OI)(CI)M'])
   if (g === null) {
     fixtureOk = false
     fixtureWhy = 'icacls 授权失败（沙箱限制？）'
@@ -722,7 +723,7 @@ console.log('\n=== 6. 反向验证：证明前面的绿不是白给的 ===\n')
   let ctrl = null
   let ready = true
   if (IS_WIN) {
-    const g = await icaclsOut([ctrlBase, '/grant', 'BUILTIN\\Users:(OI)(CI)M'])
+    const g = await icaclsOut([ctrlBase, '/grant', '*S-1-5-32-545:(OI)(CI)M'])
     if (g === null) ready = false
   }
   if (ready) {
@@ -795,7 +796,7 @@ console.log('\n=== 6. 反向验证：证明前面的绿不是白给的 ===\n')
     // 夹具：父目录授权 → 子目录继承，保证模块一定会走到「apply → canRead」那段
     const mutBase = path.join(mutDir, 'fixture')
     fs.mkdirSync(mutBase)
-    if (IS_WIN) await icaclsOut([mutBase, '/grant', 'BUILTIN\\Users:(OI)(CI)M'])
+    if (IS_WIN) await icaclsOut([mutBase, '/grant', '*S-1-5-32-545:(OI)(CI)M'])
     const mutChild = path.join(mutBase, 'mem')
     fs.mkdirSync(mutChild)
 
@@ -827,13 +828,14 @@ console.log('\n=== 6. 反向验证：证明前面的绿不是白给的 ===\n')
   removeTmp(mutDir)
 }
 
-// ---- R4 宽松判据逐名验证：三个名字都要认得出来，当前用户行不能误判 ----
+// ---- R4 宽松判据逐项验证：SDDL 的 BU/AU/WD（与原始 SID）都要认得出来，
+//      当前用户 / SYSTEM / Administrators 不能误判 ----
 //
 // 为什么必须单独验：第 3 段 ⑤ 组用的是「不含 X」这种**否定**断言。
 // 如果正则根本匹配不上任何东西，那些否定断言会**全部恒真通过** ——
 // 这正是「断言恒真」的经典形态，光看全绿永远发现不了。
 {
-  const m = modSrc.match(/const\s+loose\s*=\s*\/(.+?)\/([gimsuy]*)\.test/)
+  const m = modSrc.match(/const\s+LOOSE_ACL_SDDL\s*=\s*\/(.+?)\/([gimsuy]*)/)
   check('R4 能从源码里取出「宽松判据」正则（取不出说明结构变了，本段失效）',
     m !== null, String(m?.[0] ?? ''))
 
@@ -850,19 +852,19 @@ console.log('\n=== 6. 反向验证：证明前面的绿不是白给的 ===\n')
 
     if (re !== null) {
       const MUST_HIT = [
-        ['BUILTIN\\Users 行', 'BUILTIN\\Users:(OI)(CI)(M)'],
-        ['Auth Users 行', 'NT AUTHORITY\\Authenticated Users:(OI)(CI)(M)'],
-        ['Everyone 行', 'Everyone:(OI)(CI)(F)'],
-        ['(I) 继承形态', 'BUILTIN\\Users:(I)(OI)(CI)(RX)'],
-        ['缩进后的行首形态', '                    BUILTIN\\Users:(OI)(CI)(M)'],
+        ['BU 缩写（BUILTIN\\Users）', '(A;OICIIO;0x1301bf;;;BU)'],
+        ['AU 缩写（Authenticated Users）', '(A;OICIIO;0x1301bf;;;AU)'],
+        ['WD 缩写（Everyone）', '(A;OICIIO;0x1301bf;;;WD)'],
+        ['原始 SID（Users）', '(A;OICIIO;0x1301bf;;;S-1-5-32-545)'],
+        ['继承 ACE 形态（ID 标志）', '(A;ID;0x1301bf;;;BU)'],
       ]
       for (const [name, text] of MUST_HIT) {
         check(`★ R4 认得出来：${name}`, re.test(text) === true, `没匹配上：${text}`)
       }
       const MUST_MISS = [
-        ['当前用户独占行', `${process.env.USERNAME ?? 'sampleuser'}:(OI)(CI)(F)`],
-        ['SYSTEM 行', 'NT AUTHORITY\\SYSTEM:(OI)(CI)(F)'],
-        ['Administrators 行', 'BUILTIN\\Administrators:(OI)(CI)(F)'],
+        ['当前用户独占 ACE', '(A;OICIIO;FA;;;S-1-5-21-1-2-3-1001)'],
+        ['SYSTEM ACE', '(A;OICIIO;FA;;;SY)'],
+        ['Administrators ACE', '(A;OICIIO;FA;;;BA)'],
       ]
       for (const [name, text] of MUST_MISS) {
         check(`★ R4 不误判：${name}`, re.test(text) === false, `误匹配了：${text}`)

@@ -337,7 +337,9 @@ window.__ModuleLoader__.load({
      *
      * 为什么放前端也放后端：前端为了「边打字边提示」，后端为了「不信任客户端」。
      * 但**两边规则必须一致**，否则会出现「界面说可以、点了报错」。
-     * 后端真正的判据在 `renameScope`（含目标占用检查，那个必须查库才能知道）。
+     * 后端真正的判据在 `validateScopeName` / `validateLogScopeName`（改名与 /log
+     * 显式 scope 共用，上限 128）以及 `renameScope`（含目标占用检查，那个必须查库
+     * 才能知道）。这里镜像同一组规则：空、超长、控制字符、保留值 __global__。
      *
      * @returns {string} 空串 = 通过；否则是给人看的原因
      */
@@ -350,8 +352,51 @@ window.__ModuleLoader__.load({
       // 字符集：工作区名可以是任意国家的文字或合法标点（2026-12-12 用户明确）。
       // 这里只拦控制字符；路径非法字符在写目录时由 slugify 处理，备份文件名会转义。
       if (/[\u0000-\u001f\u007f]/.test(v)) return '不能包含控制字符'
-      if (v.length > 60) return '名字太长了（上限 60 字符）'
+      // B06：与后端 validateLogScopeName / validateScopeName 的上限 128 保持一致。
+      if (v.length > 128) return '名字太长了（上限 128 字符）'
       return ''
+    }
+
+    /**
+     * C06：按 UTF-8 字节计数，口径与 index.js 的 `Buffer.byteLength(text, 'utf8')` 一致。
+     *
+     * 不能用 `String.length` / HTML `maxLength`：它们按 UTF-16 码元计数，
+     * 一个汉字算 1 却占 3 字节、一个 emoji 算 2 却占 4 字节 ——
+     * 30 个汉字的框能填满，服务端 80 字节却会拒绝保存。
+     * 优先用 TextEncoder；没有它的宿主按码点回退（lone surrogate 计 3 字节，
+     * 与 TextEncoder 替换为 U+FFFD 后的结果一致）。
+     */
+    function utf8ByteLength(value) {
+      const s = String(value ?? '')
+      if (typeof TextEncoder === 'function') return new TextEncoder().encode(s).length
+      let bytes = 0
+      for (const ch of s) {
+        const cp = ch.codePointAt(0)
+        bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4
+      }
+      return bytes
+    }
+
+    /**
+     * C06：收尾语字节上限只认 `/state` 的 `heartbeatMaxBytes`（服务端同一常量派生）。
+     * 未就绪 / 非法值一律返回 null —— **不设写死的兜底**，由调用方显示
+     * 「上限未就绪」并暂停保存，避免客户端上限与服务端不一致。
+     */
+    function heartbeatLimit(info) {
+      return info && Number.isFinite(info.heartbeatMaxBytes) && info.heartbeatMaxBytes > 0
+        ? info.heartbeatMaxBytes
+        : null
+    }
+
+    /**
+     * C07：记忆根目录输入框的占位符只由 `/state` 的 `dirName`（服务端
+     * `overview().dirName`，源自主机的目录名常量）派生，客户端不写死任何目录名。
+     * `dirName` 未就绪 / 为空时给通用提示，不退回旧名字，避免显示一个不存在的示例。
+     */
+    function rootPlaceholder(dirName) {
+      const name = typeof dirName === 'string' ? dirName.trim() : ''
+      if (!name) return '请输入记忆根目录的绝对路径'
+      return `例如：D:\\${name}`
     }
 
     async function post(url, body) {
@@ -383,11 +428,17 @@ window.__ModuleLoader__.load({
      *   - 可标记撤回 / 删除（区分「说过但当时不算」与「记错了」）
      *   - 项目规则可升级为全局；全局不提供降级（信息扩散单向可控）
      */
-    /** 单条记忆。table 表示它在哪张表 —— v2 拆表后 id 各表独立编号。 */
-    function EntryRow({ item, table, onChanged, onMessage }) {
+    /**
+     * 单条记忆。table 表示它在哪张表 —— v2 拆表后 id 各表独立编号。
+     * busy 是外层列表的加载状态（A10）：列表在途时行操作一律锁住，
+     * 行内自己的请求仍用本地 busy 状态。
+     */
+    function EntryRow({ item, table, onChanged, onMessage, busy: panelBusy = false }) {
       const [editing, setEditing] = React.useState(false)
       const [draft, setDraft] = React.useState(item.text)
       const [busy, setBusy] = React.useState(false)
+      // 外层加载中或行内请求中：修改/停用/升级/删除都不可发请求
+      const rowBusy = busy || panelBusy
       // 三层记忆（2026-11-14）：流水列表默认只显示 summary（短，一屏能看更多），
       // 点开才显示全文。其他表没有摘要，行为不变。
       const [expanded, setExpanded] = React.useState(false)
@@ -409,6 +460,7 @@ window.__ModuleLoader__.load({
         && typeof item.summary === 'string' && item.summary.trim() !== ''
 
       const save = async () => {
+        if (rowBusy) return
         if (draft.trim() === '' || draft.trim() === item.text) {
           setEditing(false)
           return
@@ -431,6 +483,7 @@ window.__ModuleLoader__.load({
       }
 
       const remove = async () => {
+        if (rowBusy) return
         setBusy(true)
         try {
           const r = await post(API_DELETE, { id: item.id, table })
@@ -458,6 +511,7 @@ window.__ModuleLoader__.load({
       }
 
       const upgrade = async () => {
+        if (rowBusy) return
         setBusy(true)
         try {
           const r = await post(API_UPGRADE, { id: item.id })
@@ -482,6 +536,7 @@ window.__ModuleLoader__.load({
        * 比删除少一分心理负担，比无操作多一条退路。
        */
       const toggleActive = async () => {
+        if (rowBusy) return
         const next = item.status === 'active' ? 'stale' : 'active'
         setBusy(true)
         try {
@@ -548,10 +603,10 @@ window.__ModuleLoader__.load({
           { style: S.row },
           editing
             ? [
-                h('button', { key: 's', style: { ...S.btn, ...S.primary }, onClick: save, disabled: busy }, '保存'),
+                h('button', { key: 's', style: { ...S.btn, ...S.primary }, onClick: save, disabled: rowBusy }, '保存'),
                 h('button', { key: 'c', style: S.btn, onClick: () => { setEditing(false); setDraft(item.text) } }, '取消'),
               ]
-            : h('button', { style: S.btn, onClick: () => setEditing(true) }, '修改'),
+            : h('button', { style: S.btn, onClick: () => { if (rowBusy) return; setEditing(true) }, disabled: rowBusy }, '修改'),
           // 有摘要的流水才需要「展开 / 收起」；其他表没有摘要，不出现这个按钮
           hasSummary && !editing
             ? h(
@@ -562,7 +617,7 @@ window.__ModuleLoader__.load({
             : null,
           h(
             'button',
-            { style: S.btn, onClick: toggleActive, disabled: busy },
+            { style: S.btn, onClick: toggleActive, disabled: rowBusy },
             item.status === 'active' ? '停用' : '启用',
           ),
           // ★ 2026-12-14（B2）：升级为全局改为两步确认 —— 完全照下方删除按钮的
@@ -575,6 +630,7 @@ window.__ModuleLoader__.load({
                 {
                   style: { ...S.btn, ...S.primary },
                   onClick: () => {
+                    if (rowBusy) return
                     if (!confirmingUpgrade) {
                       setConfirmingUpgrade(true)
                       // 5 秒内没再点就自动收回，避免「一直亮着等人误点」（同删除）
@@ -586,7 +642,7 @@ window.__ModuleLoader__.load({
                     setConfirmingUpgrade(false)
                     void upgrade()
                   },
-                  disabled: busy,
+                  disabled: rowBusy,
                 },
                 confirmingUpgrade ? '影响所有项目且不可逆，确认升级？' : '升级为全局规则',
               )
@@ -608,6 +664,7 @@ window.__ModuleLoader__.load({
             {
               style: { ...S.btn, ...S.danger },
               onClick: () => {
+                if (rowBusy) return
                 if (!confirmingDelete) {
                   setConfirmingDelete(true)
                   // 5 秒内没再点就自动收回，避免「一直亮着等人误点」
@@ -619,7 +676,7 @@ window.__ModuleLoader__.load({
                 setConfirmingDelete(false)
                 void remove()
               },
-              disabled: busy,
+              disabled: rowBusy,
             },
             confirmingDelete ? '确认删除？' : '删除',
           ),
@@ -664,7 +721,7 @@ window.__ModuleLoader__.load({
         try {
           const payload = isProfile
             ? { text: body, table: 'profile' }
-            : { text: body, scope, kind }
+            : { text: body, scope, kind: scope === '__global__' ? 'pref' : kind } // A11 / D01 A：服务端强制同源，本地 kind 不动
           const r = await post(API_CREATE, payload)
           if (r.ok) {
             // 人称规范提示：写了「我」或「你」时当场提醒，不阻止保存
@@ -802,6 +859,9 @@ window.__ModuleLoader__.load({
     function MemoryPanel() {
       const [tab, setTab] = React.useState('rules')
       const [entries, setEntries] = React.useState([])
+      // 当前 entries 属于哪张表 / 哪套筛选与分页（A10：行身份不能跟着当前 tab 变）
+      const [entriesTable, setEntriesTable] = React.useState('')
+      const [entriesKey, setEntriesKey] = React.useState('')
       const [scopes, setScopes] = React.useState([])
       // ---- 所有已知工作区（2026-11-18 新增）----
       //
@@ -820,6 +880,10 @@ window.__ModuleLoader__.load({
       // 的有数据工作区。两个接口各自覆盖一类「登记过但还没有该类数据」
       // 与「有数据但 project 表里没有了」的情形，取并集才不会漏。
       const [knownScopes, setKnownScopes] = React.useState([])
+      // C03：knownScopes 是否已在本页签拉完。ref 供同一提交里的校验 effect 同步读取
+      // （避免拿旧的一次拉取结果/初始空数组当权威），epoch 在拉取结束时触发重新校验。
+      const knownScopesReady = React.useRef(false)
+      const [knownScopesEpoch, setKnownScopesEpoch] = React.useState(0)
       const [kind, setKind] = React.useState('')
       // 默认「仅全局」：一进来就看到全部项目的一百多条会让人懵，
       // 而且多数时候想改的是全局规则。看某个项目再手动切。
@@ -848,8 +912,14 @@ window.__ModuleLoader__.load({
       // 默认只看 active；勾选后把已停用的也列出来，便于恢复
       const [showInactive, setShowInactive] = React.useState(false)
       const [busy, setBusy] = React.useState(false)
+      // C11：单一 message 状态；load() 自己的读取错误带 source:'load'，
+      // 成功加载只清这一类，EntryRow / 表单的操作提示不受重载影响。
       const [message, setMessage] = React.useState(null)
       const [info, setInfo] = React.useState(null)
+      // C05：/state 读取三态。loading 初始即加载中（不是「尚未运行」），
+      // error 带简短原因；ok 才允许头部按 health.checked 显示自检结果。
+      const [infoStatus, setInfoStatus] = React.useState('loading')
+      const [infoError, setInfoError] = React.useState('')
       const [rootDraft, setRootDraft] = React.useState('')
       const [adding, setAdding] = React.useState(false)
       // 心跳（每轮收尾语）：存在 policy.md，不在数据库里
@@ -901,14 +971,33 @@ window.__ModuleLoader__.load({
       const [enhanceDisabled, setEnhanceDisabled] = React.useState(false)
       const [enhanceError, setEnhanceError] = React.useState('')
 
+      // C06：收尾语字节上限来自服务端 /state 的 heartbeatMaxBytes（由 index.js 的
+      // HEARTBEAT_MAX_BYTES 派生），**不写死 80 或 30**。首屏 / /state 尚未返回时
+      // 为 null：非空草稿暂不允许保存，空串（清除）不受影响。
+      const heartbeatMaxBytes = heartbeatLimit(info)
+      const heartbeatDraftBytes = utf8ByteLength(heartbeatDraft)
+      const heartbeatOverLimit =
+        heartbeatMaxBytes !== null && heartbeatDraftBytes > heartbeatMaxBytes
+
+      // 当前视图身份 = 页签 + 全部筛选/分页参数；与 load 的参数同源。
+      // 每次渲染更新，供在途响应回来时比对「还是不是同一个列表」。
+      const listKey = JSON.stringify([tab, kind, scope, query, showInactive, fromDate, toDate, logScope, page])
+      const listView = React.useRef({ key: listKey, table: TAB_TABLE[tab] })
+      listView.current = { key: listKey, table: TAB_TABLE[tab] }
+      // 自增请求号（A10）：旧响应一律不得写 entries/scopes/total/message/busy。
+      const loadSeq = React.useRef(0)
+
       const load = React.useCallback(async () => {
+        const table = TAB_TABLE[tab]
+        // 无效页签也要领号：让旧页签的在途请求立即作废
+        const seq = ++loadSeq.current
+        const requestKey = listKey
+        if (!table) {
+          setBusy(false)
+          return
+        }
         setBusy(true)
         try {
-          const table = TAB_TABLE[tab]
-          if (!table) {
-            setBusy(false)
-            return
-          }
           const params = new URLSearchParams()
           params.set('table', table)
           // 流水页分页：每页 PAGE_SIZE 条，可翻范围只到最近 MAX_VIEWABLE 条。
@@ -960,39 +1049,112 @@ window.__ModuleLoader__.load({
 
           const response = await fetch(`${API_ENTRIES}?${params.toString()}`)
           const payload = await response.json()
+          // ① 已被更新的请求取代，或当前视图（tab/筛选/分页）已变 → 整个响应作废
+          if (seq !== loadSeq.current || requestKey !== listView.current.key) return
           if (payload.ok) {
+            // ② 响应必须真的属于这次请求的表，且仍是当前页签的表
+            if (payload.table !== table || table !== listView.current.table) return
             setEntries(payload.entries ?? [])
+            setEntriesTable(table)
+            setEntriesKey(requestKey)
             setScopes(payload.scopes ?? [])
             setTotal(Number(payload.total) || 0)
-            setMessage(null)
+            // C11：只清 load 自己设的加载类错误；操作提示（无 source）保留
+            setMessage((prev) => (prev && prev.source === 'load' ? null : prev))
           } else {
-            setMessage({ kind: 'err', text: payload.error ?? '读取失败' })
+            // 新请求失败：清掉旧列表，不能让它在新页签下继续装作当前数据
+            setEntries([])
+            setEntriesTable('')
+            setEntriesKey('')
+            setTotal(0)
+            setMessage({ kind: 'err', text: payload.error ?? '读取失败', source: 'load' })
           }
         } catch (e) {
-          setMessage({ kind: 'err', text: String(e?.message ?? e) })
+          // 旧请求的失败不能覆盖新结果/新错误
+          if (seq !== loadSeq.current || requestKey !== listView.current.key) return
+          setEntries([])
+          setEntriesTable('')
+          setEntriesKey('')
+          setTotal(0)
+          setMessage({ kind: 'err', text: String(e?.message ?? e), source: 'load' })
         } finally {
-          setBusy(false)
+          // 只有最新请求、且视图未变时才能解除加载态
+          if (seq === loadSeq.current && requestKey === listView.current.key) setBusy(false)
         }
       }, [tab, kind, scope, query, showInactive, fromDate, toDate, logScope, page])
 
+      // C05：/state 读取序号；旧请求的成败不得覆盖新请求。
+      const infoSeq = React.useRef(0)
       const loadInfo = React.useCallback(async () => {
+        const seq = ++infoSeq.current
+        setInfoStatus('loading')
+        setInfoError('')
         try {
           const r = await fetch(API_STATE)
-          const p = await r.json()
-          if (p.ok) {
-            setInfo(p)
-            setRootDraft((prev) => (prev === '' ? p.root ?? '' : prev))
-            if (p.heartbeat !== undefined && p.heartbeat !== null) {
-              setHeartbeat(p.heartbeat)
-              setHeartbeatDraft((prev) => (prev === '' ? p.heartbeat : prev))
-            }
+          // 先读 body：非 2xx 时后端的 {ok:false,error} 正是要展示的原因。
+          let p = null
+          let parseErr = null
+          try {
+            p = await r.json()
+          } catch (e) {
+            parseErr = e
           }
-        } catch {}
+          if (seq !== infoSeq.current) return
+          if (!r.ok) {
+            const msg =
+              p && typeof p === 'object' && typeof p.error === 'string' && p.error.trim()
+                ? p.error.trim()
+                : `HTTP ${r.status ?? '错误'}`
+            setInfoError(msg)
+            setInfoStatus('error')
+            return
+          }
+          if (parseErr) {
+            setInfoError(`响应 JSON 解析失败：${String(parseErr?.message ?? parseErr)}`)
+            setInfoStatus('error')
+            return
+          }
+          if (!p || typeof p !== 'object' || p.ok !== true) {
+            const msg =
+              p && typeof p === 'object' && typeof p.error === 'string' && p.error.trim()
+                ? p.error.trim()
+                : '状态接口返回异常'
+            setInfoError(msg)
+            setInfoStatus('error')
+            return
+          }
+          // 成功时才更新 info/draft 并清掉失败原因；
+          // 刷新期间不清空已有 info/health，头部不会闪回「尚未运行」。
+          setInfo(p)
+          setRootDraft((prev) => (prev === '' ? p.root ?? '' : prev))
+          if (p.heartbeat !== undefined && p.heartbeat !== null) {
+            setHeartbeat(p.heartbeat)
+            setHeartbeatDraft((prev) => (prev === '' ? p.heartbeat : prev))
+          }
+          setInfoError('')
+          setInfoStatus('ok')
+        } catch (e) {
+          if (seq !== infoSeq.current) return
+          setInfoError(String(e?.message ?? e) || '无法连接状态接口')
+          setInfoStatus('error')
+        }
       }, [])
 
       React.useEffect(() => {
         void load()
       }, [load])
+
+      // C02：总数变小（删除 / 停用 / 筛选）时回收页码。
+      // 越界 page 会永远停在空页上，且 total 恰好降到 PAGE_SIZE 时旧的分页控件
+      // 条件（只看 total > PAGE_SIZE）会让控件整体消失、连「上一页」都点不到。
+      // 只在 logs 的最新成功响应落地后（entriesTable==='logs'）钳制：失败清空、
+      // 切页签或旧响应作废时都不会误触发。钳到最后一页后 page > lastPage 不再成立，
+      // 所以 total 不变时只钳一次；page 变化会触发上面的 load 按新 offset 重载。
+      React.useEffect(() => {
+        if (tab !== 'log' || entriesTable !== 'logs') return
+        const lastPage = Math.max(0, Math.ceil(total / PAGE_SIZE) - 1)
+        if (page > lastPage) setPage(lastPage)
+      }, [tab, entriesTable, total, page])
 
       // 筛选条件一变，页码必须归零。
       // 否则在第 4 页切到只有 1 页的项目，会停在越界的 offset 上，
@@ -1072,7 +1234,12 @@ window.__ModuleLoader__.load({
         let alive = true
         void (async () => {
           try {
-            const r = await fetch(API_ENHANCEMENTS)
+            // B04 把 /enhancements 纳入 DANGER_ROUTES 后，服务端闸门按路由（不按方法）要求
+            // 意图头；GET 读配置也会走这里，漏头会 403、页签只剩错误提示（与
+            // /scope/delete/status 的 GET 同一处理）。
+            const r = await fetch(API_ENHANCEMENTS, {
+              headers: { 'x-dsh-memory-intent': '1' },
+            })
             const p = await r.json()
             if (!alive) return
             if (p.ok) {
@@ -1102,7 +1269,11 @@ window.__ModuleLoader__.load({
         const tick = () => {
           const left = Math.max(0, Math.ceil((cleanupArmed.expiresAt - Date.now()) / 1000))
           setCleanupRemain(left)
-          if (left <= 0) setCleanupArmed(null)
+          if (left <= 0) {
+            setCleanupArmed(null)
+            // C09：武装过期 = 二次确认态一并失效
+            setCleanupConfirming(false)
+          }
         }
         tick()
         const timer = setInterval(tick, 1000)
@@ -1140,6 +1311,7 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (!(tab === 'rules' || tab === 'profile')) return undefined
         let alive = true
+        knownScopesReady.current = false
         void (async () => {
           try {
             // 两个来源取并集，缺一个都会漏：
@@ -1160,10 +1332,60 @@ window.__ModuleLoader__.load({
             if (alive) setKnownScopes([...set].sort((a, b) => a.localeCompare(b)))
           } catch {
             /* 拉不到就只有「已有规则的工作区」可选，不弹错 —— 那仍是可用状态 */
+          } finally {
+            if (alive) {
+              knownScopesReady.current = true
+              setKnownScopesEpoch((v) => v + 1)
+            }
           }
         })()
         return () => { alive = false }
       }, [tab])
+
+      // C03：改名 / 清理 / 删空后下拉选项集会变；已选的 scope / logScope 若已不在
+      // 新选项里，界面会显示一个不存在的值、请求却仍按旧值筛（下拉显示 A、结果按 B）。
+      // 在选项集变化后校验当前选择，失效就回默认；回默认会改变 load 的依赖，
+      // 由既有的 load effect 自动重载，不会继续用旧值请求。
+      //
+      // 只校验当前页签真正适用的筛选项：
+      //   - rules 的 scope：__global__ / 全部项目('') / knownScopes / 本表 scopes
+      //   - log 的 logScope：全部项目('') / 本表 scopes（不含 __global__）
+      // 就绪判据（避免拿「尚未加载的空选项」当权威而误重置合法选择）：
+      //   - entries 响应必须对上当前视图与表（entriesKey === listKey && entriesTable）；
+      //   - 规则页还必须等 knownScopes 本次拉取结束（knownScopesReady.current）。
+      // profile / emotion 等页签完全不校验（那里的 scopes 可能是空/别的口径）。
+      React.useEffect(() => {
+        const entriesReady = entriesKey === listKey
+        if (tab === 'rules') {
+          if (!entriesReady || entriesTable !== 'rules' || !knownScopesReady.current) return
+          const options = new Set(['__global__', '', ...knownScopes])
+          for (const s of scopes) {
+            if (s && typeof s.scope === 'string' && s.scope !== '__global__' && s.scope !== '') {
+              options.add(s.scope)
+            }
+          }
+          if (!options.has(scope)) setScope('__global__')
+          return
+        }
+        if (tab === 'log') {
+          if (!entriesReady || entriesTable !== 'logs') return
+          const options = new Set([''])
+          for (const s of scopes) {
+            if (s && typeof s.scope === 'string' && s.scope !== '__global__') options.add(s.scope)
+          }
+          if (!options.has(logScope)) setLogScope('')
+        }
+      }, [
+        tab,
+        scope,
+        logScope,
+        scopes,
+        knownScopes,
+        knownScopesEpoch,
+        entriesTable,
+        entriesKey,
+        listKey,
+      ])
 
       const moveRoot = async () => {
         const target = rootDraft.trim()
@@ -1216,6 +1438,26 @@ window.__ModuleLoader__.load({
       /** 保存心跳（每轮收尾语）。传 override 可直接保存指定值（用于「清除」）。 */
       const saveHeartbeat = async (override) => {
         const value = typeof override === 'string' ? override : heartbeatDraft
+        // C06：与 writeHeartbeat 同一口径（UTF-8 字节 + 服务端 HEARTBEAT_MAX_BYTES）。
+        // 超限或上限未就绪时直接拒绝，**不发 POST**；空串 = 清除，始终放行。
+        if (value !== '') {
+          const maxBytes = heartbeatLimit(info)
+          if (maxBytes === null) {
+            setMessage({
+              kind: 'err',
+              text: '收尾语上限尚未从服务端读取（/state 尚未就绪），请稍后再保存',
+            })
+            return
+          }
+          const bytes = utf8ByteLength(value)
+          if (bytes > maxBytes) {
+            setMessage({
+              kind: 'err',
+              text: `收尾语太长（${bytes} 字节，上限 ${maxBytes} 字节），无法保存。请精简到上限以内。`,
+            })
+            return
+          }
+        }
         setHeartbeatSaving(true)
         try {
           const r = await post(API_HEARTBEAT, { text: value })
@@ -1277,6 +1519,8 @@ window.__ModuleLoader__.load({
       // 只报数不写库。用户在这里看清「要动多少条、有没有冲突」，
       // 再决定要不要点「开始迁移」。这一步不能省 —— 改名没有撤销。
       const previewRename = async () => {
+        // C09：重新预览前先退出旧确认态，旧确认不得挂在新预览上
+        setWsConfirming(false)
         const err = validateScopeName(wsTo, wsFrom)
         if (err) {
           setMessage({ kind: 'err', text: err })
@@ -1308,6 +1552,7 @@ window.__ModuleLoader__.load({
             }
           } else {
             setWsPreview(null)
+            setWsConfirming(false)
             setMessage({ kind: 'err', text: r.error ?? '预览失败' })
           }
         } catch (e) {
@@ -1323,12 +1568,21 @@ window.__ModuleLoader__.load({
       // （条数守恒 / 旧区归零 / 行集合未变），任何一项不过就报错。
       // 所以前端拿到 verify.ok === true 才能说「成功」。
       const doRename = async () => {
-        setWsBusy(true)
         setWsConfirming(false)
+        // C09：没有与当前输入对应的有效预览就不发起改名
+        if (
+          !wsPreview ||
+          wsPreview.canRename !== true ||
+          wsPreview.from !== wsFrom ||
+          wsPreview.to !== wsTo.trim()
+        ) {
+          return
+        }
+        setWsBusy(true)
         try {
           // allowMerge 由预览阶段的结果决定：目标非空 = 用户已经看到「合并」预览，
           // 点确认即表示同意合并。后端仍会再判一次（不信任客户端）。
-          const allowMerge = wsPreview?.willMerge === true
+          const allowMerge = wsPreview.willMerge === true
           const r = await post(API_SCOPE_RENAME, { from: wsFrom, to: wsTo.trim(), allowMerge })
           if (r.ok) {
             setWsResult(r)
@@ -1381,6 +1635,8 @@ window.__ModuleLoader__.load({
 
       // ---- 工作区清理：武装（签发一次性令牌）----
       const armCleanup = async () => {
+        // C09：重新武装前先退出旧确认态，旧确认不得挂到新令牌上
+        setCleanupConfirming(false)
         const sc = (cleanupData?.scopes ?? []).find((x) => x.scope === cleanupScope)
         if (!sc) { setMessage({ kind: 'err', text: '请先选择要清理的工作区' }); return }
         if (cleanupName.trim() !== cleanupScope) {
@@ -1465,12 +1721,23 @@ window.__ModuleLoader__.load({
 
       // ---- 工作区清理：真删除 ----
       const doCleanup = async () => {
+        // C09：武装令牌失效 / 当前 scope 已不存在时，二次确认按钮不得发起删除
+        const sc = (cleanupData?.scopes ?? []).find((x) => x.scope === cleanupScope)
+        const armedFresh =
+          cleanupArmed !== null &&
+          Number.isFinite(cleanupArmed.expiresAt) &&
+          cleanupArmed.expiresAt > Date.now()
+        if (!sc || !armedFresh) {
+          setCleanupArmed(null)
+          setCleanupConfirming(false)
+          return
+        }
         setCleanupBusy(true)
         setCleanupConfirming(false)
         try {
           const r = await post(API_SCOPE_DELETE_DO, {
             scope: cleanupScope,
-            token: cleanupArmed?.token,
+            token: cleanupArmed.token,
             confirmName: cleanupName.trim(),
             confirmCount: Number(String(cleanupCount).trim()),
           })
@@ -1810,6 +2077,7 @@ window.__ModuleLoader__.load({
                   onChange: (e) => {
                     setCleanupName(e.target.value)
                     setCleanupArmed(null)
+                    setCleanupConfirming(false)
                   },
                 }),
                 h('input', {
@@ -1820,6 +2088,7 @@ window.__ModuleLoader__.load({
                   onChange: (e) => {
                     setCleanupCount(e.target.value)
                     setCleanupArmed(null)
+                    setCleanupConfirming(false)
                   },
                 }),
                 h(
@@ -1852,14 +2121,15 @@ window.__ModuleLoader__.load({
                       { style: { ...S.btn, ...S.primary, ...(cleanupBusy ? S.btnDisabled : {}) }, onClick: () => setCleanupConfirming(true), disabled: cleanupBusy },
                       '删除…',
                     ),
-                    h('button', { style: S.btn, onClick: () => { setCleanupArmed(null); setMessage(null) } }, '取消武装'),
+                    h('button', { style: S.btn, onClick: () => { setCleanupArmed(null); setCleanupConfirming(false); setMessage(null) } }, '取消武装'),
                   )
                 : null,
             ),
           )
         }
 
-        if (cleanupConfirming) {
+        // C09：确认卡片只认「仍处于确认态 + 当前武装令牌有效 + 当前 scope 仍存在」
+        if (cleanupConfirming && cleanupArmed && sc) {
           rows.push(
             h(
               'div',
@@ -1961,6 +2231,7 @@ window.__ModuleLoader__.load({
                   // 换了源工作区，旧的预览结果就失效了 —— 留着会误导
                   setWsPreview(null)
                   setWsResult(null)
+                  setWsConfirming(false)
                 },
               },
               h('option', { value: '' }, '选择要改名的工作区…'),
@@ -1983,6 +2254,7 @@ window.__ModuleLoader__.load({
                 setWsTo(e.target.value)
                 setWsPreview(null)
                 setWsResult(null)
+                setWsConfirming(false)
               },
             }),
             h(
@@ -2109,7 +2381,7 @@ window.__ModuleLoader__.load({
                 ),
                 h(
                   'button',
-                  { style: S.btn, onClick: () => setWsPreview(null) },
+                  { style: S.btn, onClick: () => { setWsPreview(null); setWsConfirming(false) } },
                   '取消',
                 ),
               ),
@@ -2121,8 +2393,15 @@ window.__ModuleLoader__.load({
         //
         // 为什么不用 window.confirm：DSH 桌面端是 Electron，
         // 原生弹窗会阻塞渲染进程，而且样式与主题不一致。
-        if (wsConfirming) {
-          const willMerge = wsPreview?.willMerge === true
+        // C09：确认卡片只认「仍处于确认态 + 可改名的预览 + 预览仍对应当前输入」
+        if (
+          wsConfirming &&
+          wsPreview &&
+          wsPreview.canRename === true &&
+          wsPreview.from === wsFrom &&
+          wsPreview.to === wsTo.trim()
+        ) {
+          const willMerge = wsPreview.willMerge === true
           const expectTotal = wsPreview?.expectAfter?.total ?? wsPreview?.before?.total?.all ?? 0
           rows.push(
             h(
@@ -2256,6 +2535,12 @@ window.__ModuleLoader__.load({
         return h('div', { style: S.wrap }, ...rows)
       }
 
+      // 列表失效：entries 属于旧表/旧筛选时，行仍保留自己的表身份（不会被贴上新页签的表），
+      // 但行操作必须锁住，直到新响应把列表替换掉或失败清空。
+      const activeTable = TAB_TABLE[tab]
+      const listStale = entries.length > 0 && (entriesTable !== activeTable || entriesKey !== listKey)
+      const listLoading = busy || listStale
+
       return h(
         'div',
         { style: S.page },
@@ -2271,11 +2556,15 @@ window.__ModuleLoader__.load({
           h(
             'span',
             { style: S.sub },
-            health?.checked
-              ? health.ok
-                ? `运行正常 · ${health.total} 项检查全部就位`
-                : `⚠ ${health.failed.length} 项异常：${health.failed.join('、')}`
-              : '健康自检尚未运行',
+            infoStatus === 'error'
+              ? `状态读取失败：${infoError || '未知错误'}`
+              : infoStatus === 'loading' && !info
+                ? '正在读取状态…'
+                : health?.checked
+                  ? health.ok
+                    ? `运行正常 · ${health.total} 项检查全部就位`
+                    : `⚠ ${health.failed.length} 项异常：${health.failed.join('、')}`
+                  : '健康自检尚未运行',
           ),
         ),
         health?.checked && !health.ok
@@ -2317,7 +2606,7 @@ window.__ModuleLoader__.load({
                   style: S.input,
                   value: rootDraft,
                   spellCheck: false,
-                  placeholder: 'D:\\FatFishDream-memory',
+                  placeholder: rootPlaceholder(info?.dirName),
                   onChange: (e) => setRootDraft(e.target.value),
                 }),
                 h(
@@ -2389,7 +2678,8 @@ window.__ModuleLoader__.load({
                   style: { ...S.input, flex: '1 1 320px', maxWidth: '460px' },
                   value: heartbeatDraft,
                   spellCheck: false,
-                  maxLength: 30,
+                  // C06：不设 maxLength —— 它是 UTF-16 计数，会误伤中文 / emoji；
+                  // 是否超限统一在保存前按 UTF-8 字节（服务端上限）判断。
                   placeholder: '例如：你可爱的大肥鱼一直都在，等待下一轮任务',
                   onChange: (e) => setHeartbeatDraft(e.target.value),
                 }),
@@ -2414,8 +2704,13 @@ window.__ModuleLoader__.load({
               // 字数是用户最关心的信息，直接摆在输入框下面
               h(
                 'div',
-                { style: S.sub },
-                `已输入 ${String(heartbeatDraft).length} / 30 字（上限 80 字节，约 26 个汉字）` +
+                { style: heartbeatOverLimit ? S.err : S.sub },
+                (heartbeatMaxBytes === null
+                  ? `已输入 ${heartbeatDraftBytes} 字节 · 服务端上限尚未就绪（保存已暂停）`
+                  : `已输入 ${heartbeatDraftBytes} / 上限 ${heartbeatMaxBytes} 字节（约 ${Math.floor(heartbeatMaxBytes / 3)} 个汉字）` +
+                    (heartbeatOverLimit
+                      ? ` · 超出上限 ${heartbeatDraftBytes - heartbeatMaxBytes} 字节，无法保存`
+                      : '')) +
                   (heartbeat ? ` · 当前生效：「${heartbeat}」` : ' · 当前未设置'),
               ),
               h(
@@ -2683,12 +2978,16 @@ window.__ModuleLoader__.load({
               h(
                 'div',
                 { style: S.sub },
-                busy
+                listLoading
                   ? '读取中…'
                   : (tab === 'log'
                       ? `共 ${total} 条可翻（只显示最近 ${MAX_VIEWABLE} 条，更早的用 /memory search 检索）` +
                         `，当前第 ${page + 1} / ${Math.max(1, Math.ceil(total / PAGE_SIZE))} 页`
-                      : `共 ${entries.length} 条`) +
+                      // 非流水页一次最多取 300 条（见 load）；payload.total 是未封顶总数。
+                      // 截断时明确显示「已加载 N / 共 M」与提示，未截断时保持原计数。
+                      : total > entries.length
+                        ? `已加载 ${entries.length} / 共 ${total} 条（已截断：仅加载前 ${entries.length} 条）`
+                        : `共 ${total} 条`) +
                     (tab === 'profile'
                       ? '。画像描述用户本人与协作方式，对所有项目生效。'
                       : '') +
@@ -2701,12 +3000,13 @@ window.__ModuleLoader__.load({
                       : ''),
               ),
               entries.length === 0
-                ? h('div', { style: S.empty }, busy ? '' : '没有匹配的条目。')
+                ? h('div', { style: S.empty }, listLoading ? '' : '没有匹配的条目。')
                 : entries.map((item) =>
                     h(EntryRow, {
-                      key: `${TAB_TABLE[tab]}-${item.id}`,
+                      key: `${entriesTable}-${item.id}`,
                       item,
-                      table: TAB_TABLE[tab],
+                      table: entriesTable,
+                      busy: listLoading,
                       onChanged: () => {
                         void load()
                         void loadInfo()
@@ -2714,17 +3014,19 @@ window.__ModuleLoader__.load({
                       onMessage: setMessage,
                     }),
                   ),
-              // 分页控件：只在流水页且确实有多页时出现。
+              // 分页控件：流水页且确实有多页、或当前不在第一页时出现。
+              // C02：必须覆盖 page > 0 —— total 恰好降到 PAGE_SIZE 时即使只有一页，
+              // 也要能点「上一页 / 回到最新」，不能整体消失把人卡在空页。
               // 放列表下方而不是上方 —— 操作顺序是「先看内容，再决定翻不翻」。
-              tab === 'log' && total > PAGE_SIZE
+              tab === 'log' && (total > PAGE_SIZE || page > 0)
                 ? h(
                     'div',
                     { style: S.pagination },
                     h(
                       'button',
                       {
-                        style: page === 0 || busy ? { ...S.btn, ...S.btnDisabled } : S.btn,
-                        disabled: busy || page === 0,
+                        style: page === 0 || listLoading ? { ...S.btn, ...S.btnDisabled } : S.btn,
+                        disabled: listLoading || page === 0,
                         onClick: () => setPage((p) => Math.max(0, p - 1)),
                       },
                       '‹ 上一页',
@@ -2739,10 +3041,10 @@ window.__ModuleLoader__.load({
                       'button',
                       {
                         style:
-                          busy || (page + 1) * PAGE_SIZE >= total
+                          listLoading || (page + 1) * PAGE_SIZE >= total
                             ? { ...S.btn, ...S.btnDisabled }
                             : S.btn,
-                        disabled: busy || (page + 1) * PAGE_SIZE >= total,
+                        disabled: listLoading || (page + 1) * PAGE_SIZE >= total,
                         onClick: () => setPage((p) => p + 1),
                       },
                       '下一页 ›',
@@ -2750,7 +3052,7 @@ window.__ModuleLoader__.load({
                     page > 0
                       ? h(
                           'button',
-                          { style: S.btn, disabled: busy, onClick: () => setPage(0) },
+                          { style: S.btn, disabled: listLoading, onClick: () => setPage(0) },
                           '回到最新',
                         )
                       : null,
@@ -2857,11 +3159,14 @@ window.__ModuleLoader__.load({
      *   · 标记体超 5000 字符（正文 4900+ 字）会漏擦 → MEM_PARTIAL_RE 兜底。
      *     阈值守卫：selfcheck-eraser-backtrack.mjs；行为锚点：selfcheck-dom-strip.mjs。
      *
-     * ⚠️ 起头 `^[ \t]*<!--mem-(?:log|fact|note|fix)\b`、收尾 `-->[ \t]*$`、
-     *    g/m 标志、无捕获组 —— 全部逐字节保持。改这些 = 改「擦什么」，
-     *    必须连闸门四处一起对齐（见上面 2026-11-28 的教训）。
+     * ⚠️ 2026-12-27 A14/C16 唯一标记规范（D02=A、D03=A，与 index.js 同一口径）：
+     *    · 行首严格 `^<!--mem-log\b`：无缩进、只认 `mem-log`（旧 fact/note/fix 两端都不再处理）；
+     *    · 阻断断言同口径 `(?!^<!--mem-log)`：遇到下一条行首标记即停，不跨吞；
+     *    · 收尾为第一个 `-->`，**不要求行尾**、不吞 `-->` 之后的同行正文
+     *      （`<!--mem-log ... --> 后文` → 只擦标记，留 ` 后文`）。
+     *    改这些 = 改「擦什么」，必须连闸门四处一起对齐（见上面 2026-11-28 的教训）。
      */
-    const MEM_STRIP_RE = /^[ \t]*<!--mem-(?:log|fact|note|fix)\b(?:(?!^[ \t]*<!--mem-)[\s\S]){0,5000}?-->[ \t]*$/gm
+    const MEM_STRIP_RE = /^<!--mem-log\b(?:(?!^<!--mem-log)[\s\S]){0,5000}?-->/gm
 
     /**
      * 「**假装是标记的命令式注释**」—— 2026-11-21 用户实报。
@@ -2915,18 +3220,15 @@ window.__ModuleLoader__.load({
      * 所以「行首的 <!--mem-xxx」后面跟的东西一定属于标记本身，不是正文。
      * 擦掉它不会伤到任何正常内容；写完后 MEM_STRIP_RE 会接手。
      *
-     * ⚠️ 2026-11-28 复核（待办 S）：**这条 `[\s\S]*$` 不要改，它是对的。**
-     *
-     * 待办原提议把尾巴改成 `[^\n]*$`，理由是「会吞掉后半段正文」。实测否决：
-     *   未闭合标记后面那些行**本来就属于标记正文**（它还在长，`- 第一点` 是
-     *   流水正文，不是用户可见内容）。改成 `[^\n]*$` 后这些行会**露在界面上**，
-     *   而现有用例「未闭合标记整段擦除」立刻变红 —— 那是真回归，不是误报。
-     *
-     * 真正该改的是上游 `MEM_STRIP_RE`（反引号导致完整标记漏擦）。
-     * 也就是说：**修完 ①，这条根本不需要动。**
-     * 教训：待办里写的修法也要先证伪一遍再照做。
+     * ⚠️ 保留「未闭合标记整段擦除」（不改成 `[^\n]*$`，否则流式正文会露出来），
+     *    但按 2026-12-27 A14/C16 规范收窄三处：
+     *    ① 行首严格 `^<!--mem-log\b`（不认缩进、不认旧 kind、不认半截 `<!--mem-l`）；
+     *    ② 正文 tempered `(?!^<!--mem-log)`：遇到下一条行首标记即停，不跨吞；
+     *    ③ 前置负向断言 `(?!(?:(?!^<!--mem-log)[\s\S])*?-->)`：本段内已有 `-->`
+     *       说明标记已闭合（交 MEM_STRIP_RE 只剥标记、保留 `-->` 后同行正文），
+     *       PARTIAL 不碰，避免吞掉后文。
      */
-    const MEM_PARTIAL_RE = /^[ \t]*<!--mem-(?:l(?:og)?|f(?:act|ix)?|n(?:ote)?)?[\s\S]*$/m
+    const MEM_PARTIAL_RE = /^<!--mem-log\b(?!(?:(?!^<!--mem-log)[\s\S])*?-->)(?:(?!^<!--mem-log)[\s\S])*/gm
 
     /**
      * 折叠统计：用来说明「守卫到底有没有在起作用」。
@@ -3005,33 +3307,31 @@ window.__ModuleLoader__.load({
       let removed = 0
       for (const node of targets) {
         const before = node.nodeValue
-        // 先擦完整的（可能一条回复里有多条）
-        let after = before.replace(MEM_STRIP_RE, '')
-        removed += (before.match(MEM_STRIP_RE) || []).length
-        // ★ 2026-11-21：再擦「假装是标记的命令式注释」（`<!-- 记忆写入命令：… -->`）。
-        //
-        // ⚠️ 必须**在完整标记之后**、**在未闭合尾巴之前**处理：
-        //   · 放在完整标记之前 → 不会冲突（两个正则的起头条件互斥），
-        //     但语义上「真标记优先」更清楚；
-        //   · 放在未闭合尾巴之后 → 那一步可能已经把 `-->` 之前的内容吃掉，
-        //     这条注释就再也匹配不上完整形态了。
-        const commentHits = after.match(MEM_COMMENT_LIKE_RE) || []
-        if (commentHits.length > 0) {
-          after = after.replace(MEM_COMMENT_LIKE_RE, '')
-          removed += commentHits.length
-        }
-        // 再擦没闭合的尾巴（流式输出中途）
-        //
-        // ⚠️ `skipPartial` 时跳过：同步快擦只处理**已经完整**的标记。
-        // 未闭合的还在变，此刻擦掉它会让下一段文字"跳"一下 —— 那正是
-        // 第四代抖动事故的成因。留给 400ms 那条延迟路径处理。
+        let after = before
+        // ⚠️ 2026-12-27 A14/C16：未闭合尾巴必须在完整标记**之前**处理。
+        //   PARTIAL 的 /gm + tempered 断言会在「未闭合 x + 完整 y」里只擦 x
+        //   （停在 y 的 `^<!--mem-log`），随后 MEM_STRIP_RE 擦 y，尾段保留；
+        //   若先擦 y，y 的 `-->` 消失，PARTIAL 就会把尾段一起吞掉。
+        //   `skipPartial` 时跳过：同步快擦只处理已经完整的标记（第六代防抖动）。
         if (opts.skipPartial !== true) {
+          MEM_PARTIAL_RE.lastIndex = 0
           const partial = MEM_PARTIAL_RE.exec(after)
           if (partial) {
             after = after.slice(0, partial.index) + after.slice(partial.index + partial[0].length)
             removed += 1
           }
         }
+        // 再擦完整的（可能一条回复里有多条）
+        let afterStrip = after.replace(MEM_STRIP_RE, '')
+        removed += (after.match(MEM_STRIP_RE) || []).length
+        // ★ 2026-11-21：再擦「假装是标记的命令式注释」（`<!-- 记忆写入命令：… -->`）。
+        //   与两条 mem-log 正则的起头条件互斥，放在完整标记之后保持「真标记优先」。
+        const commentHits = afterStrip.match(MEM_COMMENT_LIKE_RE) || []
+        if (commentHits.length > 0) {
+          afterStrip = afterStrip.replace(MEM_COMMENT_LIKE_RE, '')
+          removed += commentHits.length
+        }
+        after = afterStrip
         if (after === before) continue
         node.nodeValue = after
         // ⚠️ 2026-11-14 修：**不要 el.remove()**。
@@ -3326,6 +3626,12 @@ window.__ModuleLoader__.load({
       /** 本轮「持续有变化」的起点，用于兜底上限 */
       let pendingSince = 0
       let observer = null
+      /** 卸载标志：cleanup 后迟到的 start() 必须直接返回，不再碰 DOM / 建 observer */
+      let disposed = false
+      /** start() 只允许执行一次，避免重复触发创建第二个 observer */
+      let started = false
+      /** body 未就绪时挂的 DOMContentLoaded 回调；已触发或已移除时置空 */
+      let domReadyHandler = null
 
       /** 安静多久之后才擦（毫秒） */
       const QUIET_MS = 400
@@ -3341,31 +3647,19 @@ window.__ModuleLoader__.load({
        * 为什么要先判断再排队：页面平时一直在变（计时器、状态栏、光标），
        * 如果任何 mutation 都重置静止计时，「静止」永远等不到 ——
        * 那就又退回第四代的行为了。
+       *
+       * ⚠️ 2026-12-27 A14：与擦除谓词同一口径 ——
+       *   `^<!--mem-log\b` 严格行首标记（无缩进、只认 mem-log）或
+       *   `<!--` 后跟空格/Tab（命令式注释，与 MEM_COMMENT_LIKE_RE 一致）。
        */
+      const MARKER_HINT_RE = /^<!--mem-log\b|<!--[ \t]/m
       const hasMarker = (node) => {
         if (!node) return false
-        // ★ 2026-11-21：**必须同时认「命令式注释」**。
-        //
-        // ## 这是同一天撞到的第三次「改了一端、另一端没接上」
-        //
-        // 我改了 `acceptNode`、加了 `MEM_COMMENT_LIKE_RE`、接进了擦除循环 ——
-        // 但**漏了这个**。用户实测：DevTools 里擦除器装了、`首屏擦除 0 处`，
-        // 而正文里的 `<!-- 测试 -->` 照样露着。
-        //
-        // 原因：MutationObserver 收到新消息时**先问这里**
-        // （`if (hasCompleteMarker(n)) fastStrip(n)`）。
-        // 这里只认 `<!--mem-` → 返回 false → **根本没走到擦除那一步**。
-        //
-        // 我在「擦什么」上做对了，却死在「要不要擦」上。
-        // 判据（以后同类改动都要过）：**改了筛选条件，就把所有"先判断"的地方找齐** ——
-        // 本项目至少有四处：`acceptNode` / `hasMarker` / `hasCompleteMarker` / 两个正则。
         if (node.nodeType === 3) {
-          const v = node.nodeValue ?? ''
-          return v.includes('<!--mem-') || v.includes('<!-- ')
+          return MARKER_HINT_RE.test(node.nodeValue ?? '')
         }
         if (node.nodeType === 1) {
-          const v = node.textContent ?? ''
-          return v.includes('<!--mem-') || v.includes('<!-- ')
+          return MARKER_HINT_RE.test(node.textContent ?? '')
         }
         return false
       }
@@ -3389,7 +3683,7 @@ window.__ModuleLoader__.load({
        *    ⚠️ 别把它改成「只要有 `-->` 就算」：未闭合标记必须仍返回 false，
        *    否则快擦会去处理还在长的标记，第四代抖动的老路。
        */
-      const COMPLETE_MARKER_HINT = /(?:<!--mem-(?:log|fact|note|fix)\b|<!-- )[\s\S]*?-->/
+      const COMPLETE_MARKER_HINT = /(?:^<!--mem-log\b|<!--[ \t])[\s\S]*?-->/m
       const hasCompleteMarker = (node) => {
         if (!node) return false
         if (node.nodeType === 3) return COMPLETE_MARKER_HINT.test(node.nodeValue ?? '')
@@ -3524,6 +3818,8 @@ window.__ModuleLoader__.load({
       // document.body 在某些装载时机可能还没就绪 —— 等它出现再开始，
       // 否则首次全量扫描会静默跳过（表现为「擦除器装了但没作用」）。
       const start = () => {
+        if (disposed || started) return
+        started = true
         total += stripMemMarkers(document.body)
         if (total > 0) firstStripLogged = true
         console.log(
@@ -3566,10 +3862,21 @@ window.__ModuleLoader__.load({
       if (document.body) {
         start()
       } else {
-        document.addEventListener('DOMContentLoaded', () => { start() }, { once: true })
+        domReadyHandler = () => {
+          // 监听已触发（once 会由浏览器自动移除），清空引用供 cleanup 区分
+          domReadyHandler = null
+          start()
+        }
+        document.addEventListener('DOMContentLoaded', domReadyHandler, { once: true })
       }
 
       return () => {
+        if (disposed) return
+        disposed = true
+        if (domReadyHandler) {
+          document.removeEventListener('DOMContentLoaded', domReadyHandler, false)
+          domReadyHandler = null
+        }
         if (timer !== null) clearTimeout(timer)
         timer = null
         observer?.disconnect()

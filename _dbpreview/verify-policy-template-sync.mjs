@@ -38,15 +38,16 @@
  * `'D:/dsh-fatfishdream-memory/policy.md'`。
  * 现在一律从 `import.meta.url` 推仓库根；`policy.md` 的位置支持环境变量覆盖。
  *
- * ## 为什么这个脚本**不进** `run-all.mjs` 的 `SCRIPTS`（本机优先，刻意为之）
+ * ## 为什么这个脚本**在** `run-all.mjs` 的 `SCRIPTS` 里（本机优先，但不会让 clone 变红）
  *
  * 它读的是**本机的 `policy.md`**（`D:\dsh-fatfishdream-memory\policy.md`），
  * 那个文件不在仓库里、也不随 clone 分发。
- * 一旦放进 SCRIPTS，**任何人 clone 下来跑全量回归都会因为找不到它而红** ——
- * 那是把「环境缺件」误报成「代码坏了」，与 `verify-v3-schema` 当年踩过的坑同源。
+ * 但脚本在找不到 `policy.md` 时会打印跳过说明并 `process.exit(0)`（见下方「〇 前提」），
+ * **不会用断言失败来表达「环境缺件」** —— 所以登记进 `run-all.mjs` 的 `SCRIPTS`
+ * 也不会让 clone 下来跑全量回归的人变红，与 `verify-v3-schema` 当年踩过的坑区分开。
  *
- * 所以它留在**手动工具位**：本机开发时按需跑，用于确认「模板没被私人内容污染」。
- * ⚠️ 别因为它在 `_dbpreview/` 里就以为全量回归覆盖了它 —— 没有。
+ * 口径不变：**缺件 ≠ 代码问题**。本机有 `policy.md` 时，全量回归顺带校验「模板没被私人内容污染」；
+ * 本机开发时也可单独跑它查看逐条结果。
  */
 import { readFileSync, existsSync } from 'node:fs'
 import path from 'node:path'

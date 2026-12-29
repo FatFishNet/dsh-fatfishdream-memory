@@ -32,10 +32,10 @@
  * 用 ctx.inject 可选读取，缺失时对应能力自动退化，不会让整行插件不加载。
  */
 import { mkdir, readFile, readdir, stat, writeFile, rename, unlink, rm } from 'node:fs/promises'
-import { readFileSync, writeFileSync, statSync, statfsSync, appendFileSync, mkdirSync, rmSync, renameSync, unlinkSync } from 'node:fs'
+import { readFileSync, writeFileSync, statSync, statfsSync, appendFileSync, mkdirSync, rmSync, renameSync, unlinkSync, realpathSync, lstatSync } from 'node:fs'
 import { dirname, join, resolve, isAbsolute, basename, relative as relativePath } from 'node:path'
 import { homedir } from 'node:os'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { fileURLToPath } from 'node:url'
 
@@ -564,8 +564,55 @@ let rootMoveInFlight = false
  */
 let awaitEnhancementWrites = () => Promise.resolve()
 
+/**
+ * 迁移根目录前等待在途的收尾语（policy.md）写入落盘（A03，2026-12-28）。
+ * 由 apply 装配为 `heartbeatWriteQueue`；新请求在窗口内由 /heartbeat 直接 409。
+ */
+let awaitHeartbeatWrites = () => Promise.resolve()
+
 /** 窗口内已落旧库、还需补写进新库的写。 */
 const pendingReplay = []
+
+/**
+ * 迁移 journal（A03，2026-12-28）：`pendingReplay` 的磁盘副本。
+ *
+ * 为什么必须有：旧版把「切指针 → 关窗重放」放在内存里，指针一落盘、进程就崩
+ * 的话，重放账随进程一起消失，新根永远缺窗口里那几条写（`archive` 不可再生）。
+ * 现在在切指针**之前**先把账本原子写到目标根；启动时当前根里若有它，
+ * 按幂等键补齐（重放复用旧库行 id，重复重放不会多出行）。
+ */
+const MIGRATE_JOURNAL_FILE = '.dsh-migrate-journal.json'
+
+/** 最近一次迁移 journal 的位置（迁移是单飞的，一个槽够用）。 */
+let activeMigrateJournal = null
+
+/** 按规范化路径比较两个根（Windows 不区分大小写）。 */
+function sameRootPath(a, b) {
+  try {
+    const norm = (p) => (process.platform === 'win32' ? resolve(String(p)).toLowerCase() : resolve(String(p)))
+    return norm(a) === norm(b)
+  } catch {
+    return false
+  }
+}
+
+/** 删掉迁移 journal（单文件、尽力而为；只删目标根里的迁移账本，不碰源数据）。 */
+function removeMigrateJournal(file) {
+  if (typeof file !== 'string' || file === '') return false
+  try {
+    unlinkSync(file)
+    return true
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      migrateWindowLog('migrate-journal-remove-FAILED', {
+        file,
+        code: error?.code ?? null,
+        message: String(error?.message ?? error),
+      })
+    }
+    return false
+  }
+}
 
 /** 清空重放账并复位标志（开窗 / 放弃 / 重放出错时共用）。 */
 function clearMigrateWindow() {
@@ -586,69 +633,56 @@ function beginMigrateWindow() {
  *
  * @param {'log'|'archive'|'emotion'} kind - 要重放的行为
  * @param {object} payload - **原样**的调用参数（不要传已加工过的值）
+ * @param {number|null} [sourceId] - 这条写在旧库里的行 id（`logs` / `archive`）。
+ *   传入时它就是**幂等键**：切指针后崩溃、启动重放同一份 journal 时按主键
+ *   跳过已存在的行（见 replayMigrateItems）。
  * @returns {boolean} true = 已记入重放账；false = 不在窗口内，无需重放
  */
-function noteMigrateWindowWrite(kind, payload) {
+function noteMigrateWindowWrite(kind, payload, sourceId = null) {
   if (migratingWindow !== true) return false
-  pendingReplay.push({ kind, payload })
+  const sid = Number.isInteger(sourceId) && sourceId > 0 ? sourceId : null
+  pendingReplay.push({
+    kind,
+    payload,
+    sourceId: sid,
+    key: sid !== null ? `${kind}:${sid}` : `${kind}:${randomUUID()}`,
+  })
   migrateWindowLog('migrate-window-write-recorded', { kind, pending: pendingReplay.length })
   return true
 }
 
 /**
- * 关窗并处理重放账。
+ * 把取出的重放账逐条写进给定库。
  *
- * @param {object} dbStore - 当前库句柄（切库后传入的应是**新库**）
- * @param {boolean} success - 是否已成功切到新库
- * @returns {{replayed:number, failed:number, discarded:number}}
+ * 幂等：`sourceId` 是旧库里的主键（窗口内的写落旧库时拿到的 id）。
+ * 在目标库按同一主键插入；若该 id 已存在（说明上一次重放已经写过），跳过。
+ * 这样「切指针后崩溃 → 重启从 journal 重放」即使重复执行也不会多出行。
+ * 生产路径里 rebind 与重放之间没有 await，新库不会在重放前分配出这些 id。
  */
-function endMigrateWindow(dbStore, success) {
-  if (migratingWindow !== true) {
-    // 没开过窗就关：说明调用方漏了 begin，或 catch 被走了两次。
-    // 不抛错（迁移失败路径上抛错会更乱），但必须留痕。
-    migrateWindowLog('migrate-window-close-without-open', {
-      success,
-      pending: pendingReplay.length,
-    })
-    return { replayed: 0, failed: 0, discarded: 0 }
-  }
-  migratingWindow = false
-
-  if (success !== true) {
-    // 迁移失败：root 与 dbStore 都没真正切换，旧库仍是当前库，
-    // 数据本来就在里面 —— 丢掉重放账是**正确**的，不是丢数据。
-    const discarded = clearMigrateWindow()
-    migrateWindowLog('migrate-window-abort', {
-      discarded,
-      note: '迁移未成功，数据已在旧库，无需重放',
-    })
-    return { replayed: 0, failed: 0, discarded }
-  }
-
-  const queued = pendingReplay.splice(0, pendingReplay.length)
-  if (queued.length === 0) {
-    migrateWindowLog('migrate-window-close', { replayed: 0, failed: 0 })
-    return { replayed: 0, failed: 0, discarded: 0 }
-  }
-  if (dbStore === undefined || dbStore === null) {
-    // 新库没起来（记忆库不可用）：不能假装重放成功。
-    migrateWindowLog('migrate-window-replay-SKIPPED', {
-      pending: queued.length,
-      reason: 'dbStore 不可用（新库打不开？）',
-      note: '这些写仍在旧库，未丢，但新库里没有',
-    })
-    return { replayed: 0, failed: queued.length, discarded: 0 }
-  }
-
+function replayMigrateItems(dbStore, items) {
   let replayed = 0
+  let skipped = 0
   let failed = 0
-  for (const item of queued) {
+  for (const item of items) {
     try {
+      const sid = Number.isInteger(item?.sourceId) && item.sourceId > 0 ? item.sourceId : null
       if (item.kind === 'archive') {
-        dbStore.appendArchive(item.payload)
+        if (sid !== null && dbStore.getById?.('archive', sid)) {
+          skipped += 1
+          continue
+        }
+        dbStore.appendArchive({ ...item.payload, ...(sid !== null ? { id: sid } : {}) })
       } else if (item.kind === 'log') {
-        dbStore.appendLog(item.payload.scope, item.payload.text, item.payload.opts)
+        if (sid !== null && dbStore.getById?.('logs', sid)) {
+          skipped += 1
+          continue
+        }
+        dbStore.appendLog(item.payload.scope, item.payload.text, {
+          ...(item.payload.opts ?? {}),
+          ...(sid !== null ? { id: sid } : {}),
+        })
       } else if (item.kind === 'emotion') {
+        // emotion 没有「按主键静默跳过」的必要：recordEmotion 自己按文本查重（B13）。
         dbStore.recordEmotion(item.payload)
       } else {
         throw new Error(`未知的重放类型：${item.kind}`)
@@ -658,14 +692,180 @@ function endMigrateWindow(dbStore, success) {
       failed += 1
       // 逐条留痕而不是只报总数：重放失败要能定位到是哪一条。
       migrateWindowLog('migrate-window-replay-FAILED', {
-        kind: item.kind,
+        kind: item?.kind,
         message: String(error?.message ?? error),
         note: '该条仍在旧库，新库里没有',
       })
     }
   }
-  migrateWindowLog('migrate-window-close', { replayed, failed, queued: queued.length })
-  return { replayed, failed, discarded: 0 }
+  return { replayed, failed, skipped }
+}
+
+/**
+ * 提交前把窗口内已落旧库、尚未重放的那批写补进**新库**（A03）。
+ *
+ * 与 endMigrateWindow 不同：这里**不关窗**。调用方（migrateRoot 的提交段）
+ * 在「rebind 新库之后、切指针之前」同步执行它，这样崩溃在切指针之后时
+ * 新库已经含有窗口内的写。
+ */
+function flushMigrateWindowWrites(dbStore) {
+  if (migratingWindow !== true) return { replayed: 0, failed: 0, skipped: 0, queued: 0 }
+  const queued = pendingReplay.splice(0, pendingReplay.length)
+  if (queued.length === 0) return { replayed: 0, failed: 0, skipped: 0, queued: 0 }
+  if (dbStore === undefined || dbStore === null) {
+    migrateWindowLog('migrate-window-replay-SKIPPED', {
+      pending: queued.length,
+      reason: 'dbStore 不可用（新库打不开？）',
+      note: '这些写仍在旧库，未丢；提交会被中止，旧根保持可用',
+    })
+    return { replayed: 0, failed: queued.length, skipped: 0, queued: queued.length }
+  }
+  const rep = replayMigrateItems(dbStore, queued)
+  migrateWindowLog('migrate-window-flush', { ...rep, queued: queued.length })
+  return { ...rep, queued: queued.length }
+}
+
+/**
+ * 关窗并处理重放账。
+ *
+ * @param {object} dbStore - 当前库句柄（切库后传入的应是**新库**）
+ * @param {boolean} success - 是否已成功切到新库
+ * @returns {{replayed:number, failed:number, discarded:number, skipped:number}}
+ */
+function endMigrateWindow(dbStore, success) {
+  if (migratingWindow !== true) {
+    // 没开过窗就关：说明调用方漏了 begin，或 catch 被走了两次。
+    // 不抛错（迁移失败路径上抛错会更乱），但必须留痕。
+    migrateWindowLog('migrate-window-close-without-open', {
+      success,
+      pending: pendingReplay.length,
+    })
+    return { replayed: 0, failed: 0, discarded: 0, skipped: 0 }
+  }
+  migratingWindow = false
+  const journal = activeMigrateJournal
+  activeMigrateJournal = null
+
+  if (success !== true) {
+    // 迁移失败：root 与 dbStore 都没真正切换，旧库仍是当前库，
+    // 数据本来就在里面 —— 丢掉重放账是**正确**的，不是丢数据。
+    const discarded = clearMigrateWindow()
+    if (journal !== null) removeMigrateJournal(journal.path)
+    migrateWindowLog('migrate-window-abort', {
+      discarded,
+      note: '迁移未成功，数据已在旧库，无需重放',
+    })
+    return { replayed: 0, failed: 0, discarded, skipped: 0 }
+  }
+
+  const queued = pendingReplay.splice(0, pendingReplay.length)
+  if (queued.length === 0) {
+    if (journal !== null) removeMigrateJournal(journal.path)
+    migrateWindowLog('migrate-window-close', { replayed: 0, failed: 0, skipped: 0 })
+    return { replayed: 0, failed: 0, discarded: 0, skipped: 0 }
+  }
+  if (dbStore === undefined || dbStore === null) {
+    // 新库没起来（记忆库不可用）：不能假装重放成功。journal 留着，下次启动再试。
+    migrateWindowLog('migrate-window-replay-SKIPPED', {
+      pending: queued.length,
+      reason: 'dbStore 不可用（新库打不开？）',
+      note: '这些写仍在旧库，未丢，但新库里没有',
+    })
+    return { replayed: 0, failed: queued.length, discarded: 0, skipped: 0 }
+  }
+
+  const rep = replayMigrateItems(dbStore, queued)
+  if (rep.failed > 0) {
+    // 有失败条目：journal 留着，下次启动可以再补齐（幂等键保证不会重复）。
+    migrateWindowLog('migrate-window-close-with-failures', { ...rep, queued: queued.length })
+  } else {
+    if (journal !== null) removeMigrateJournal(journal.path)
+    migrateWindowLog('migrate-window-close', { ...rep, queued: queued.length })
+  }
+  return { replayed: rep.replayed, failed: rep.failed, discarded: 0, skipped: rep.skipped }
+}
+
+/**
+ * 把 `pendingReplay` 原子写到目标根（切指针之前；A03）。
+ * 只写目标根 —— 启动时当前根若指向了新根，才找得到它并补齐。
+ */
+async function persistMigrateJournal(sourceRoot, targetRoot) {
+  const path = join(targetRoot, MIGRATE_JOURNAL_FILE)
+  const journal = {
+    version: 1,
+    createdAt: new Date().toISOString(),
+    sourceRoot,
+    targetRoot,
+    items: pendingReplay.map((item) => ({ ...item })),
+  }
+  await atomicWrite(path, `${JSON.stringify(journal, null, 2)}\n`)
+  activeMigrateJournal = { path, sourceRoot, targetRoot }
+  migrateWindowLog('migrate-journal-persisted', { path, pending: journal.items.length })
+  return path
+}
+
+/**
+ * 启动时补齐上次迁移留下的 journal（A03）。
+ *
+ * 只在 `journal.targetRoot === 当前根` 时重放；若当前根还是 sourceRoot
+ * （指针未切 / 迁移中止），说明那批写在旧库里，直接删掉账本即可。
+ * 重放失败则保留 journal，下次启动再试。**同步**执行（dbStore 方法都是同步的）。
+ */
+function recoverMigrateJournal(root, dbStore, log = () => {}) {
+  const path = join(root, MIGRATE_JOURNAL_FILE)
+  let text
+  try {
+    text = readFileSync(path, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { found: false }
+    log('migrate-journal-read-FAILED', {
+      path,
+      code: error?.code ?? null,
+      message: String(error?.message ?? error),
+    })
+    return { found: false, error: 'read-failed' }
+  }
+  let journal = null
+  try {
+    journal = parseJson(text)
+  } catch (error) {
+    log('migrate-journal-CORRUPT', {
+      path,
+      message: String(error?.message ?? error),
+      note: '无法解析，保留原文件供人工检查；启动不因此失败',
+    })
+    return { found: true, error: 'corrupt' }
+  }
+  if (!journal || journal.version !== 1 || !Array.isArray(journal.items)) {
+    log('migrate-journal-INVALID', { path, note: '结构不符合 version=1，保留原文件' })
+    return { found: true, error: 'invalid' }
+  }
+  if (!sameRootPath(journal.targetRoot, root)) {
+    // 不是本根的账本（例如用户把旧目标目录又当成普通目录搬了）。不动。
+    log('migrate-journal-foreign', {
+      path,
+      journalTarget: journal.targetRoot,
+      currentRoot: root,
+    })
+    return { found: true, ignored: true }
+  }
+  if (sameRootPath(journal.sourceRoot, root)) {
+    removeMigrateJournal(path)
+    log('migrate-journal-stale-removed', { path, reason: '当前根仍是源根，迁移未提交' })
+    return { found: true, stale: true }
+  }
+  if (dbStore === undefined || dbStore === null) {
+    log('migrate-journal-replay-SKIPPED', {
+      path,
+      pending: journal.items.length,
+      reason: 'db-unavailable',
+    })
+    return { found: true, error: 'db-unavailable' }
+  }
+  const rep = replayMigrateItems(dbStore, journal.items)
+  log('migrate-journal-recovered', { path, ...rep, total: journal.items.length })
+  if (rep.failed === 0) removeMigrateJournal(path)
+  return { found: true, ...rep }
 }
 
 /**
@@ -847,14 +1047,33 @@ function resolveRoot(rawRoot, log) {
       ? isAbsolute(explicit) || explicit.startsWith('~')
       : true // Windows 上另外两个分支会处理，这里不干预
   const rejectOnPosix = explicit !== '' && explicit.toLowerCase() !== 'auto' && !IS_WINDOWS && !isPosixAcceptable
-  if (rejectOnPosix) {
+  // B08（2026-12-27）：显式 root 只认 auto / 绝对路径 / 精确 `~`、`~/...`、`~\...`。
+  //   之前 Windows 对任何相对路径（如 `dsh-memory`）直接 expandRoot → resolve() 到 cwd；
+  //   POSIX 上 `~foo` 因 `startsWith('~')` 放行，但 expandRoot 只展开 `~` 与 `~/`/`~\`，
+  //   `resolve('~foo')` 同样落进 cwd —— 两者都会把记忆建进工作区（硬约束 14）。
+  //   处理沿用 rejectOnPosix：丢弃非法显式值、打明确告警、走自动选址，不抛错拦住插件启动。
+  //   ⚠️ POSIX「是否绝对路径」仍只由上面的 isPosixAcceptable 把守，这里只收紧 `~` 形态
+  //   与 Windows 相对路径（faultinject-posix-paths.mjs ⑥ 依赖这一点）。
+  const hasExplicit = explicit !== '' && explicit.toLowerCase() !== 'auto'
+  const isExactTilde = explicit === '~' || explicit.startsWith('~/') || explicit.startsWith('~\\')
+  const rejectInvalidExplicit =
+    !rejectOnPosix && hasExplicit &&
+    ((IS_WINDOWS && !isExactTilde && !isAbsolute(explicit)) ||
+      (!IS_WINDOWS && explicit.startsWith('~') && !isExactTilde))
+  if (rejectInvalidExplicit) {
+    log?.(
+      `[dsh-memory] 配置里的记忆根目录不是受支持的绝对路径（${explicit}），已忽略它并改用自动选址 —— ` +
+        `相对路径或 ~foo 这类写法会被 resolve() 解析进当前工作区，违反「记忆不能在工作区」的安全边界。` +
+        `请改成绝对路径、'~'、'~/...'、'~\\...' 或 'auto'。`,
+    )
+  } else if (rejectOnPosix) {
     log?.(
       `[dsh-memory] 配置里的记忆根目录不是当前系统可用的绝对路径（${explicit}），` +
         `当前系统不是 Windows。已忽略它并改用自动选址 —— ` +
         `否则会把这个路径当相对路径，把记忆建进当前工作区里。` +
         `请在配置里改成绝对路径（如 /Users/<你>/...）、'~/...' 或 'auto'。`,
     )
-  } else if (explicit !== '' && explicit.toLowerCase() !== 'auto') {
+  } else if (hasExplicit) {
     const resolved = expandRoot(explicit)
     if (isSystemDriveTarget(resolved)) {
       log?.(
@@ -1061,6 +1280,67 @@ function isInside(root, target) {
   // 必须只在两个点**独立成段**时才算上跳（`..` 本身，或后接 `/`、`\`）。
   //   2026-11-16 实测：`isInside('D:/a', 'D:/a/..backup')` 旧写法返回 false（错）。
   return rel === '' || (!/^\.\.($|[\\/])/.test(rel) && !isAbsolute(rel))
+}
+
+/**
+ * 真实路径规范化（B11）：已存在部分走 realpath 解析 junction / 符号链接；
+ * 目标不存在时，对最近已存在祖先做 realpath 再拼回剩余路径段。
+ *
+ * `isInside` 本身只做词法比较，Windows junction / 符号链接可以让「root 外的路径」
+ * 实际落回 root 内部（或反过来），绕过迁移守卫把数据写回旧记忆树。
+ * 所以迁移 / 搬家 / 沙盒判据在调用 `isInside` 前，先把两边都过一遍本函数。
+ *
+ * realpath 失败（断链 / 权限 / 盘离线）时退回 resolve() 的词法结果，不抛错 ——
+ * 守卫是安全加固，不能让正常路径因探测失败而崩。
+ */
+function resolveRealPath(input) {
+  const abs = resolve(input)
+  let cur = abs
+  const tail = []
+  for (;;) {
+    try {
+      const real = realpathSync(cur)
+      return tail.length === 0 ? real : join(real, ...tail.reverse())
+    } catch (error) {
+      if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
+        const parent = dirname(cur)
+        if (parent === cur) return abs
+        tail.push(basename(cur))
+        cur = parent
+        continue
+      }
+      return abs
+    }
+  }
+}
+
+/**
+ * 拒绝目标路径本身或其任一祖先是 junction / 符号链接（B11）。
+ *
+ * 只看 realpath 是否落回 root 不够：链接此刻可能指向外部，但链接本身可被改指向，
+ * 且 mkdir / copyTree 会顺着链接写入。迁移 / 搬家入口一律不接受链接路径。
+ * 不存在的段本身不可能是链接，但仍要继续向上查祖先 ——
+ * 目标常是不存在的子路径，其父目录才可能是 junction。
+ */
+function assertNoPathLinks(input) {
+  let cur = resolve(input)
+  for (;;) {
+    let isLink = false
+    try {
+      isLink = lstatSync(cur).isSymbolicLink()
+    } catch (error) {
+      // 这一段不存在（ENOENT）或父级不是目录（ENOTDIR）：继续向上查祖先，
+      // 因为目标可能是不存在的子路径，其父目录才是 junction。
+      // 其它错误（权限 / 盘离线）无法判定，停止上溯。
+      if (!error || (error.code !== 'ENOENT' && error.code !== 'ENOTDIR')) return
+    }
+    if (isLink) {
+      throw new Error(`目标路径包含 junction / 符号链接，拒绝迁移：${cur}`)
+    }
+    const parent = dirname(cur)
+    if (parent === cur) return
+    cur = parent
+  }
 }
 
 function byteLength(text) {
@@ -1300,6 +1580,30 @@ function makeMessageKey(session, payload) {
 }
 
 /**
+ * C33 / D05：非文本消息（图片/附件）的 archive 占位文本。
+ *
+ * 只读 block.type 做计数，不读取 attachment / data 等字段 ——
+ * 占位里绝不带附件本体、二进制或 base64。
+ * 返回 null 表示这条消息里没有图片/附件块，调用方保持原有「空文本不归档」行为。
+ *
+ * @param {unknown} content 消息 content 块数组
+ * @returns {string|null}
+ */
+function attachmentArchivePlaceholder(content) {
+  if (!Array.isArray(content)) return null
+  const counts = new Map()
+  for (const block of content) {
+    const type = block?.type
+    if (type !== 'image' && type !== 'file' && type !== 'attachment') continue
+    counts.set(type, (counts.get(type) ?? 0) + 1)
+  }
+  if (counts.size === 0) return null
+  const labels = { image: '图片', file: '文件', attachment: '附件' }
+  const parts = [...counts].map(([type, n]) => `${labels[type] ?? type}×${n}`)
+  return `[非文本消息占位：仅含${parts.join('、')}，未保存附件本体]`
+}
+
+/**
  * 按 UTF-8 字节上限截断，且保证不切断字符。
  *
  * ⚠️ 这里必须按**完整字符**边界回退。旧实现只跳过了末尾的续接字节，
@@ -1501,6 +1805,95 @@ async function isDirectoryPath(path) {
   } catch {
     return false
   }
+}
+
+/**
+ * A05：显式 `scope` 的最小合法性校验（纯函数，便于回归与后续审计复用）。
+ *
+ * 拒绝四类值：空/纯空白、超长（>128 UTF-16 码元）、控制字符、
+ * 以及全局规则保留值 `__global__`（流水不该写进全局规则 scope）。
+ *
+ * 注意：这里**不要求** scope 已登记在 `state.projects` —— 显式 scope 的本意
+ * 就是「人不在项目里也要补一条」，只挡住会污染库的非法名字。
+ */
+export function validateLogScopeName(scope) {
+  if (typeof scope !== 'string') return false
+  const name = scope.trim()
+  if (name === '' || name.length > 128) return false
+  if (/[\x00-\x1f\x7f]/.test(name)) return false
+  if (name === '__global__') return false
+  return true
+}
+
+/**
+ * B06：scope 名校验的公共入口（长度 / 控制字符 / 保留名）。
+ *
+ * 直接复用 A05 的 `validateLogScopeName`，保证「/log 显式 scope」与
+ * 「/scope/rename 的 from/to」走**同一套规则**：空、超过 128 UTF-16 码元、
+ * 含控制字符、或等于保留值 `__global__` 一律拒绝。
+ *
+ * 不要求 scope 已登记在 `state.projects` —— 显式 scope 的本意就是
+ * 「人不在项目里也要补一条」。前端 `client.js` 的 `validateScopeName`
+ * 镜像同一组规则（上限 128），改这里必须同步改前端。
+ */
+export function validateScopeName(scope) {
+  return validateLogScopeName(scope)
+}
+
+/**
+ * C26：`/log` 的 `sessionId` 合法性校验（纯函数）。
+ *
+ * 真实 DSH 会话 id 形如 `session-1c419e4d-a1d2-4402-b411-6640da935f99`
+ * （`session-` + UUID，长度固定 44；见 `docs/DECISIONS.md` 2026-11-14 附近
+ * 的实测记录）。这里只做格式与长度闸门，**不**把它当真实会话的充分条件：
+ * 请求体可伪造任何 uuid，是否真实由 `/log` 的会话生命周期 Map 判定。
+ */
+const SESSION_ID_MAX_LEN = 44
+function isValidSessionId(sid) {
+  if (typeof sid !== 'string' || sid === '' || sid.length > SESSION_ID_MAX_LEN) return false
+  return /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sid)
+}
+
+/**
+ * C26：按会话分键的状态 Map 的硬上界（防御性兜底）。
+ *
+ * 正常路径只对真实会话建键且 `turn/end` / `turn-stopping` 会清理；
+ * 但任何一处判定失效都不该让进程内存被任意 sid 撑爆。超限时按
+ * Map 插入顺序淘汰最旧的键。
+ */
+const SESSION_STATE_LIMIT = 1024
+function capSessionMap(map, limit) {
+  if (!map || typeof map.delete !== 'function' || typeof map.keys !== 'function') return 0
+  if (!Number.isInteger(limit) || limit <= 0) return 0
+  let dropped = 0
+  while (map.size > limit) {
+    const oldest = map.keys().next().value
+    map.delete(oldest)
+    dropped++
+  }
+  return dropped
+}
+
+/**
+ * D07 / C26：内部补记请求的请求头名与校验。
+ *
+ * `runBackfillTask` 与 `/log` 在同一进程、同一 `apply` 闭包里，因此用
+ * 进程内随机生成的 nonce 作为凭据：只有真正由本插件发出的补记请求
+ * 才带这个头。请求体里的 `backfill: true` 不再被采信（可被任意伪造）。
+ * 比较用 `timingSafeEqual`，且 nonce 不出现在任何响应/诊断/状态里。
+ */
+const BACKFILL_AUTH_HEADER = 'x-dsh-memory-backfill'
+function isInternalBackfillRequest(req, nonce) {
+  if (typeof nonce !== 'string' || nonce === '') return false
+  const headers = req?.headers
+  if (!headers || typeof headers !== 'object') return false
+  let raw = headers[BACKFILL_AUTH_HEADER] ?? headers['X-DSH-Memory-Backfill']
+  if (Array.isArray(raw)) raw = raw[0]
+  if (typeof raw !== 'string' || raw === '') return false
+  const given = Buffer.from(raw, 'utf8')
+  const expected = Buffer.from(nonce, 'utf8')
+  if (given.length !== expected.length) return false
+  return timingSafeEqual(given, expected)
 }
 
 /**
@@ -2016,8 +2409,12 @@ function readCached(path) {
     const hit = syncCache.get(path)
     if (hit !== undefined && hit.mtimeMs === info.mtimeMs && hit.size === info.size) return hit.text
     const text = readFileSync(path, 'utf8')
-    syncCache.set(path, { mtimeMs: info.mtimeMs, size: info.size, text })
-    return text
+    // 2026-12-27 A08：记事本等保存的 policy.md（及 JSON）可能带 UTF-8 BOM，
+    // 首字符 U+FEFF 会让 `^#{1,2}` 小节锚点整段失配（全局规则/心跳静默消失）。
+    // 在统一读入口剥掉至多一个前导 BOM；只读不改盘，用户文件原样保留（硬约束 9）。
+    const cleaned = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text
+    syncCache.set(path, { mtimeMs: info.mtimeMs, size: info.size, text: cleaned })
+    return cleaned
   } catch (error) {
     if (error && error.code === 'ENOENT') {
       syncCache.delete(path)
@@ -2065,7 +2462,7 @@ const HEARTBEAT_LEGACY_RE = /^[ \t]*-[ \t]*每轮(?:回复)?的?结尾[^\n]*$/m
  * 让调用方能对第二种情况打日志。
  */
 function parseHeartbeatFromPolicy(text) {
-  const src = String(text ?? '').replace(/\r\n?/g, '\n')
+  const src = String(text ?? '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
   const lines = src.split('\n')
 
   // ① 新句式：含固定起点短语的那一行
@@ -2176,7 +2573,7 @@ function pickHeartbeatBlockRe(text) {
 
 /** 是否存在收尾语行（新句式或旧句式都算）。 */
 function hasHeartbeatLine(text) {
-  const src = String(text ?? '').replace(/\r\n?/g, '\n')
+  const src = String(text ?? '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
   return src.split('\n').some(
     (line) => line.includes(HEARTBEAT_START) || HEARTBEAT_LEGACY_RE.test(line),
   )
@@ -2205,7 +2602,10 @@ function hasHeartbeatLine(text) {
  * 所以插入点改成「该段最后一条 `- ` 规则的末尾」—— 新行排在末尾，
  * 永远够不到第 2 行。
  *
- * @returns {{ insertAt: number } | null} 字符偏移；找不到标题时返回 null
+ * @returns {{ insertAt: number, eol: string, leadingEol: string } | null}
+ *   字符偏移 + 文件换行符 + 写新行前需补的换行符；找不到标题时返回 null
+ *   （B09：`insertAt` 始终是对原始 `text` 的精确偏移；末尾无换行时由 `leadingEol`
+ *   保证新行落在下一行行首，而不是粘到最后一条规则上）
  */
 function locateRulesSection(text) {
   const raw = String(text ?? '')
@@ -2235,7 +2635,9 @@ function locateRulesSection(text) {
   // 1) 找标题行
   let head = -1
   for (let i = 0; i < lines.length; i++) {
-    if (/^#{1,2}\s*.*给模型的规则/.test(lines[i])) {
+    // A08：只在标题匹配时容忍首行 BOM，`raw` 与偏移保持原样，
+    // 调用方直接 slice 原始 `current` 时 insertAt 仍精确对齐。
+    if (/^\uFEFF?#{1,2}\s*.*给模型的规则/.test(lines[i])) {
       head = i
       break
     }
@@ -2272,7 +2674,14 @@ function locateRulesSection(text) {
     offset += lines[i].length
     if (i < seps.length) offset += seps[i].length
   }
-  return { insertAt: Math.min(offset, raw.length), eol: seps[0] ?? '\n' }
+  // ⚠️ B09：`split` 的 seps 恒比 lines 少 1，所以 `insertLine >= lines.length`
+  // 等价于「插入点落在文件末尾且原文最后一行没有换行符」。此时若直接把新行
+  // 拼在 insertAt，会粘到最后一条规则/标题上（`- 最后一条- 收尾语…`）。
+  // 由定位函数统一给出 `leadingEol`，调用方先补它再写新行 = 下一行行首；
+  // 不改变 insertAt 的 CRLF 偏移语义，也不动 A08 的 BOM 容忍。
+  const eol = seps[0] ?? '\n'
+  const leadingEol = insertLine >= lines.length ? eol : ''
+  return { insertAt: Math.min(offset, raw.length), eol, leadingEol }
 }
 
 // ---------------------------------------------------------------- 模板
@@ -2358,16 +2767,17 @@ const POLICY_TEMPLATE = `## 给模型的规则
 **脚本不存在时**（新工作区首轮可能还没生成）才退回长命令：
 
 \`\`\`powershell
-Invoke-RestMethod -Method Post "$env:DSH_WEB_URL/api/dsh-memory/log" \`
-  -ContentType 'application/json' \`
-  -Body (@{
+$body = @{
     text      = '正文'
     topic     = '开发日志'
     summary   = '≤35 字概述'
     keywords  = '词A｜词B'
     sessionId = $env:DSH_SESSION_ID
     cwd       = (Get-Location).Path
-  } | ConvertTo-Json)
+}
+Invoke-RestMethod -Method Post "$env:DSH_WEB_URL/api/dsh-memory/log" \`
+  -ContentType 'application/json; charset=utf-8' \`
+  -Body ([System.Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json)))
 \`\`\`
 
 脚本由插件在**该工作区第一次对话时**自动生成，判据是 \`log.ps1\` 是否存在
@@ -2688,7 +3098,7 @@ const EMOJI = [
 const NEGATIONS = ['不', '没', '别', '无', '未', '不要', '不是', '不算', '不怎么', '毫无']
 
 const NON_NEGATION_PHRASES = [
-  '非常', '不错', '不太', '不好意思', '没关系', '没事', '不错过',
+  '非常', '不错', '不好意思', '没关系', '没事', '不错过',
   '别有', '无线', '无数', '无论', '未来', '无比', '无妨',
   '特别', '除非', '非但',
 ]
@@ -2701,6 +3111,10 @@ const INTENSIFIERS = [
 const DIMINISHERS = [
   { words: ['有点', '稍微', '略微', '些许', '几分'], factor: 0.6 },
   { words: ['还算', '勉强', '凑合'], factor: 0.5 },
+  // A13：「不太」是否定 + 弱化的合体（「我不太喜欢」≠「我非常喜欢」）。
+  // 它不在 NON_NEGATION_PHRASES 里（negatedBefore 仍按「不」判否定），
+  // 这里先于 INTENSIFIERS 命中，避免其中的「太」被当成加强词反向放大。
+  { words: ['不太'], factor: 0.5 },
   // 2026-11-15 加：「部分」「一半」「局部」这类**完成度**限定。
   //
   // 实测漏判：「部分搞定了，剩下的明天做」被判成 strong 喜悦（0.8）。
@@ -2758,8 +3172,13 @@ const WEAK_CUES = [
 /** 反讽标记词：出现在句子里时，「正面词」的可信度大幅下降。 */
 const IRONY_MARKERS = [
   '可真', '倒是', '真好意思', '真会', '真行', '呵呵', '真棒呢', '厉害了呢',
-  '好得很', '谢谢啊', '谢了啊', '真贴心', '真周到', '辛苦了呢', '真是辛苦',
+  '好得很',
 ]
+
+// A13：常规礼貌语（谢谢啊/谢了啊/真贴心/真周到/辛苦了呢/真是辛苦）
+// 单独出现不能算反讽 —— 真诚道谢会被记成吐槽 0.8。
+// 需要反讽时由「可真/倒是/呵呵/好得很」这类明确标记触发，
+// 或由「负面语境 + 下方的非礼貌类正面字面词」共现触发。
 
 /** 负面语境词：和正面词共现时，提示可能是在反讽。 */
 const NEGATIVE_CONTEXT = [
@@ -2780,8 +3199,11 @@ const NEGATIVE_CONTEXT = [
  */
 const POSITIVE_SURFACE = [
   '开心', '高兴', '棒', '好得', '厉害', '优秀', '完美', '满意', '舒坦',
-  '谢谢', '感谢', '辛苦', '贴心', '周到', '会安排', '真行', '真好',
+  '会安排', '真行', '真好',
 ]
+
+// A13：谢谢/感谢/辛苦/贴心/周到 不再作为反讽的「正面字面词」证据。
+// 否则「报错修好了，谢谢」会因 负面语境「报错」+ 正面「谢谢」被误判反讽。
 
 /**
  * 反讽检测（规则版，只覆盖字面特征明显的 case）。
@@ -2795,7 +3217,7 @@ const POSITIVE_SURFACE = [
  * 才判反讽，就会出现「明明有反讽标记却检测不到」的盲区。
  *
  * 规则能识别两种可观察信号，任一成立即判反讽：
- *   1. 句中出现反讽标记词（可真 / 倒是 / 呵呵 / 谢谢啊 / 好得很）
+ *   1. 句中出现反讽标记词（可真 / 倒是 / 呵呵 / 好得很）
  *   2. 句中出现负面语境词（周六 / 加班 / 又崩了）且同时有正面字面词
  *
  * 更深的反讽（客套、压抑、委婉否定）需要语义理解，规则做不到 ——
@@ -2826,6 +3248,13 @@ function looksIronic(text) {
  *
  * 现在的规则：引号内容只有在**紧跟元指称标记**（文案/这个词/字样…）
  * 或本身很短（≤6 字）且是纯词语时才剥离；否则保留，按正常表达参与判定。
+ *
+ * C30：配对方式改为线性扫描 —— 每类引号一次只配「开引号 → 紧接着的闭引号」，
+ * 不再用 `[^\n]{1,40}` 贪婪正则跨引号配对。旧实现里长引文（>40 字）自己
+ * 配不上对时，它的收尾引号会被当成下一对的开头，把夹在中间的真实情绪词
+ * （如长引文之后的「好开心」）连同短引号一起当「被讨论的词」删掉。
+ * 配对后的改写规则与旧语义一致：只改写单行、1..40 字（按码点）的内容；
+ * 长引文、含换行、空引号原样保留；未闭合的引号也原样保留。
  */
 function stripNoise(text) {
   const fence = String.fromCharCode(96, 96, 96)
@@ -2837,26 +3266,61 @@ function stripNoise(text) {
 
   // 逐类引号处理：只在"明显是在讨论这个词"时才剥掉。
   const quotePairs = [
-    [/"/gu, /"/gu],
-    [/「/gu, /」/gu],
-    [/《/gu, /》/gu],
-    [/\u201c/gu, /\u201d/gu],
-    [/\u2018/gu, /\u2019/gu],
+    ['"', '"'],
+    ['「', '」'],
+    ['《', '》'],
+    ['\u201c', '\u201d'],
+    ['\u2018', '\u2019'],
   ]
   for (const [open, close] of quotePairs) {
-    out = out.replace(
-      new RegExp(`(${open.source})([^\\n]{1,40})(${close.source})`, 'gu'),
-      (whole, _o, inner, _c, offset) => {
-        const after = out.slice(offset + whole.length, offset + whole.length + 8)
-        // 紧跟元指称标记 → 是在讨论这个词
-        if (MENTION_MARKERS.some((marker) => after.includes(marker))) return ' '
-        // 很短且像术语（无空格无标点）→ 也按被讨论处理
+    // 先线性扫描出这一组配对。同形引号（"）按出现顺序两两成对；
+    // 异形引号用栈处理嵌套，只保留最外层配对，内层引号随外层内容原样保留。
+    const pairs = []
+    if (open === close) {
+      let openAt = -1
+      for (let i = 0; i < out.length; i += 1) {
+        if (out[i] !== open) continue
+        if (openAt === -1) openAt = i
+        else {
+          pairs.push([openAt, i])
+          openAt = -1
+        }
+      }
+    } else {
+      const stack = []
+      for (let i = 0; i < out.length; i += 1) {
+        if (out[i] === open) stack.push(i)
+        else if (out[i] === close && stack.length > 0) {
+          const openAt = stack.pop()
+          if (stack.length === 0) pairs.push([openAt, i])
+        }
+      }
+    }
+    if (pairs.length === 0) continue
+
+    let rebuilt = ''
+    let cursor = 0
+    for (const [openAt, closeAt] of pairs) {
+      rebuilt += out.slice(cursor, openAt)
+      const inner = out.slice(openAt + open.length, closeAt)
+      const spanLength = [...inner].length
+      // 与旧正则 `[^\n]{1,40}` 同口径：空引号 / 含换行 / 超 40 字都不改写
+      if (spanLength >= 1 && spanLength <= 40 && !inner.includes('\n')) {
+        const after = out.slice(closeAt + close.length, closeAt + close.length + 8)
         const trimmed = inner.trim()
-        if (trimmed.length <= 6 && !/[\s，。！？、；：,.!?;:]/u.test(trimmed)) return ' '
+        // 紧跟元指称标记 → 是在讨论这个词
+        if (MENTION_MARKERS.some((marker) => after.includes(marker))) rebuilt += ' '
+        // 很短且像术语（无空格无标点）→ 也按被讨论处理
+        else if (trimmed.length <= 6 && !/[\s，。！？、；：,.!?;:]/u.test(trimmed)) rebuilt += ' '
         // 否则保留内容参与判定
-        return ` ${trimmed} `
-      },
-    )
+        else rebuilt += ` ${trimmed} `
+      } else {
+        rebuilt += out.slice(openAt, closeAt + close.length)
+      }
+      cursor = closeAt + close.length
+    }
+    rebuilt += out.slice(cursor)
+    out = rebuilt
   }
   return out.trim()
 }
@@ -2991,6 +3455,13 @@ function analyzeEmotion(raw) {
   const text = stripNoise(raw)
   if (text === '') return empty
 
+  // A13：转折权重必须在 capScore 之前并入 modifier。
+  // 否则弱词基础强度 < 强阈值的封顶承诺会被 ×1.4 顶穿
+  // （「不行，但是很有意思」曾被判成 strong 0.854）。
+  const segments = splitByAdversative(text)
+  const segmentCut = segments.length > 1 ? segments[0].text.length : text.length
+  const weightAt = (pos) => (pos >= segmentCut ? segments[segments.length - 1].weight : 1)
+
   const best = new Map()
   const record = (cls, score, evidence) => {
     const previous = best.get(cls)
@@ -3021,7 +3492,7 @@ function analyzeEmotion(raw) {
           continue
         }
 
-        const modifier = modifierBefore(text, at)
+        const modifier = modifierBefore(text, at) * weightAt(at)
         // 后置限定词（「成功了一半」的「一半」）与前置程度副词相乘。
         // 必须在 capScore 之前乘进去：capScore 会用**基础强度**判断它算不算弱信号，
         // 若在它之后再乘，0.8×0.45=0.36 仍会被当成「基础强度 0.8 的强信号」。
@@ -3046,24 +3517,13 @@ function analyzeEmotion(raw) {
       const at = lower.indexOf(word)
       if (at === -1) continue
       if (negatedBefore(lower, at, 6)) continue
-      record(entry.cls, Math.min(1, entry.i * modifierBefore(lower, at, 6)), word)    }
+      record(entry.cls, Math.min(1, entry.i * modifierBefore(lower, at, 6) * weightAt(at)), word)
+    }
   }
 
   for (const entry of EMOJI) {
     const match = entry.re.exec(text)
-    if (match !== null) record(entry.cls, entry.i, match[0])
-  }
-
-  const segments = splitByAdversative(text)
-  if (segments.length > 1) {
-    for (const [cls, hit] of best) {
-      const plain = hit.evidence.replace(/^不/, '')
-      for (let i = 1; i < segments.length; i += 1) {
-        if (segments[i].text.includes(plain)) {
-          best.set(cls, { ...hit, score: Math.min(1, hit.score * segments[i].weight) })
-        }
-      }
-    }
+    if (match !== null) record(entry.cls, Math.min(1, entry.i * weightAt(match.index)), match[0])
   }
 
   const hits = [...best.values()].sort((left, right) => right.score - left.score)
@@ -3524,7 +3984,8 @@ export function createStore(config) {
         // ⚠️ 用**文件自己的换行符**（`seg.eol`），不要硬写 `\n`。
         //    本机 policy.md 是 CRLF；混进孤立 LF 会让文件变成混合换行，
         //    后续按 `\r?\n` 切行的代码仍然能读，但 diff/编辑器会显示异常。
-        updated = `${before}${newLine}${seg.eol}${after}`
+        //    B09：末尾无尾随换行时先补 `seg.leadingEol`，否则新行粘到最后一条规则上。
+        updated = `${before}${seg.leadingEol}${newLine}${seg.eol}${after}`
       } else {
         // 连「给模型的规则」标题都找不到 —— 退回文件末尾（不动任何已有行）
         updated = `${current.trimEnd()}\n\n${newLine}\n`
@@ -3781,8 +4242,12 @@ export function createStore(config) {
     const base = slugify(name)
     if (base === '') return undefined
     const claimed = state?.projects?.[base]
+    // A07：state.json 是用户可编辑的，`claimed.cwd` 可能是 null / 数字 / 对象。
+    // 裸 `resolve(claimed.cwd)` 会抛 TypeError，把归档与注入一起带塌。
+    // 非字符串/空值一律视为「没有冲突登记」，按 base 解析（语义与缺 cwd 一致）。
+    const claimedCwd = typeof claimed?.cwd === 'string' && claimed.cwd.trim() !== '' ? claimed.cwd : null
     const key =
-      claimed !== undefined && claimed.cwd !== undefined && resolve(claimed.cwd) !== resolve(cwd)
+      claimedCwd !== null && resolve(claimedCwd) !== resolve(cwd)
         ? `${base}-${shortHash(cwd)}`
         : base
     const entry = state?.projects?.[key]
@@ -3791,7 +4256,9 @@ export function createStore(config) {
     //    否则它的规则/流水会和全局规则混在同一个 scope 里，且无法单独管理。
     const rawScope = typeof entry?.scope === 'string' && entry.scope !== '' ? entry.scope : key
     const scope = avoidReservedScope(rawScope)
-    return { key, name, scope, dir: projectDir(key, state) }
+    // `dir` 同样可能坏成非字符串，join(root, dir) 会抛；坏值退回默认目录。
+    const dir = typeof entry?.dir === 'string' ? entry.dir : defaultProjectDir(key)
+    return { key, name, scope, dir }
   }
 
   async function registerProject(cwd) {
@@ -4089,6 +4556,51 @@ export function createStore(config) {
   }
 
   /**
+   * C27（硬约束 14 / D04 A）：找出包含 target 的**已登记工作区**。
+   *
+   * 登记口径 = `state.projects[*].cwd`（registerProject 写入的 `resolve(cwd)`）。
+   * 命中条件含**相等**（目标就是工作区）与**嵌套**（工作区子目录）。
+   * 除词法比较外再做一遍 realpath 比较：外部 junction / 符号链接指进工作区时，
+   * 词法上看不出越界，必须拿解析后的路径判断（与 B11 的路径守卫同口径）。
+   * resolveRealPath 在 realpath 失败（断链 / 权限 / 盘离线）时退回 resolve 的词法
+   * 结果，不会把合法目标误拒；state 里坏掉的 cwd（非字符串 / 空 / 相对路径）直接
+   * 跳过，避免一份脏 state 让所有迁移都失败。
+   *
+   * @returns {{key: string, cwd: string} | null}
+   */
+  function findRegisteredWorkspaceContaining(target, state) {
+    const projects =
+      state && typeof state === 'object' && state.projects && typeof state.projects === 'object'
+        ? state.projects
+        : {}
+    const targetReal = resolveRealPath(target)
+    for (const [key, entry] of Object.entries(projects)) {
+      const cwd = typeof entry?.cwd === 'string' ? entry.cwd.trim() : ''
+      if (cwd === '' || !isAbsolute(cwd)) continue
+      if (isInside(cwd, target) || isInside(resolveRealPath(cwd), targetReal)) {
+        return { key, cwd }
+      }
+    }
+    return null
+  }
+
+  /**
+   * C27 守卫入口：目标落在已登记工作区内部（含相等 / 嵌套）直接拒绝（D04 选 A）。
+   * 错误带 `code`，路由据此返回明确的 4xx；调用方必须在任何迁移写操作之前调用。
+   */
+  async function assertRootTargetOutsideWorkspaces(targetRaw) {
+    const target = expandRoot(targetRaw)
+    const hit = findRegisteredWorkspaceContaining(target, await readState())
+    if (hit === null) return
+    const error = new Error(
+      `目标落在已登记工作区内部（${hit.key}：${hit.cwd}），拒绝迁移：` +
+        `记忆根目录必须留在工作区之外（硬约束 14）。请换一个不在任何工作区内的路径。`,
+    )
+    error.code = 'TARGET_IN_REGISTERED_WORKSPACE'
+    throw error
+  }
+
+  /**
    * 迁移整个根目录，并把所有项目一起收进新根。
    *
    * 设计取舍：GUI 的「整体迁移」语义就是「所有东西一起走」，
@@ -4113,32 +4625,61 @@ export function createStore(config) {
    * ## ⚠️ 源目录：本函数**绝不删除任何东西**（2026-11-28 核实并写死）
    *
    * 顺序永远是「读源 → 写目标」，源侧只出现在 `readBytesIfExists` / `readdir`
-   * 这类只读位置。函数体内 `rm` / `unlink` / `rmSync` **一个都没有**
-   *（全仓的递归删除只在 `_dbpreview/` 的临时目录里，生产码零递归删除）。
+   * 这类只读位置。函数体内**唯一的删除调用是目标根下哨兵文件的单文件 `unlink`**
+   *（不递归；见下），源侧零删除（全仓生产码零递归删除）。
    * 所以迁移失败时：**新根可能残缺，源根必定完好**。
    * 这条要写在这里，是因为它正是路由层失败提示里「源目录没有改动」的依据 ——
    * 改这里之前先确认它仍然成立。
    *
-   * ## ⚠️ 反向：本函数**刻意不清理失败后的目标目录**
+   * ## 目标半成品与幂等重试（待办 B2，2026-12-27 实现）
    *
-   * 失败时 `nextRoot` 里会留下半份数据（`mkdir` 已执行）。不清理是**取舍**：
-   *   · 要清理就得递归删掉一个用户指定路径的整棵目录 —— 本仓库至今没有这种
-   *     代码，而「路径拼错 / junction 穿透」这类误删无法用哨兵完全堵死；
-   *   · 代价可控：残留目录不在任何被读取的路径上（`resolveRoot` 只看指针与
-   *     `memory.db`；重试时 `backupDbFile` 开头的 `rm(to)` 会先清掉半成品库，
-   *     `atomicWrite` / `copyTree` 又会覆盖同名文件 —— **重试天然幂等**）。
-   * 唯一需要人处理的是下面那道「目录非空」闸，所以它的报错文案必须告诉用户
-   * 「这可能是上次失败留下的、删掉可重试」。
-   *（待办 B2 已记：若要自动化，走哨兵文件 + 幂等重试，**不要走递归删除**。）
+   * 失败时 `nextRoot` 里会留下半份数据（`mkdir` 已执行）。**刻意不清理**：
+   * 要清理就得递归删掉一个用户指定路径的整棵目录 —— 本仓库至今没有这种
+   * 代码，而「路径拼错 / junction 穿透」这类误删无法用哨兵完全堵死。
+   *
+   * 代价由哨兵收口，而不是递归删除：
+   *   · `mkdir(nextRoot)` 之后、复制根级文件之前（且晚于 `awaitEnhancementWrites()`），
+   *     写入 `<nextRoot>/.dsh-migrate-in-progress`，内容固定两行：
+   *     `source=<当前源 root>` / `startedAt=<ISO>`；
+   *   · 目录非空闸：存在哨兵 **且 source 行 === 当前源 root** 才视为「上次同一源
+   *     迁移失败留下的半成品」放行；放行的是整个半成品目录，不只是「只有哨兵」
+   *     （真实失败后 `policy.md` / `state.json` 已经在里面）。哨兵缺失、内容损坏、
+   *     或标识的是别的源 → 仍抛原来的「目标目录非空…」错误；
+   *   · 重试天然幂等：`backupDbFile` 开头的 `rm(to)` 会先清掉半成品库，
+   *     `atomicWrite` / `copyTree` 覆盖同名文件；
+   *   · 成功路径（指针落盘后）只 `unlink` 哨兵这一个文件，删不掉也不让已成功的
+   *     迁移失败（try/catch）；失败路径不删哨兵、不删目标，留给下次重试。
+   *
+   * 边界：旧残骸（本功能之前留下的、或从别的源根/人工放进去的目录）没有匹配的
+   * 哨兵，仍会被非空闸拒绝，报错文案告诉用户「删掉该目录后重试」。`moveProject`
+   * 的非空闸**不含哨兵逻辑**，保持原样。
    */
   async function migrateRoot(nextRootRaw, onRootMoved, options = {}) {
+    // A03（2026-12-28）：整个 prepare→commit 都拿 state 串行锁。
+    //
+    // 旧版的 state 读改写不在 serialize 内：复制/快照期间并发的 registerProject /
+    // scope 改名若写回，迁移手里那份旧 state 最后会把它覆盖掉。现在直接调用
+    // migrateRoot 的路由与测试都自动进同一把锁；锁内递归一次并打标，
+    // 避开 serialize 的「真重入」拒绝（同一任务内再调才不会死锁）。
+    if (options.__stateLockHeld !== true) {
+      return await serialize(() =>
+        migrateRoot(nextRootRaw, onRootMoved, { ...options, __stateLockHeld: true }),
+      )
+    }
     const relocateAll = options.relocateAll !== false
     const nextRoot = expandRoot(nextRootRaw)
+    // 迁移哨兵文件名与路径（目标根下）。只在 migrateRoot 内使用。
+    const MIGRATE_SENTINEL = '.dsh-migrate-in-progress'
+    const sentinelPath = join(nextRoot, MIGRATE_SENTINEL)
     // 目标就是当前目录时明确报错，不要静默返回 moved:0 ——
     // 那会让用户以为迁移成功了，实际什么都没发生。
     if (nextRoot === root) {
       throw new Error(`目标就是当前记忆目录（${root}），无需迁移。请填写一个新路径。`)
     }
+    // B11-GUARD-START
+    // 链接路径一律拒绝（哪怕当前指向 root 之外），再用 realpath 规范化后的
+    // 两侧路径跑 isInside，堵住「外部 junction 指回 root 内」的绕过。
+    assertNoPathLinks(nextRoot)
     // ⚠️ 2026-11-17 修：参数顺序原来写反了。
     //
     // `isInside(container, target)` 的第一参是**容器**（见 L543 的定义与 L2410 的正确用法）。
@@ -4150,6 +4691,13 @@ export function createStore(config) {
     //     把刚复制的整棵树再复制进它自己的子目录，迁移「成功」但结构错乱
     // 2026-11-17 实测：isInside(child, root)=false（放行）、isInside(parent, root)=true（拒绝）。
     if (isInside(root, nextRoot)) throw new Error('新位置不能是当前记忆目录的子目录')
+    if (isInside(resolveRealPath(root), resolveRealPath(nextRoot))) {
+      throw new Error('新位置（解析 junction / 符号链接后）不能是当前记忆目录的子目录')
+    }
+    // B11-GUARD-END
+    // C27（硬约束 14 / D04 A）：目标落在任一已登记工作区内部（含相等 / 嵌套）直接拒绝。
+    // 必须在任何写操作（mkdir / 哨兵 / 复制）之前；读 state 本身是只读的。
+    await assertRootTargetOutsideWorkspaces(nextRoot)
     if (await exists(nextRoot)) {
       const entries = await readdir(nextRoot).catch(() => [])
       if (entries.length > 0) {
@@ -4160,16 +4708,36 @@ export function createStore(config) {
         // **他自己上一次迁移失败留下的半成品**（本次 `mkdir` 之后中途抛错，
         // 目录和半份数据就留在那里了）。
         //
-        // 现在 `migrateRoot` 失败时**不清理目标**（刻意：见下方 docstring），
-        // 所以「删掉该目录再重试」是这条路唯一的出路，必须写出来。
+        // 2026-12-27（B2 落地）：目标里若有**本次迁移的哨兵**（source 行就等于
+        // 当前源 root），说明它是上次同一源迁移失败留下的半成品，放行重试。
+        // 放行的是整个非空目录（失败后 policy.md / state.json 已经在里面），
+        // **不是**「只放行只含哨兵的目录」。哨兵缺失 / 内容损坏 / 别的源 → 拒绝。
+        // 失败时仍不清理目标（刻意：见上方 docstring），所以对旧残骸来说
+        // 「删掉该目录再重试」是唯一出路，必须写出来。
         // 判据同 `/log` 的 topic 白名单那次教训：错误提示写错方向 =
         // 用户按提示操作仍然失败，且看不出为什么。
-        throw new Error(
-          `目标目录非空：${nextRoot}\n` +
-            `如果这是你上一次迁移失败留下的目录，里面可能只有半份数据 —— ` +
-            `确认无用了就删掉该目录后重试。\n` +
-            `当前记忆目录（源）没有任何改动，可以继续正常使用。`,
-        )
+        let resumable = false
+        if (entries.includes(MIGRATE_SENTINEL)) {
+          try {
+            const sentinelText = await readIfExists(sentinelPath)
+            if (typeof sentinelText === 'string') {
+              const sourceLine = sentinelText
+                .split(/\r?\n/)
+                .find((line) => line.startsWith('source='))
+              resumable = sourceLine !== undefined && sourceLine.slice('source='.length) === root
+            }
+          } catch {
+            // 哨兵读不了（是目录 / 权限）→ 按「不匹配」处理，走下面的拒绝分支
+          }
+        }
+        if (!resumable) {
+          throw new Error(
+            `目标目录非空：${nextRoot}\n` +
+              `如果这是你上一次迁移失败留下的目录，里面可能只有半份数据 —— ` +
+              `确认无用了就删掉该目录后重试。\n` +
+              `当前记忆目录（源）没有任何改动，可以继续正常使用。`,
+          )
+        }
       }
     }
     await mkdir(nextRoot, { recursive: true })
@@ -4193,7 +4761,20 @@ export function createStore(config) {
     // 迁移前等在途的增强配置写入落盘（2026-12-24，B5）。
     // 必须放在复制根级文件**之前**：下面第 1 步会复制 enhancements.json，
     // 若队列里的写还没落盘，新根拿到的是旧值，旧根的新值随后被丢弃。
+    // A03：收尾语（policy.md）的在途写同样要等落盘 —— 它们也会被第 1 步
+    // 复制到新根；窗口内新请求由 /heartbeat 的 409 拦住。
+    await awaitHeartbeatWrites()
     await awaitEnhancementWrites()
+
+    // 哨兵：标记「这个目标目录正在被本次迁移写入」。
+    // 必须放在 awaitEnhancementWrites() 之后（B5 时序：等在途增强配置写入落盘）、
+    // 复制根级文件之前 —— 从这里往后的任何一步失败，目标都会留下半成品 +
+    // 这个哨兵，下一次对同一源 root 重试才放行（见上方非空闸）。
+    // 内容固定两行；重试时只校验 source 行是否等于当前源 root。
+    await atomicWrite(
+      sentinelPath,
+      `source=${root}\nstartedAt=${new Date().toISOString()}\n`,
+    )
 
     // 1. 根级文件
     //
@@ -4246,7 +4827,7 @@ export function createStore(config) {
     let projectsMoved = 0
     for (const [key, entry] of Object.entries(state.projects)) {
       const dir = entry.dir ?? defaultProjectDir(key)
-      const alreadyInside = isInside(root, dir)
+      const alreadyInside = isInside(resolveRealPath(root), resolveRealPath(dir))
 
       if (!alreadyInside && !relocateAll) {
         // 保留外部位置（仅 relocateAll=false 时）
@@ -4292,13 +4873,56 @@ export function createStore(config) {
       moved += await copyTree(join(root, entry.name), join(nextRoot, entry.name), skippedEntries)
     }
 
-    await atomicWrite(
-      join(nextRoot, 'state.json'),
-      `${JSON.stringify({ ...state, projects: relocated }, null, 2)}\n`,
-    )
+    // ---- 提交段（A03）----
+    // 顺序：journal 落盘 → rebind 新库（同步）→ 重放窗口写（同步）→ 原子写
+    //      state/pointer → 切内存 root。任一步抛错都发生在切指针之前，
+    //      旧根与旧指针保持原样（源目录从未被改写）。
+    //
+    // journal 必须在切指针**之前**落盘：指针一旦指向新根，重启就会用新根；
+    // 若此时账本只活在内存里，进程崩溃就永远补不回窗口内的写。
+    let journalPath = null
+    if (migratingWindow === true || pendingReplay.length > 0) {
+      journalPath = await persistMigrateJournal(root, nextRoot)
+    }
+    try {
+      // rebind 必须是同步回调：它和紧随其后的重放之间**不能有 await**，
+      // 否则新库会在这段空隙里自动分配出与旧库 sourceId 相同的行 id，
+      // 既可能让重放撞主键，也可能把「已重放」误判成「已存在」。
+      if (typeof options.rebind === 'function') {
+        const rebound = options.rebind(nextRoot)
+        if (rebound === false) {
+          throw new Error('新位置的数据库打不开，迁移已中止（旧根保持不变）')
+        }
+      }
+      // 生产路径（路由传 flushWindow:true）：把窗口内已落旧库的写先重放进新库，
+      // 再切指针 —— 修复「切指针后崩溃丢 pendingReplay」（A03 ②）。
+      if (options.flushWindow === true) {
+        const flushed = flushMigrateWindowWrites(options.getDbStore?.())
+        if (flushed.failed > 0) {
+          throw new Error(
+            `迁移窗口内有 ${flushed.failed} 条写入未能重放进新库，迁移已中止（旧根保持不变）：` +
+              `${flushed.replayed} 条成功${flushed.skipped > 0 ? `、${flushed.skipped} 条此前已重放` : ''}`,
+          )
+        }
+      }
+      await atomicWrite(
+        join(nextRoot, 'state.json'),
+        `${JSON.stringify({ ...state, projects: relocated }, null, 2)}\n`,
+      )
+    } catch (error) {
+      // 未切指针：清掉目标根里的账本（旧根里数据本来就在），错误交给调用方。
+      if (journalPath !== null) {
+        removeMigrateJournal(journalPath)
+        if (activeMigrateJournal?.path === journalPath) activeMigrateJournal = null
+      }
+      throw error
+    }
 
     // 切换内存根目录：此后所有读写都指向新位置，不需要重启。
     const previousRoot = root
+    // 指针跟着迁，否则下次启动会回退到盘符探测。先切指针再切内存 root：
+    // 崩溃在两者之间时重启会用新根，而新库/状态在上一段已经写好。
+    writePointer(nextRoot)
     setRoot(nextRoot)
 
     // ★ 2026-12-04 交叉测试发现：**迁移到的新目录必须重新收窄权限。**
@@ -4340,8 +4964,15 @@ export function createStore(config) {
       migratedPermsNote = { target: 'root', status: 'crashed', reason: String(error?.message ?? error) }
     }
 
-    // 指针跟着迁，否则下次启动会回退到盘符探测。
-    writePointer(nextRoot)
+    // 迁移已经成功（指针已落盘）：只删哨兵这一个文件 —— 单文件 unlink，
+    // 不递归、不碰目标里的任何其它文件。删不掉只留下一个无害的哨兵，
+    // 绝不让已成功的迁移失败（所以 try/catch 吞掉）。失败路径不走到这里，
+    // 哨兵会留给下次重试。
+    try {
+      await unlink(sentinelPath)
+    } catch {
+      // 哨兵删不掉（被占用 / 权限）不影响迁移结果
+    }
 
     // 日志落点切换
     onRootMoved?.(nextRoot)
@@ -4386,22 +5017,34 @@ export function createStore(config) {
       const state = await readState()
       const current = projectDir(key, state)
       if (resolve(current) === nextDir) return { key, dir: nextDir, moved: 0 }
+      // B11-GUARD-START
+      assertNoPathLinks(nextDir)
       // ⚠️ 2026-11-17 修：同 migrateRoot —— 参数顺序原来写反了，
       //   实际拦的是「目标包含当前目录」，放过了「目标在当前目录内部」。
       //   后者会让 copyTree 把项目目录复制进它自己的子目录。
       if (isInside(current, nextDir)) throw new Error('新位置不能是当前项目文件夹的子目录')
+      if (isInside(resolveRealPath(current), resolveRealPath(nextDir))) {
+        throw new Error('新位置（解析 junction / 符号链接后）不能是当前项目文件夹的子目录')
+      }
+      // B11-GUARD-END
       if (await exists(nextDir)) {
         const entries = await readdir(nextDir).catch(() => [])
         if (entries.length > 0) throw new Error(`目标目录非空：${nextDir}`)
       }
       const skippedEntries = []
       const moved = await copyTree(current, nextDir, skippedEntries)
+      // A02：保留原条目全部字段（尤其 `.scope` 映射 —— 改名后 scope≠key 的项目
+      // 搬家若重建条目，会丢掉映射，下次按目录名解析出空 scope「记忆全没了」）。
+      // 只更新 dir/movedAt；name/cwd/createdAt 等缺失时才补默认值。
+      const oldEntry = state.projects[key] ?? {}
+      const now = new Date().toISOString()
       state.projects[key] = {
-        name: state.projects[key]?.name ?? key,
+        ...oldEntry,
+        name: oldEntry.name ?? key,
         dir: nextDir,
-        cwd: state.projects[key]?.cwd,
-        createdAt: state.projects[key]?.createdAt ?? new Date().toISOString(),
-        movedAt: new Date().toISOString(),
+        cwd: oldEntry.cwd,
+        createdAt: oldEntry.createdAt ?? now,
+        movedAt: now,
       }
       await writeState(state)
       return {
@@ -4421,6 +5064,11 @@ export function createStore(config) {
     get root() {
       return root
     },
+    // B05（2026-12-28）：根目录回滚出口。
+    // `/root/move` 在 migrateRoot / rebindDbStore 成功后写配置失败时，需要把
+    // store 的内存 root / paths 切回旧根（源根一直完好）；不导出就只能重建
+    // store，那会丢掉已有闭包状态。只有该路由的回滚路径调用。
+    setRoot,
     // resolveRoot 实际走的选址级别（configured / pointer / discovered-on-X /
     // first-install-X）。/state 会把它暴露给自检脚本与设置页。
     //
@@ -4461,6 +5109,7 @@ export function createStore(config) {
     policyTextSync,
     stripPolicyPhrases,
     overview,
+    assertRootTargetOutsideWorkspaces,
     migrateRoot,
     moveProject,
     // 权限收窄的诊断出口（2026-12-04）：只读快照，供 apply 记日志与回归脚本核对。
@@ -4511,12 +5160,12 @@ export function createStore(config) {
       note: (kind, payload) => noteMigrateWindowWrite(kind, payload),
       /** 窗口内的三类写，走**和真实路径一样**的 store 方法 */
       writeLog: (db, scope, text, opts = {}) => {
-        db.appendLog(scope, text, opts)
-        noteMigrateWindowWrite('log', { scope, text, opts })
+        const r = db.appendLog(scope, text, opts)
+        noteMigrateWindowWrite('log', { scope, text, opts }, r?.id)
       },
       writeArchive: (db, p) => {
-        db.appendArchive(p)
-        noteMigrateWindowWrite('archive', p)
+        const r = db.appendArchive(p)
+        noteMigrateWindowWrite('archive', p, r?.id)
       },
       writeEmotion: (db, p) => {
         db.recordEmotion(p)
@@ -4562,7 +5211,11 @@ function readStateSync(store) {
       bytes: Buffer.byteLength(text, 'utf8'),
       note: '只读不改名：本函数不写回，无覆盖风险',
     })
-    return fallback
+    // A07：以前在这里静默返回 fallback，调用方无法区分「文件不存在」与「文件损坏」，
+    // 于是归档 scope 悄悄变空、注入照常输出「没有记忆」。现在留痕后抛给调用方，
+    // 由注入 / assistant / /log / turn-end / user 各自 diag 并按安全 scope 降级。
+    // 仍然走 parseJson（硬约束 4：容忍 BOM），且只读不改名（见上方注释）。
+    throw new Error(`state.json 损坏（${corruptReason}）`)
   }
 
   return {
@@ -4749,6 +5402,10 @@ export function apply(ctx, rawConfig = {}) {
   let injectedPrompt = false
   let registeredCommand = false
   const registeredRoutes = []
+  // B01：预期路由清单在 webServer 注入时按实际 routes 表动态生成（随运行环境/功能变化），
+  // 不写死路径；健康自检用它和 registeredRoutes 精确比对。
+  let expectedRoutes = []
+  let routeTableReady = false
   /** 注册失败的原因，供自检报告 */
   const registrationErrors = []
 
@@ -4953,6 +5610,14 @@ export function apply(ctx, rawConfig = {}) {
   flushDiag()
 
   diag('root-resolved', { root: resolvedRoot.root, reason: resolvedRoot.reason, logDir })
+
+  // A03（2026-12-28）：上次迁移若在切指针后、关窗前崩溃，把目标根里的 journal
+  // 补进当前库。幂等键（旧库行 id）保证重复启动不会重复写入；没有 journal 时什么都不做。
+  try {
+    recoverMigrateJournal(store.root, dbStore, (stage, detail) => diag(stage, detail))
+  } catch (error) {
+    diag('migrate-journal-recover-FAILED', { message: String(error?.message ?? error) })
+  }
 
   // 预建目录与 policy.md（memory.db 由数据库层自己创建）
   //
@@ -5279,15 +5944,24 @@ export function apply(ctx, rawConfig = {}) {
             // 悄悄返回「无记忆」将无法与「真的没有记忆」区分，所以必须明说。
             parts.push(
               `## ⚠️ 记忆库不可用\n` +
-                `本插件只使用 SQLite（<root>/memory.db），不再读写 .md 记忆文件。\n` +
+                `本插件只使用 SQLite（<root>/memory.db）。\n` +
                 `本轮没有注入任何记忆结论 —— 这不代表记忆丢了，是数据库没打开。\n` +
                 `请检查 <root> 下的 memory.db 是否存在、以及 DSH 日志里的 [db-FAILED]。`,
             )
           }
           return finishInjection(parts, config, projectName)
         } catch (error) {
-          logger.warn?.(`[dsh-memory] 注入失败：${error?.message ?? error}`)
-          return ''
+          // A07：以前直接 return ''，整段记忆（含使用说明）静默消失，
+          // 模型完全不知道记忆通道坏了。现在必须留 diag 并返回最小声明段。
+          const message = String(error?.message ?? error)
+          diag('inject-FAILED', { message })
+          logger.warn?.(`[dsh-memory] 注入失败：${message}`)
+          return (
+            `## ⚠️ 记忆注入失败\n` +
+            `${message}\n` +
+            `本轮没有注入任何记忆结论 —— 这不代表记忆丢了，是本次注入路径异常。\n` +
+            `请检查 DSH 日志里的 [inject-FAILED]。`
+          )
         }
       },
     })
@@ -5360,6 +6034,20 @@ export function apply(ctx, rawConfig = {}) {
 
     // 项目段
     if (projectName) {
+      // B06：展示名与查询值分开处理。
+      //   · 标题里显示的是 Markdown 文本：反引号会开启代码段、`<`/`>` 会开启或
+      //     提前闭合 HTML 注释（如 `-->`）、`&` 会被当实体 —— 一律转成 HTML 实体，
+      //     渲染后仍是原名，但不会破坏 Markdown 结构。
+      //   · 查询示例里的 scope 是 URL 参数：必须 encodeURIComponent，
+      //     否则 `R&D` 会被解析成 `scope=R` + `D`、`#` 截断、`+` 变空格。
+      const scopeLabel = String(projectName)
+        .replace(/[\x00-\x1f\x7f]/g, ' ')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/\u0060/g, '&#96;')
+        .replace(/\\/g, '&#92;')
+      const scopeQuery = encodeURIComponent(projectName)
       const proj = dbStore.projectTextSync(projectName, Number(config.projectBytes) || 4096)
       if (proj.text.trim() !== '') {
         const used = Buffer.byteLength(proj.text, 'utf8')
@@ -5368,15 +6056,15 @@ export function apply(ctx, rawConfig = {}) {
         let header
         if (proj.truncated) {
           header =
-            `## 项目结论（${projectName}）\n` +
+            `## 项目结论（${scopeLabel}）\n` +
             `⚠️ 内容超预算已截断（${used}/${b} 字节）。` +
             `首尾都保留了（最新在前者末尾），中间有省略 —— 不要重复补写。`
         } else if (percent >= 80) {
           header =
-            `## 项目结论（${projectName}）<!-- 用量 ${used}/${b} 字节 · ${percent}% -->\n` +
+            `## 项目结论（${scopeLabel}）<!-- 用量 ${used}/${b} 字节 · ${percent}% -->\n` +
             `⚠️ 已用 ${percent}%，接近上限。再加可能被挤掉 —— 把经验迁到流水、或把过时条目标 stale。`
         } else {
-          header = `## 项目结论（${projectName}）<!-- 用量 ${used}/${b} 字节 · ${percent}% -->`
+          header = `## 项目结论（${scopeLabel}）<!-- 用量 ${used}/${b} 字节 · ${percent}% -->`
         }
         parts.push(`${header}\n${proj.text.trim()}`)
       }
@@ -5391,7 +6079,7 @@ export function apply(ctx, rawConfig = {}) {
         //    避免同一段指引在注入里出现两遍（每轮多付约 100 token）。
         parts.push(
           `## 记忆索引<!-- 这里不是结论，是「去哪儿查」 -->\n` +
-            `按主题分布（不含正文）。查具体内容：\`search?q=<关键词>&scope=${projectName}\`（scope 必带）。\n${routes}`,
+            `按主题分布（不含正文）。查具体内容：\`search?q=<关键词>&scope=${scopeQuery}\`（scope 必带）。\n${routes}`,
         )
       }
     }
@@ -5411,6 +6099,8 @@ export function apply(ctx, rawConfig = {}) {
     // ⚠️ 不要回退成 '<当前项目名>' 这类占位符 —— 模型会照抄它去查一个
     //    不存在的项目，返回 0 条且不报错（静默失败）。为空就走「未登记」分支。
     const scopeHint = projectName || ''
+    // B06：查询示例里的 scope 必须 URL 编码（R&D → R%26D、# → %23、+ → %2B、
+    // 反引号 → %60）。这里只影响示例文本，真正的 scope 名仍是原始值。
     // 使用说明（精简版）。
     //
     // 设计原则：**只写「必须做对的那几个动作」**。
@@ -5509,7 +6199,7 @@ export function apply(ctx, rawConfig = {}) {
             `括号里那句是**唯一要想的事**（正文 ≤150 字，最多 5 行）；` +
             `cwd / sessionId / topic / summary 全部由脚本和服务端补，不用你操心。` +
             `**脚本不存在时**（新工作区首次对话可能还没生成）才退回长命令：` +
-            `\`Invoke-RestMethod -Method Post "$env:DSH_WEB_URL/api/dsh-memory/log" -ContentType 'application/json' -Body (@{text='本轮正文';cwd=(Get-Location).Path;sessionId=$env:DSH_SESSION_ID} | ConvertTo-Json)\`` +
+            `\`Invoke-RestMethod -Method Post "$env:DSH_WEB_URL/api/dsh-memory/log" -ContentType 'application/json; charset=utf-8' -Body ([System.Text.Encoding]::UTF8.GetBytes((@{text='本轮正文';cwd=(Get-Location).Path;sessionId=$env:DSH_SESSION_ID} | ConvertTo-Json)))\`` +
             `（**省掉 cwd 会写错项目，省掉 sessionId 会被误判成没写**，这两个必带）。` +
             `写什么：**对话本身就是有意义的事情**。`,
           // ★ 2026-11-17 17:14：**注入轻量化**（用户定「只做兜底，注入可以更轻」）。
@@ -5555,7 +6245,7 @@ export function apply(ctx, rawConfig = {}) {
           //
           // 注意：走 HTTP 通道后这条对主路径不再适用（正文里没有标记了），
           // 但它仍是**退化路径**的约束，所以保留在上一行里，不再单占一行。
-          'topic 必须是 14 类之一（写错会被拒收）；summary、topic 必带。只写流水 —— 规则与画像由用户在 GUI 维护，**不要写**。',
+          'topic 传了必须是 14 类之一（写错会被拒收）；summary、topic 不传由脚本/服务端补。只写流水 —— 规则与画像由用户在 GUI 维护，**不要写**。',
           '**绝不能** write / edit / pwsh 碰 memory.db —— 会损坏数据库（走上面的接口）。',
           // ★ 2026-11-16 用户纠正：「用户不是非要在做工作的时候才来找你说话，
           // 有时候就仅仅是想要闲聊」。
@@ -5567,7 +6257,7 @@ export function apply(ctx, rawConfig = {}) {
           // 2026-11-16 用户最终定调：「不再加判断什么时候要记录」。
           // 任何判据都会变成省略的理由，所以整条去掉 —— 只留「每轮都记」。
           '## 查记忆：用 pwsh 请求本机接口（注入里没有正文）',
-          `\`$env:DSH_WEB_URL/api/dsh-memory/search?q=<关键词>&scope=${scopeHint}\`；` +
+          `\`$env:DSH_WEB_URL/api/dsh-memory/search?q=<关键词>&scope=${encodeURIComponent(scopeHint)}\`；` +
             'scope 必带（否则 400），端口每次启动都变，必须读环境变量。',
           // ★ 2026-11-17 补字段名（实盘踩到）：摘要模式返回的摘要字段叫
           //   `excerpt`，**不是** `summary` —— 顶层那个 `summary` 是布尔值，
@@ -5580,7 +6270,7 @@ export function apply(ctx, rawConfig = {}) {
           //      于是判「搜不到」；真正字段是 `rows`。
           //   ② 不知道两者分工，结论层搜不到就收工，不去翻原文层。
           '**两个入口分工不同**：`search` 只搜结论层（流水/规则/画像），字段 `hits`；',
-          `\`archive?scope=${scopeHint}&q=<关键词>\` 搜**原文层**（含没整理进流水的整段对话），` +
+          `\`archive?scope=${encodeURIComponent(scopeHint)}&q=<关键词>\` 搜**原文层**（含没整理进流水的整段对话），` +
             '字段 **`rows`**（不是 hits），分页 `limit/offset`。',
           '结论层搜不到 ≠ 没发生过 —— 原文往往只在 `archive` 里，记得翻。',
           // ★ 2026-11-15 隔壁项目实盘补（用户带回的缺陷 1+2，合并成一句）：
@@ -5705,18 +6395,17 @@ export function apply(ctx, rawConfig = {}) {
           //    它已经被证明无效。得换时机（参考 `docs/漏记共识-跨工作区.md` §7）。
         ]
       : [
-          `记忆根目录：${store.root}`,
-          '',
-          '写记忆：只能用回复正文里的标记，不要用 write / edit 写记忆目录。',
-          '`<!--mem-log topic=开发日志` 正文 `-->` → 流水',
+          `## ⚠️ 记忆库不可用`,
+          `本插件只使用 SQLite（<root>/memory.db）。`,
+          `本轮没有注入任何记忆结论 —— 这不代表记忆丢了，是数据库没打开。`,
+          `请检查 <root> 下的 memory.db 是否存在、以及 DSH 日志里的 [db-FAILED]。`,
         ]
     parts.push(`## 记忆使用说明\n${usageLines.join('\n')}`)
 
     const header = `# 记忆（${name}）`
     const hint = dbMode
       ? '<!-- 本段由插件注入。记忆存于 SQLite；模型用 HTTP 接口写流水，不要写进正文。 -->'
-      : '<!-- 本段由插件注入。读写记忆请用 write / read / grep / edit 直接操作上面的路径，' +
-        '不要期望有 memory_* 工具。 -->'
+      : '<!-- 本段由插件注入。SQLite（memory.db）不可用；本轮没有注入记忆，请检查 [db-FAILED]。 -->'
     // ★ 断点①：记录注入实际长度（2026-11-17）
     //
     // 为什么记这个：注入有预算截断（factsBytes / policyBytes 等分段预算）。
@@ -5808,7 +6497,12 @@ export function apply(ctx, rawConfig = {}) {
   //    且日志只出现误导性的 [topic-rejected]（raw 是正文开头）。
   //    node --check 查不出这种语义错位。改这个正则必须同步跑
   //    _dbpreview/test-marker-forms.mjs，它断言五个组的下标。
-  const MEM_MARKER_RE = /^<!--(mem-log)(?:[ \t]+topic=([^\n]*?))?(?:[ \t]+summary=([^\n]*?))?(?:[ \t]+keywords=([^\n]*?))?[ \t]*(?:\n|-->)([\s\S]*?)-->/gm
+  //
+  // ⚠️ 2026-12-27 A14/C16 标记规范对齐（D02=A、D03=A）：
+  //    行首严格 `^<!--mem-log`（无缩进、只认 mem-log），正文用 tempered 写法
+  //    `(?:(?!^<!--mem-log)[\s\S])*?` —— 未闭合的第一条遇到下一条行首标记即停，
+  //    不会跨行惰性吞掉第二条的参数与 `-->`。5 个捕获组与参数顺序不变。
+  const MEM_MARKER_RE = /^<!--(mem-log)(?:[ \t]+topic=([^\n]*?))?(?:[ \t]+summary=([^\n]*?))?(?:[ \t]+keywords=([^\n]*?))?[ \t]*(?:\n|-->)((?:(?!^<!--mem-log)[\s\S])*?)-->/gm
 
   /**
    * 清洗 topic：只保留合法分类名，其余一律丢掉。
@@ -5861,6 +6555,31 @@ export function apply(ctx, rawConfig = {}) {
     if (prefixed !== undefined) return prefixed
     // 完全不认识 —— 宁可留空，也不让假分类进索引
     return null
+  }
+
+  /**
+   * B03：/entry/topic 的 topic 入参校验（单条与批量共用）。
+   *
+   * 旧实现漏传字段 / 非字符串会被 setTopic 当成清空，任意 topic 也不校验白名单。
+   * 现在：
+   *   · 必须显式带 topic 字段（Object.hasOwn 由调用方传入）且为字符串；
+   *   · 只有空串才清空（返回 null），空白串不算空串；
+   *   · 非空走与 /log 同一个 sanitizeTopic 白名单（前缀匹配口径也一致）。
+   * 返回 { topic } 或 { error }；调用方负责 400。
+   */
+  function normalizeEntryTopic(raw, hasField) {
+    if (!hasField || typeof raw !== 'string') {
+      return { error: '需要 topic（字符串；空串表示清空）' }
+    }
+    if (raw === '') return { topic: null }
+    const cleaned = sanitizeTopic(raw)
+    if (cleaned === null) {
+      return {
+        error: `topic 不在允许的 ${TOPIC_WHITELIST.length} 类里：${JSON.stringify(raw.slice(0, 40))}。` +
+          `请改用其中之一（${TOPIC_WHITELIST.join(' / ')}）。`,
+      }
+    }
+    return { topic: cleaned }
   }
 
   // ---- 三层记忆的 L1 参数（2026-11-14） ----
@@ -5934,6 +6653,8 @@ export function apply(ctx, rawConfig = {}) {
   //   user/message      → event.data.content
   //   assistant/message → event.data.message.content   （多一层 message）
   safeOn('session/event', async (session, event) => {
+    // A07：去重键要在 catch 里回滚，因此必须在 try 外声明。
+    let messageId = null
     try {
       // ---- C1 能力探针（2026-11-18，只读）----
       //
@@ -5980,6 +6701,9 @@ export function apply(ctx, rawConfig = {}) {
         .filter((block) => block?.type === 'text')
         .map((block) => block.text ?? '')
         .join('\n')
+      // C33（D05）：只含图片/附件的消息没有可归档文本 —— 改存带 role 的占位进 archive，
+      // 不存附件本体。text 本身保持不变，后面的标记解析/心跳/情绪逻辑仍只看文本块。
+      const archivePlaceholder = attachmentArchivePlaceholder(message.content)
       // ⚠️ 2026-11-18：**只有标点/空白的消息也算空**，不进 archive。
       //
       // 起因（用户实报 + 数据确认）：补记那一步文案已经明确要求「不要输出任何
@@ -6000,16 +6724,22 @@ export function apply(ctx, rawConfig = {}) {
       // 那样「，」「？」「……」这类就算换了形态也能拦住。
       // ⚠️ 刻意**不拦 `\p{S}`（符号）** —— emoji 属于 Symbol，
       //    而用户真的会发纯 emoji 的回复，那是有意义的内容，不能误伤。
-      if (text.trim() === '' || /^[\p{P}\s]+$/u.test(text)) return
+      // C33：没有图片/附件块时，下面的判据原样生效；有附件块时不能在这里 return，
+      // 后面会为它写占位（文字为空/纯标点也按附件消息处理）。
+      if (archivePlaceholder === null) {
+        if (text.trim() === '' || /^[\p{P}\s]+$/u.test(text)) return
+      }
 
       // 先按 sessionId:turn:step 去重，再做归档/标记 —— 两者共用同一份去重集合，
       // 否则热重载或事件重放时同一条会被存两遍（原文层尤其不能重复）。
       //
       // 键的构造在 `makeMessageKey()`（顶层纯函数）里，理由与「为什么必须
       // 带 sessionId」都写在那边的注释里。这里只负责查/写集合。
-      const messageId = makeMessageKey(session, payload)
+      messageId = makeMessageKey(session, payload)
       if (handledMessageIds.has(messageId)) return
       handledMessageIds.add(messageId)
+      // A07：这里是「预占位」，真正的回滚在下方外层 catch —— 任何未预期异常
+      // 都会把键删掉并 diag('assistant-handler-FAILED')，保证重放还能再次进入。
       if (handledMessageIds.size > 500) {
         const first = handledMessageIds.values().next().value
         handledMessageIds.delete(first)
@@ -6018,9 +6748,19 @@ export function apply(ctx, rawConfig = {}) {
       const cwd = session?.header?.cwd
       // 项目名解析：写入一律用 **scope**（记忆名）。
       // 改名后目录名可能还是旧的，用 key 会把新数据写回旧 scope。
-      const projState = readStateSync(store)
-      const projResolved = store.resolveProjectKey(cwd, projState)
-      const projectKey = projResolved?.scope
+      // A07：state.json 损坏时不能让异常穿透到外层而跳过 archive + 标记处理，
+      // 也不能静默把 scope 算成别的名字 —— diag 后以 scope=null 归档到安全位置。
+      let projectKey = null
+      try {
+        const projState = readStateSync(store)
+        const projResolved = store.resolveProjectKey(cwd, projState)
+        projectKey = projResolved?.scope ?? null
+      } catch (error) {
+        diag('assistant-state-FAILED', {
+          message: String(error?.message ?? error),
+          note: 'state.json 读取/解析失败；归档到安全 scope=null，标记处理继续',
+        })
+      }
 
       // ---- 原始归档（v4）：**所有** assistant 消息，不论有没有 mem 标记 ----
       // 这是「完整记忆」的底层：模型回复原文一条不落。
@@ -6052,7 +6792,10 @@ export function apply(ctx, rawConfig = {}) {
           //    这里跨了「注册」与「执行」两个时刻，所以安全。
           //    判据：**引用点是否在同一个同步执行流里**。
           const hbForArchive = readHeartbeat()
-          let archiveText = text
+          // C33：text 是「可归档文本」时照旧；否则（仅图片/附件）用占位。
+          const textIsArchivable = text.trim() !== '' && !/^[\p{P}\s]+$/u.test(text)
+          let archiveText = textIsArchivable ? text : archivePlaceholder
+          const archiveIsPlaceholder = !textIsArchivable && archivePlaceholder !== null
           let toolStepStripped = false
           if (hbForArchive !== '' && Number.isInteger(payload.turn)) {
             const guardKey = `${FATFISH_STEER_GUARD_KEY}:${session?.id === undefined ? '' : String(session.id)}`
@@ -6083,7 +6826,7 @@ export function apply(ctx, rawConfig = {}) {
             sessionId: session?.id === undefined ? null : String(session.id),
             turn: payload.turn ?? null,
             step: payload.step ?? null,
-          })
+          }, archived.id)
           // 剥掉了就记一条，否则「archive 里没打嗝」这件事无法归因
           if (toolStepStripped) {
             diag('c1-toolstep-heartbeat-stripped', {
@@ -6142,6 +6885,7 @@ export function apply(ctx, rawConfig = {}) {
               heartbeat: hbCount,
               // 收尾语是否在**最后一行** —— `policy.md` 要求「放在最后一行」
               heartbeatLast: isHeartbeatLast(text, hbText),
+              placeholder: archiveIsPlaceholder,
             })
           }
 
@@ -6156,16 +6900,32 @@ export function apply(ctx, rawConfig = {}) {
           // 不一致 —— 那正是 `AGENTS.md` 记过的「两个口径混用」那类坑。
           // 上面 `archive-assistant` 的 `heartbeat` 字段仍用剥离前的 `text`：
           // 它记的是「模型原样输出了什么」，是另一个用途，两者都对，但不能混。
-          if (session !== undefined && session !== null && Number.isInteger(payload.turn)) {
+          // C33：占位行没有「模型回复的收尾语」，不计入按轮心跳快照（否则凭空多出 withoutHeartbeat）。
+          if (
+            !archiveIsPlaceholder &&
+            session !== undefined && session !== null && Number.isInteger(payload.turn)
+          ) {
             try {
               const sKey = session.id === undefined ? null : String(session.id)
               if (sKey !== null) {
                 const k = turnHeartbeatKey(sKey, payload.turn)
-                const rec = turnHeartbeats.get(k) ?? { count: 0, messages: 0, withoutHeartbeat: 0 }
+                const rec = turnHeartbeats.get(k) ?? {
+                  count: 0,
+                  messages: 0,
+                  withoutHeartbeat: 0,
+                  // B18：是否真的配了收尾语（countHeartbeat 返回 null = 没配，不能当 0 报 missing）
+                  configured: false,
+                  // B18：本轮最后一条归档消息的 isHeartbeatLast 结果（区分 ok / misplaced）
+                  lastHeartbeatLast: null,
+                }
                 const strippedCount = countHeartbeat(archiveText, hbText)
                 rec.messages += 1
-                rec.count += strippedCount ?? 0
-                if (strippedCount === 0) rec.withoutHeartbeat += 1
+                if (strippedCount !== null) {
+                  rec.configured = true
+                  rec.count += strippedCount
+                  if (strippedCount === 0) rec.withoutHeartbeat += 1
+                  rec.lastHeartbeatLast = isHeartbeatLast(archiveText, hbText)
+                }
                 turnHeartbeats.set(k, rec)
               }
             } catch {
@@ -6286,6 +7046,12 @@ export function apply(ctx, rawConfig = {}) {
           // topic / summary / keywords 都来自标记参数；没写就是 NULL。
           // 传进去之后这条流水才会出现在注入的「记忆索引」里。
           const r = dbStore.appendLog(projectKey, finalText, { topic, summary, keywords })
+          // A03：窗口内这条已落旧库，记账（sourceId 作幂等键）等切库/启动后补进新库。
+          noteMigrateWindowWrite(
+            'log',
+            { scope: r.project, text: finalText, opts: { topic, summary, keywords } },
+            r.id,
+          )
           markerWritten += 1
           diag('mem-写流水', {
             project: r.project,
@@ -6356,11 +7122,16 @@ export function apply(ctx, rawConfig = {}) {
       // 注意「曾经」：一轮里前面步骤写成功过，后面步骤没写，也算本轮写过了。
       const sKey = session?.id === undefined ? undefined : String(session.id)
       if (sKey !== undefined && markerWritten > 0) {
-        const rec = turnActivity.get(sKey) ?? { writes: 0, wroteMemory: false, wroteLog: false }
-        rec.wroteLog = true
-        turnActivity.set(sKey, rec)
+        // ★ A06：标记通道与 /log 共用 recordTurnLogWrite 单一记账入口。
+        //   markerWritten 可能 >1（一条 assistant 消息里写多条），按实际写入条数累加；
+        //   不递增 logRouteHits —— 它的语义仍是「/log 被调了几次」（仅诊断用）。
+        recordTurnLogWrite(sKey, currentTurn.get(sKey), { via: 'marker', count: markerWritten })
       }
     } catch (error) {
+      // A07：异常时回滚去重键并留 diag —— 否则消息既没处理完又被去重键吃掉，
+      // 重放也不会再进，表现为「archive + 标记双双静默丢失」。
+      if (messageId !== null) handledMessageIds.delete(messageId)
+      diag('assistant-handler-FAILED', { message: String(error?.message ?? error) })
       logger.warn?.(`[dsh-memory] 解析记忆标记失败：${error?.message ?? error}`)
     }
   })
@@ -6369,16 +7140,35 @@ export function apply(ctx, rawConfig = {}) {
    * 从 id 反查属于哪张表。
    *
    * v2 拆成四张表后，id 在每张表里**各自独立编号**，
-   * 所以只给 id 时必须遍历查找。GUI 应当优先显式传 table。
+   * 所以同一个 id 可能同时存在于多张表里，按第一命中猜表会改/删错行。
+   *
+   * A01：改为返回 `{ table, tables, ambiguous }` —— 只给只读场景（/memory show）
+   * 使用；唯一命中时 table 是该表名，歧义时 table=null、tables 列出全部候选，
+   * 无命中时 tables=[]、table=null。写/删/状态/分类/审阅路由**一律不许**用它猜表。
    */
   function findTableById(id) {
-    if (!dbStoreExists()) return undefined
+    const found = { table: null, tables: [], ambiguous: false }
+    if (!dbStoreExists()) return found
     for (const t of ['profile', 'rules', 'emotion', 'logs']) {
       try {
-        if (dbStore.getById(t, id)) return t
+        if (dbStore.getById(t, id)) found.tables.push(t)
       } catch {}
     }
-    return undefined
+    found.ambiguous = found.tables.length > 1
+    found.table = found.ambiguous ? null : (found.tables[0] ?? null)
+    return found
+  }
+
+  /**
+   * A01：写/删/状态/分类/审阅路由强制显式 table。
+   * 缺失时抛错 → 路由层 catch 成 400；绝不按 id 猜表。
+   * 非法表名由 assertTable 拒绝（archive 也不允许写入这些路由）。
+   */
+  function requireTableForMutation(raw) {
+    if (raw === undefined || raw === null || raw === '') {
+      throw new Error('必须指定 table（profile / rules / emotion / logs），不允许按 id 猜表')
+    }
+    return assertTable(raw)
   }
 
   /**
@@ -6492,6 +7282,25 @@ export function apply(ctx, rawConfig = {}) {
     } catch {
       /* 清理失败无所谓，不影响正确性 */
     }
+  }
+
+  // A03（2026-12-28）：收尾语写 policy.md 进串行队列并受迁移窗口约束。
+  // 队列让「迁移前等待在途写」有东西可等；任务开头再查一次窗口，
+  // 拦住「入口检查通过后才轮到它」的排队写（与 B5 增强配置同构）。
+  let heartbeatWriteQueue = Promise.resolve()
+  awaitHeartbeatWrites = () => heartbeatWriteQueue
+  const writeHeartbeatSerialized = (next) => {
+    const run = heartbeatWriteQueue.then(async () => {
+      const windowOpen = migratingWindow === true
+      if (windowOpen) {
+        const error = new Error('记忆根目录正在迁移，请等迁移完成后再修改收尾语')
+        error.code = 'HEARTBEAT_MIGRATING'
+        throw error
+      }
+      return await writeHeartbeat(next)
+    })
+    heartbeatWriteQueue = run.then(() => undefined, () => undefined)
+    return run
   }
 
   async function writeHeartbeat(next) {
@@ -6660,7 +7469,8 @@ export function apply(ctx, rawConfig = {}) {
           const before = current.slice(0, seg.insertAt)
           const after = current.slice(seg.insertAt)
           // ⚠️ 同 restoreHeartbeat：用文件自己的换行符，不硬写 `\n`
-          updated = `${before}${newLine}${seg.eol}${after}`
+          //    B09：末尾无尾随换行时先补 `seg.leadingEol`，保证新行独占一行。
+          updated = `${before}${seg.leadingEol}${newLine}${seg.eol}${after}`
         } else {
           updated = `${current.trimEnd()}\n\n${newLine}\n`
         }
@@ -6744,9 +7554,18 @@ export function apply(ctx, rawConfig = {}) {
         const key = turnHeartbeatKey(sid, turn)
         const rec = turnHeartbeats.get(key)
         turnHeartbeats.delete(key)
-        if (rec !== undefined && rec.messages > 0) {
+        // B18：未配置收尾语时 `countHeartbeat` 返回 null，旧逻辑按 count=0 误报
+        // `missing`；这里只在真的配了收尾语时才判定并写 heartbeat-turn-verdict。
+        if (rec !== undefined && rec.messages > 0 && rec.configured === true) {
+          const lastOk = rec.lastHeartbeatLast === true
           const verdict =
-            rec.count === 0 ? 'missing' : rec.count > 1 ? 'duplicated' : 'ok'
+            rec.count === 0
+              ? 'missing'
+              : rec.count > 1
+                ? 'duplicated'
+                : lastOk
+                  ? 'ok'
+                  : 'misplaced'
           diag('heartbeat-turn-verdict', {
             turn,
             verdict,
@@ -6780,33 +7599,59 @@ export function apply(ctx, rawConfig = {}) {
         .filter((block) => block?.type === 'text')
         .map((block) => block.text ?? '')
         .join('\n')
+      // C33（D05）：没有文本时若含图片/附件，用带 role 的占位归档（不存附件本体）。
+      const archivePlaceholder = attachmentArchivePlaceholder(message.content)
+      const archiveText = text.trim() !== '' ? text : archivePlaceholder
 
       // ---- 原始归档（v4）：一条不落 ----
       // 放在情绪形态闸门**之前**：被闸门拦下的（超长、提示词形态）也照样留档，
       // 「完整」的意思就是不因为判断而丢原文。归档不进注入、不进默认 /search。
-      if (dbStoreExists() && text.trim() !== '') {
+      if (dbStoreExists() && archiveText !== null) {
         try {
           const cwd = session?.header?.cwd
           // 用 scope（记忆名），不是 key（目录名）—— 改名后两者会分叉
-          const projKey = store.resolveProjectKey(cwd, readStateSync(store))?.scope
+          let projKey = null
+          try {
+            projKey = store.resolveProjectKey(cwd, readStateSync(store))?.scope ?? null
+          } catch (error) {
+            diag('user-state-FAILED', {
+              message: String(error?.message ?? error),
+              note: 'state.json 损坏；用户原文仍归档到安全 scope=null',
+            })
+          }
+          const sid = session?.id === undefined ? null : String(session.id)
+          // B19：user/message 的 data 没有 turn（见 collectTurnTexts 注释），按 turn
+          // 回放时 user 行会永远丢位置。本轮 turn 由 pre-step 记在 currentTurn 里，
+          // 此处取用；取不到时沿用 data 自带的 turn（真实事件没有），再取不到保持
+          // null（不编造）。step 仍留原逻辑（通常 null）。
+          const knownTurn = sid === null ? undefined : currentTurn.get(sid)
+          const archiveTurn = Number.isInteger(knownTurn)
+            ? knownTurn
+            : (message?.turn ?? null)
           const archived = dbStore.appendArchive({
             scope: projKey || null,
             role: 'user',
-            text,
-            sessionId: session?.id === undefined ? null : String(session.id),
-            turn: message?.turn ?? null,
+            text: archiveText,
+            sessionId: sid,
+            turn: archiveTurn,
             step: message?.step ?? null,
           })
           // 待办 B：同上，窗口内落旧库的要记重放账。
           noteMigrateWindowWrite('archive', {
             scope: projKey || null,
             role: 'user',
-            text,
-            sessionId: session?.id === undefined ? null : String(session.id),
-            turn: message?.turn ?? null,
+            text: archiveText,
+            sessionId: sid,
+            turn: archiveTurn,
             step: message?.step ?? null,
-          })
-          if (archived.written) diag('archive-user', { project: projKey ?? null, bytes: Buffer.byteLength(text, 'utf8') })
+          }, archived.id)
+          if (archived.written) {
+            diag('archive-user', {
+              project: projKey ?? null,
+              bytes: Buffer.byteLength(archiveText, 'utf8'),
+              placeholder: archiveText !== text,
+            })
+          }
         } catch (e) {
           diag('archive-write-failed', { role: 'user', message: String(e?.message ?? e) })
         }
@@ -6885,54 +7730,49 @@ export function apply(ctx, rawConfig = {}) {
       // 但原文已由 archive 层完整保留，不会因为「判不出」而丢。
       for (const hit of analysis.hits) {
         const confidence = hit.score >= STRONG_THRESHOLD ? 'high' : 'low'
-        if (dbStoreExists()) {
-          try {
-            const r = dbStore.recordEmotion({
-              kind: hit.cls,
-              evidence: hit.evidence,
-              text,
-              confidence,
-              score: hit.score,
-            })
-            // 待办 B：情绪虽可再生且不进检索，仍一并补写 —— 半护会留下
-            // 「有的写了有的没写」这种更难解释的状态。
-            noteMigrateWindowWrite('emotion', {
-              kind: hit.cls,
-              evidence: hit.evidence,
-              text,
-              confidence,
-              score: hit.score,
-            })
-            if (r.written) {
-              diag('emotion-recorded', { cls: hit.cls, score: hit.score, confidence, db: true })
-              logger.info?.(`[dsh-memory] 已录入用户情绪（${hit.cls}·${confidence === 'high' ? '强' : '弱'}）：${text.slice(0, 70)}`)
-            }
-          } catch (e) {
-            logger.warn?.(`[dsh-memory] 情绪入库失败（${hit.cls}）：${e?.message ?? e}`)
-          }
+        // A07：`store` 是 createStore 的返回对象，**没有** recordEmotion 方法；
+        // 原来的 .md 时代 else 分支在 db 不可用时必然抛 TypeError。
+        // 现在只走 dbStore，且 db 不可用时明确 diag 并跳过，不假装写入。
+        if (!dbStoreExists() || typeof dbStore?.recordEmotion !== 'function') {
+          diag('emotion-write-skipped', {
+            cls: hit.cls,
+            reason: 'db-unavailable',
+            note: '本插件只使用 SQLite（memory.db），库不可用时跳过情绪录入',
+          })
           continue
         }
-        await store
-          .recordEmotion({
+        try {
+          const r = dbStore.recordEmotion({
             kind: hit.cls,
             evidence: hit.evidence,
             text,
             confidence,
             score: hit.score,
-            ironic: analysis.ironic,
           })
-          .then((result) => {
-            if (result.written) {
-              logger.info?.(`[dsh-memory] 已录入用户情绪（${result.kind}·${confidence === 'high' ? '强' : '弱'}）：${String(result.line ?? '').slice(0, 70)}`)
-            }
+          // 待办 B：情绪虽可再生且不进检索，仍一并补写 —— 半护会留下
+          // 「有的写了有的没写」这种更难解释的状态。
+          noteMigrateWindowWrite('emotion', {
+            kind: hit.cls,
+            evidence: hit.evidence,
+            text,
+            confidence,
+            score: hit.score,
           })
-          .catch((error) => logger.warn?.(`[dsh-memory] 情绪录入失败（${hit.cls}）：${error?.message ?? error}`))
+          if (r.written) {
+            diag('emotion-recorded', { cls: hit.cls, score: hit.score, confidence, db: true })
+            logger.info?.(`[dsh-memory] 已录入用户情绪（${hit.cls}·${confidence === 'high' ? '强' : '弱'}）：${text.slice(0, 70)}`)
+          }
+        } catch (e) {
+          diag('emotion-write-failed', { cls: hit.cls, message: String(e?.message ?? e) })
+          logger.warn?.(`[dsh-memory] 情绪入库失败（${hit.cls}）：${e?.message ?? e}`)
+        }
       }
 
       // 待判队列已停用（2026-11-14）：以前弱信号会排队等模型裁决，
       // 现在弱信号直接入库，不再打断对话让模型判「算不算情绪」。
       // 历史队列里的旧条目仍会由 turn-stopping 正常消费，不丢。
     } catch (error) {
+      diag('emotion-check-FAILED', { message: String(error?.message ?? error) })
       logger.warn?.(`[dsh-memory] 情绪检测失败：${error?.message ?? error}`)
     }
   })
@@ -7030,6 +7870,17 @@ export function apply(ctx, rawConfig = {}) {
 
   /** sessionId → 本轮已经写过几次 /log —— 用于识别「同一轮写多条」 */
   const turnLogWrites = new Map()
+
+  /**
+   * B14：sessionId → 本轮 user 文本的快照边界（`agent/pre-step` 记下 turn 与起始 seq）。
+   *
+   * `user/message` 的事件 data 没有 turn 字段（见 collectTurnTexts 注释），
+   * 所以只能按 seq 区间把 user 消息归属到本轮。pre-step 发生在 step/start、
+   * user/message 落库之前，此刻的 `session.seq` 就是本轮用户消息可能占用的
+   * 最小 seq；同一轮多步只记第一次（见 pre-step 的 `prev !== turn` 分支）。
+   * 每条会话只保留一个对象，下一轮 pre-step 覆盖，消费后删除。
+   */
+  const turnTextSnapshots = new Map()
 
   // ---- 已删除：preStepReminded 闸门与 pre-step 提醒通道（2026-11-18）----
   //
@@ -7149,6 +8000,62 @@ export function apply(ctx, rawConfig = {}) {
   const logRouteHits = new Map()
 
   /**
+   * D07 / C26：本插件进程内部补记请求的凭据（仅存在于闭包内）。
+   *
+   * 每次插件实例化时随机生成，不写盘、不进状态、不进响应/诊断。
+   * `/log` 只认带着这个 nonce 的请求头为「内部补记」；请求体
+   * `backfill: true` 不再能自证。`runBackfillTask` 与 `/log` 共用
+   * 同一个 `apply` 闭包，因此两边引用的是同一个值。
+   */
+  const BACKFILL_NONCE = randomBytes(24).toString('hex')
+
+  /**
+   * ★ A06：本轮流水写入的**唯一记账入口**（标记通道 + `/log` 都走这里）。
+   *
+   * 修的是「用正文标记写成功的轮次仍被补记、重复一条」：
+   * 以前标记通道只置 `turnActivity.wroteLog`，不推进 `turnLogWrites`；
+   * 而 `turn/end` 的补记判定同时看 `turnLogWrites` 与 `logRouteHits`，
+   * 两条通道的记账口径不一致。现在**所有真实写入**统一在这里落账，
+   * `turn/end` 只认这一处的 `turnLogWrites`。
+   *
+   * 语义约定：
+   *   · `sid` 为空 → 不写任何按会话的 Map、不建键、不抛错，只留 `log-no-sid` 诊断；
+   *   · `turn` 由调用方从 `currentTurn.get(sid)` 取；没有已知 turn 时
+   *     保持原 `/log` 语义（`wroteLog` 记上、但不建 turn 计数器）；
+   *   · counter 的 turn 与本次不同 → 先重置为 `{ turn, writes: 0 }` 再累加（按轮次统一重置）；
+   *   · `turnActivity.wroteLog = true` 一并更新，保 `turn-stopping` 的 writeFailStreak 语义；
+   *   · 同一轮 `writes > 1` → 打 `log-same-turn-multi`（带 `via`，由本入口统一打，不重复）；
+   *   · 补记（`fromBackfill === true`）不得调用本函数 —— 由 `/log` 调用方守卫，
+   *     以免污染当前/下一轮的补记判据。
+   *
+   * 用 `function` 声明（而非箭头 const）：它在 `apply` 内被提升，
+   * 先于本处注册的标记通道监听器也不会有 TDZ 风险。
+   */
+  function recordTurnLogWrite(sid, turn, opts) {
+    const { via = 'marker', count = 1, logId } = opts ?? {}
+    if (typeof sid !== 'string' || sid === '') {
+      diag('log-no-sid', { via, note: '缺少 sessionId，不参与轮次记账' })
+      return { turnOfLog: null, turnWrites: null }
+    }
+    const rec = turnActivity.get(sid) ?? { writes: 0, wroteMemory: false, wroteLog: false }
+    rec.wroteLog = true
+    turnActivity.set(sid, rec)
+
+    if (!Number.isInteger(turn)) return { turnOfLog: null, turnWrites: null }
+    let counter = turnLogWrites.get(sid)
+    if (counter === undefined || counter.turn !== turn) {
+      counter = { turn, writes: 0 }
+      turnLogWrites.set(sid, counter)
+    }
+    const n = Number.isInteger(count) && count > 0 ? count : 1
+    counter.writes += n
+    if (counter.writes > 1) {
+      diag('log-same-turn-multi', { turn, writes: counter.writes, via, logId })
+    }
+    return { turnOfLog: turn, turnWrites: counter.writes }
+  }
+
+  /**
    * sessionId → 本轮各条 assistant 消息的收尾语快照（2026-11-18）。
    *
    * ## 为什么需要它
@@ -7173,11 +8080,13 @@ export function apply(ctx, rawConfig = {}) {
    * ## 只存必要字段
    *
    * 不存正文（正文已在 `archive` 里），只存「这条带几处、末行是不是」。
+   * B18：另存 `configured`（是否配了收尾语）与 `lastHeartbeatLast`
+   * （最后一条归档消息的末行判定），分别用于「未配置不误报」与 `misplaced`。
    * 轮次结束时整条记录删掉，不跨轮累积。
    */
   const turnHeartbeats = new Map()
 
-  /** `sessionId|turn` → 该轮的收尾语快照 { count, messages } */
+  /** `sessionId|turn` → 该轮的收尾语快照 { count, messages, withoutHeartbeat, configured, lastHeartbeatLast } */
   const turnHeartbeatKey = (sessionKey, turn) => `${sessionKey}|${turn}`
 
   /**
@@ -7283,6 +8192,49 @@ export function apply(ctx, rawConfig = {}) {
   /** 闸门键前缀 —— 见 `fatfishSteerGuard` 的命名说明 */
   const FATFISH_STEER_GUARD_KEY = `${PLUGIN_SOURCE_KIND}:steer`
 
+  /**
+   * B17：清理某个会话的轮次/会话状态（全部是 apply 闭包内的进程内 Map）。
+   *
+   * 调用点：
+   *   · `turn/end`（本轮正式结束，所有早退分支之前）：清掉本轮 Map 键；
+   *   · `agent/pre-step` 进入新一轮（`prev !== turn`）：清掉上一轮残留，
+   *     保证取消/abort 轮（没有 turn-stopping / turn/end）不会污染下一轮；
+   *   · `agent/turn-stopping` 发现 `prev !== turn`（该轮没进 pre-step）：
+   *     先清残留再按本轮起账；
+   *   · `session/disposed`：会话离开 store 时全清（含 `writeFailStreak`）。
+   *
+   * 语义约定：
+   *   · `writeFailStreak` 是**跨轮**计数（连续 N 轮没写流水），turn/end 必须
+   *     保留它（传 `keepFailStreak: true`），只有会话销毁/上界淘汰才清；
+   *   · `turnActivity` 仍按 sid 分键（A06/C26 的契约），freshness 由上述
+   *     turn 切换清理保证（不依赖 `sid|turn` 复合键）；
+   *   · `turn-stopping` 传 `keepRouteHits: true`：`logRouteHits` 要留给
+   *     晚于它的 `turn/end` 读取（既有防线，见 turn/end 那段注释）；
+   *   · 删除用统一循环，不重建任何 Map（闭包/测试里可能直接持有原 Map 引用）。
+   */
+  function cleanupSessionTurnState(sid, opts) {
+    if (typeof sid !== 'string' || sid === '') return
+    const keepFailStreak = opts?.keepFailStreak === true
+    const entries = [
+      [currentTurn, sid],
+      [turnLogWrites, sid],
+      [turnActivity, sid],
+      [turnStartedAt, sid],
+      [turnTextSnapshots, sid],
+      [fatfishSteerGuard, `${FATFISH_STEER_GUARD_KEY}:${sid}`],
+    ]
+    if (opts?.keepRouteHits !== true) entries.push([logRouteHits, sid])
+    if (!keepFailStreak) entries.push([writeFailStreak, sid])
+    for (const [map, key] of entries) map.delete(key)
+  }
+
+  /** B17：按会话 Map 的硬上界（C26 的 capSessionMap 同口径），在 pre-step 统一兜底。 */
+  function capSessionTurnMaps() {
+    for (const map of [currentTurn, turnLogWrites, turnActivity, turnStartedAt, turnTextSnapshots, logRouteHits, writeFailStreak]) {
+      capSessionMap(map, SESSION_STATE_LIMIT)
+    }
+  }
+
   safeOn('tools/result', (exec, result) => {
     try {
       const name = exec?.name
@@ -7298,7 +8250,7 @@ export function apply(ctx, rawConfig = {}) {
       const target = typeof raw === 'object' && raw !== null ? raw.file_path ?? raw.path : undefined
       if (typeof target === 'string' && target !== '') {
         try {
-          if (isInside(store.root, resolve(target)) && result?.isError === true) {
+          if (isInside(resolveRealPath(store.root), resolveRealPath(resolve(target))) && result?.isError === true) {
             const detail = result?.content?.[0]?.text ?? result?.message ?? ''
             const text = typeof detail === 'string' ? detail : JSON.stringify(detail)
             if (/denied|permission|sandbox|拒绝|沙箱|EACCES|EPERM/i.test(text)) {
@@ -7325,6 +8277,7 @@ export function apply(ctx, rawConfig = {}) {
       // 2026-11-18（C4）：按 sessionKey 分键 —— 原来是裸 let，
       // 多会话下会算成「从别的会话开始的那一刻」，turnMs 翻倍。
       if (!turnStartedAt.has(sessionKey)) turnStartedAt.set(sessionKey, Date.now())
+      capSessionMap(turnStartedAt, SESSION_STATE_LIMIT)
 
       // 记录「本轮是否已经写过记忆目录」。
       //
@@ -7336,7 +8289,7 @@ export function apply(ctx, rawConfig = {}) {
         const raw = typeof args === 'object' && args !== null ? args.file_path ?? args.path : undefined
         if (typeof raw === 'string' && raw !== '') {
           try {
-            if (isInside(store.root, resolve(raw))) record.wroteMemory = true
+            if (isInside(resolveRealPath(store.root), resolveRealPath(resolve(raw)))) record.wroteMemory = true
           } catch {
             /* 路径解析失败就当没写过 */
           }
@@ -7344,6 +8297,7 @@ export function apply(ctx, rawConfig = {}) {
       }
 
       turnActivity.set(sessionKey, record)
+      capSessionMap(turnActivity, SESSION_STATE_LIMIT)
     } catch (error) {
       logger.warn?.(`[dsh-memory] 轮次活动统计失败：${error?.message ?? error}`)
     }
@@ -7390,11 +8344,28 @@ export function apply(ctx, rawConfig = {}) {
 
       if (canProceed) {
         const prev = currentTurn.get(agentId)
-        currentTurn.set(agentId, turn)
         // 新一轮 → 清零本轮流水写入次数。
         // 只在**轮次号变化**时清，同一轮的多步不会把计数抹掉。
         if (prev !== turn) {
+          // B17：先清掉上一轮残留（取消/abort 轮可能没有 turn-stopping /
+          // turn/end，turnActivity / turnStartedAt / 旧 logRouteHits 会留下
+          // 来污染下一轮判定），再建立本轮的新状态。
+          cleanupSessionTurnState(agentId, { keepFailStreak: true })
+          currentTurn.set(agentId, turn)
           turnLogWrites.set(agentId, { turn, writes: 0 })
+          // B14：记下本轮事件下界。pre-step 先于 step/start、user/message 落库，
+          // 所以当前 session.seq 是本轮用户消息的最小可能 seq；只在轮次变化时
+          // 记录，同一轮的多步共享同一个起点（steering 消息仍在本轮区间内）。
+          const turnStartSeq = agent?.session?.seq
+          turnTextSnapshots.set(agentId, {
+            turn,
+            fromSeq: Number.isInteger(turnStartSeq) && turnStartSeq >= 0 ? turnStartSeq : null,
+          })
+          // B17：按会话分键的 Map 都有硬上界（C26 的 capSessionMap 同口径），
+          // 正常路径靠上面的清理释放键，这里兜住任何漏清/长驻场景。
+          capSessionTurnMaps()
+        } else {
+          currentTurn.set(agentId, turn)
         }
 
         // ---- 2026-11-18：v1「当场提醒写流水」已整段删除 ----
@@ -7429,10 +8400,21 @@ export function apply(ctx, rawConfig = {}) {
       // 正常路径下 `agent/pre-step` 已经写了当前轮次；这里再写一次是**兜底**：
       // 万一某轮一个 step 都没进（例如用户消息直接触发拒绝），pre-step 不会来，
       // 那就只能靠终点事件拿到 turn。两个来源写的值应当一致。
-      if (sessionKey !== undefined && Number.isInteger(turn)) {
+      if (Number.isInteger(turn)) {
         const prev = currentTurn.get(sessionKey)
-        currentTurn.set(sessionKey, turn)
-        if (prev !== turn) turnLogWrites.set(sessionKey, { turn, writes: 0 })
+        if (prev !== turn) {
+          // B17：本轮没进 pre-step（或上一轮是取消/abort 残留下来的）——
+          // 先清残留再按本轮重新起账；否则旧 turnActivity.wroteLog=true 会把
+          // 本轮判成「写过」，writeFailStreak 反而被清零。
+          // keepRouteHits：logRouteHits 必须留给 turn/end 读（既有防线）。
+          cleanupSessionTurnState(sessionKey, { keepFailStreak: true, keepRouteHits: true })
+          currentTurn.set(sessionKey, turn)
+          turnLogWrites.set(sessionKey, { turn, writes: 0 })
+          capSessionMap(currentTurn, SESSION_STATE_LIMIT)
+          capSessionMap(turnLogWrites, SESSION_STATE_LIMIT)
+        } else {
+          currentTurn.set(sessionKey, turn)
+        }
       }
 
       // ---- C1-A：收尾语「打嗝」修复（2026-11-18）----
@@ -7713,6 +8695,7 @@ export function apply(ctx, rawConfig = {}) {
         const prev = writeFailStreak.get(sessionKey) ?? 0
         writeFailStreak.set(sessionKey, prev + 1)
       }
+      capSessionMap(writeFailStreak, SESSION_STATE_LIMIT)
 
       const failStreak = writeFailStreak.get(sessionKey) ?? 0
       // ⚠️ 2026-11-16 加固：无条件记录本轮结算结果。
@@ -8154,8 +9137,7 @@ export function apply(ctx, rawConfig = {}) {
     try {
       injected.effect(
         () => {
-          registeredCommand = true
-          return injected.commands.register({
+          const disposer = injected.commands.register({
             name: 'memory',
             description: '查看、追加、检索记忆',
             input: { hint: 'status | append <内容> | search <关键词> | projects | emotions | consolidate' },
@@ -8220,6 +9202,12 @@ export function apply(ctx, rawConfig = {}) {
                   const st = await store.readState()
                   const rj = store.resolveProjectKey(cwd, st)
                   const r = dbStore.appendLog(rj?.scope, content)
+                  // A03：窗口内已落旧库 → 记重放账（sourceId 作幂等键）。
+                  noteMigrateWindowWrite(
+                    'log',
+                    { scope: r.project, text: content, opts: {} },
+                    r.id,
+                  )
                   return { kind: 'success', text: `已追加到 ${r.project}` }
                 } catch (error) {
                   return { kind: 'error', text: `未追加：${error?.message ?? error}` }
@@ -8238,15 +9226,35 @@ export function apply(ctx, rawConfig = {}) {
                 const crossProject = action === 'search!'
                 const st = await store.readState()
                 const rj = store.resolveProjectKey(cwd, st)
+                // ★ B15：默认搜索必须落在「已登记项目」的 scope 上。
+                //   resolveProjectKey 对任何存在的目录都会算 slugify(basename)，不要求已登记；
+                //   cwd 缺失/盘符根时更是返回 undefined。旧实现把 `rj?.scope ?? null` 直接
+                //   交给 dbStore.search，projectName=null 会让 isolate=false ——
+                //   静默退化成跨项目检索，用户以为在搜本项目。
+                //   现在：解析不到已登记项目就明确报错、不执行检索；跨项目必须显式
+                //   `/memory search!`（crossProject:true）。
+                const registered = !!(rj?.key && st?.projects?.[rj.key])
+                if (!crossProject && !registered) {
+                  const where = cwd ? `当前工作区未登记为项目：${cwd}` : '当前会话没有工作区路径（cwd 缺失）'
+                  return {
+                    kind: 'error',
+                    text: [
+                      `无法确定当前项目：${where}。`,
+                      '未执行检索（不会静默搜到其他项目）。',
+                      `要跨全部项目查找，请显式使用：/memory search! ${query}`,
+                      '或先在本工作区正常对话/写入一次，让它登记为项目后再搜。',
+                    ].join('\n'),
+                  }
+                }
                 const rows = dbStore.search(query, {
                   limit: 15,
-                  // 检索按 scope（记忆名），不是目录名
-                  projectName: rj?.scope ?? null,
+                  // 检索按 scope（记忆名），不是目录名；只有显式跨项目时才允许为 null
+                  projectName: registered ? rj.scope : null,
                   crossProject,
                 })
                 const scopeHint = crossProject
                   ? '· 跨全部项目'
-                  : rj?.scope
+                  : registered
                     ? `· 仅本项目「${rj.scope}」+ 全局规则`
                     : ''
                 if (rows.length === 0) {
@@ -8274,13 +9282,7 @@ export function apply(ctx, rawConfig = {}) {
                 }
               }
               if (action === 'show') {
-                const id = Number(words[0])
-                if (!Number.isInteger(id)) return { kind: 'error', text: '用法：/memory show <id>' }
-                if (!dbStoreExists()) return { kind: 'error', text: '记忆库不可用，无 id 概念' }
-                const table = findTableById(id)
-                if (!table) return { kind: 'error', text: `找不到 id=${id}` }
-                const one = dbStore.getById(table, id)
-                return {
+                const formatOne = (table, one) => ({
                   kind: 'success',
                   text: [
                     `#${one.id}  表=${table}  status=${one.status}`,
@@ -8291,7 +9293,30 @@ export function apply(ctx, rawConfig = {}) {
                   ]
                     .filter((line) => line !== '')
                     .join('\n'),
+                })
+                const spec = /^([A-Za-z_]+):(\d+)$/.exec(String(words[0] ?? ''))
+                if (spec) {
+                  if (!dbStoreExists()) return { kind: 'error', text: '记忆库不可用，无 id 概念' }
+                  const table = assertTable(spec[1], { allowExtra: true })
+                  const id = Number(spec[2])
+                  const one = dbStore.getById(table, id)
+                  if (!one) return { kind: 'error', text: `找不到 ${table} 表的 id=${id}` }
+                  return formatOne(table, one)
                 }
+                const id = Number(words[0])
+                if (!Number.isInteger(id)) return { kind: 'error', text: '用法：/memory show <id> 或 <table>:<id>' }
+                if (!dbStoreExists()) return { kind: 'error', text: '记忆库不可用，无 id 概念' }
+                const found = findTableById(id)
+                if (found.ambiguous) {
+                  return {
+                    kind: 'error',
+                    text: `id=${id} 在 ${found.tables.join(' / ')} 多张表中都存在，请显式指定表：/memory show <table>:${id}`,
+                  }
+                }
+                const table = found.table
+                if (!table) return { kind: 'error', text: `找不到 id=${id}` }
+                const one = dbStore.getById(table, id)
+                return formatOne(table, one)
               }
               if (action === 'emotions') {
                 if (dbStoreExists()) {
@@ -8302,10 +9327,11 @@ export function apply(ctx, rawConfig = {}) {
                     text: [
                       `共 ${total} 条（显示最近 ${rows.length}）：`,
                       '',
-                      ...rows.map((r) => `#${r.id} [${r.status}${r.review ? '·' + r.review : ''}] ${r.text.slice(0, 80)}`),
+                      ...rows.map((r) => `emotion#${r.id} [${r.status}${r.review ? '·' + r.review : ''}] ${r.text.slice(0, 80)}`),
                       '',
-                      '修正：/memory review <id> retract  → 标记为「说过但当时不算」',
-                      '      /memory review <id> delete   → 标记为「记错了」',
+                      '修正：/memory review emotion:<id> retract  → 标记为「说过但当时不算」',
+                      '      /memory review emotion:<id> delete   → 标记为「记错了」',
+                      '      /memory review emotion:<id> restore  → 恢复 active 并清除复核标记',
                     ].join('\n'),
                   }
                 }
@@ -8320,26 +9346,33 @@ export function apply(ctx, rawConfig = {}) {
                   text: [
                     `共 ${total} 条（显示最近 ${rows.length}）：`,
                     '',
-                    ...rows.map((r) => `#${r.id} [${r.cls ?? ''}] ${String(r.text).slice(0, 80)}`),
+                    ...rows.map((r) => `emotion#${r.id} [${r.cls ?? ''}] ${String(r.text).slice(0, 80)}`),
                   ].join('\n'),
                 }
               }
               if (action === 'review') {
                 if (!dbStoreExists()) return { kind: 'error', text: '记忆库不可用' }
-                const id = Number(words[0])
+                // A03：窗口内直接改库会只改到旧库、切库后丢失 —— 明确拒绝并让用户稍后重试。
+                if (migratingWindow === true) return { kind: 'error', text: '记忆根目录正在迁移，请等迁移完成后再复核记忆' }
+                const spec = /^([A-Za-z_]+):(\d+)$/.exec(String(words[0] ?? ''))
                 const what = words[1]
-                if (!Number.isInteger(id) || !['retract', 'delete', 'restore'].includes(what)) {
-                  return { kind: 'error', text: '用法：/memory review <id> retract|delete|restore' }
+                if (!spec || !['retract', 'delete', 'restore'].includes(what)) {
+                  return { kind: 'error', text: '用法：/memory review <table>:<id> retract|delete|restore（必须显式指定表名，不接受裸 id）' }
                 }
-                const table = findTableById(id)
-                if (!table) return { kind: 'error', text: `找不到 id=${id}` }
+                const table = requireTableForMutation(spec[1])
+                const id = Number(spec[2])
+                // logs 没有 review / review_note 列，不能静默改到别的表；
+                // /memory review 的三种动作都作用于复核状态，对 logs 一律显式拒绝。
+                if (table === 'logs') {
+                  return { kind: 'error', text: 'logs 表没有 review / review_note 列，不支持 /memory review（如需停用/软删请用 GUI 或 /api/dsh-memory/entry/status）' }
+                }
                 if (what === 'delete') {
                   dbStore.softDelete(table, id)
                   return { kind: 'success', text: `#${id}（${table}）已标记删除（可在 GUI 恢复）` }
                 }
                 if (what === 'restore') {
-                  dbStore.setReview(table, id, null)
-                  return { kind: 'success', text: `#${id}（${table}）已恢复` }
+                  dbStore.restoreEntry(table, id)
+                  return { kind: 'success', text: `#${id}（${table}）已恢复为 active 并清除复核标记` }
                 }
                 dbStore.setReview(table, id, 'retracted')
                 return { kind: 'success', text: `#${id}（${table}）已标记「撤回过」——不再注入，但仍可查` }
@@ -8367,13 +9400,18 @@ export function apply(ctx, rawConfig = {}) {
               return { kind: 'error', text: `未知动作：${action}` }
             },
           })
+          // B01：只有 register 成功之后才置位，抛错时不会误报 OK。
+          registeredCommand = true
+          diag('command-registered')
+          return disposer
         },
         'dsh-memory: command',
       )
-      diag('command-registered')
     } catch (error) {
-      diag('command-FAILED', { message: String(error?.message ?? error) })
-      logger.warn?.(`[dsh-memory] 注册 /memory 失败：${error?.message ?? error}`)
+      const message = String(error?.message ?? error)
+      registrationErrors.push(`command:memory: ${message}`)
+      diag('command-FAILED', { message })
+      logger.warn?.(`[dsh-memory] 注册 /memory 失败：${message}`)
     }
   })
 
@@ -8383,6 +9421,21 @@ export function apply(ctx, rawConfig = {}) {
     const json = (res, status, payload) => {
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify(payload))
+    }
+    /**
+     * A03（2026-12-28）：迁移窗口内拒绝会直接改库/改配置的 API 写。
+     * 窗口里的日志 / 原文 / 情绪走「写穿旧库 + 重放」的缓冲路径（不经过这里）；
+     * 其余写路由没有重放能力，一律 409 让调用方稍后重试。
+     * 返回 true 表示已回 409（调用方直接 return）。
+     */
+    const rejectWhileMigrating = (res) => {
+      if (migratingWindow !== true) return false
+      json(res, 409, {
+        ok: false,
+        code: 'ROOT_MOVE_IN_PROGRESS',
+        error: '记忆根目录正在迁移，请等迁移完成后再试',
+      })
+      return true
     }
 
     // ============================================================
@@ -8540,11 +9593,21 @@ export function apply(ctx, rawConfig = {}) {
      * `Access-Control-Allow-*`**，于是预检失败 → 请求根本发不出去。
      * 而同源的 GUI 请求不经预检，照常工作。
      *
-     * ## 为什么只对这几条加，而不是全部
+     * ## 判据（B04，2026-12-28 收紧）
      *
-     * `/log` 是模型经 pwsh 调用的主链路，**绝不能加**（硬约束 15：
-     * 影响写入 = 数据丢失）。`/search` `/archive` 是只读，加了只会让
-     * 正常查询变复杂。
+     * 不只是「不可逆」：**所有会写入记忆/用户文件、或改变记忆归属的写方法路由**
+     * 都必须入列。同源页面能不带意图头直接调它们 = 改数据。断言见
+     * `_dbpreview/selfcheck-audit-b04-danger-routes-complete.mjs`：遍历真实
+     * routes 与 `DANGER_ROUTES` 比对，漏登记会红。
+     *
+     * ## 为什么 `/log` 继续排除
+     *
+     * `/log` 是**设计内的主写入通道**：模型经 `log.ps1`（或退回的直接 POST）
+     * 写流水，写记忆本身就是正常业务，不是对已有条目的破坏性改动。
+     * 硬约束 15 把「影响写入」定为数据丢失级别 —— 一旦给它加意图头闸门，
+     * 没带头的写流水调用会静默 403、该进库的记忆进不去。所以 `/log` 永远
+     * 排除；只读路由（`/search` `/archive` 等）也不入列，加了只会让正常查询
+     * 变复杂（`scope/delete/status` 是为锁态可见性特意保留的例外）。
      */
     const DANGER_ROUTES = new Set([
       '/api/dsh-memory/purge', // 物理删除，不可逆
@@ -8563,6 +9626,14 @@ export function apply(ctx, rawConfig = {}) {
       //   记忆归属（项目规则升成全局后影响所有项目的注入），准入标准两条全中。
       //   此前是漏网之鱼：任何同源页面都能不带任何确认直接调它。
       '/api/dsh-memory/entry/upgrade-global',
+      // ★ 2026-12-28（B04）：按「写方法路由（POST 会改记忆/用户文件）」判据补齐的漏项。
+      //   任何同源页面此前都能不带意图头直接调它们改数据。
+      '/api/dsh-memory/entry/update', // 改正文 / review
+      '/api/dsh-memory/entry/status', // 停用 / 恢复 / 软删
+      '/api/dsh-memory/entry/topic', // 改 topic（单条与批量 items 同路径）
+      '/api/dsh-memory/entry/create', // 新增条目
+      '/api/dsh-memory/heartbeat', // POST 写用户 policy.md 的收尾语
+      '/api/dsh-memory/enhancements', // POST 写 enhancements.json
     ])
 
     /** 危险路由必须带的请求头。值只用来区分「有意调用」，不是密钥。 */
@@ -8694,20 +9765,31 @@ export function apply(ctx, rawConfig = {}) {
       const projects = st.projects ?? {}
       const out = scopes.map((sc) => {
         const proj = collectProjectsForScope(projects, sc.scope)
+        // B02：status 的指纹必须与 arm / delete 同源。三者都用 snapshotScope() 的三表快照
+        // （含 minId/maxId）作为 ranges —— listScopesWithData() 的 tables 是「计数对象」
+        // （{rules: n, logs: n, archive: n}），直接当 ranges 传会让 span() 读不到
+        // minId/maxId（全是 undefined → [null, null]），status 与 arm 的指纹永远对不上。
+        // 响应里的 tables / total 仍保持计数形状（GUI 契约不变），只是数据取自同一份快照。
+        const snap = dbStore.snapshotScope(sc.scope)
+        const counts = {
+          rules: snap.tables.rules.all,
+          logs: snap.tables.logs.all,
+          archive: snap.tables.archive.all,
+        }
         return {
           scope: sc.scope,
-          tables: sc.tables,
-          total: sc.total,
+          tables: counts,
+          total: snap.total.all,
           dirs: proj.dirs,
           keys: proj.keys,
           shared: proj.shared,
           forbidden: isForbiddenScope(sc.scope).forbidden,
           fingerprint: fingerprintScopeCounts({
             scope: sc.scope,
-            rules: sc.tables.rules,
-            logs: sc.tables.logs,
-            archive: sc.tables.archive,
-            ranges: sc.tables,
+            rules: counts.rules,
+            logs: counts.logs,
+            archive: counts.archive,
+            ranges: snap.tables,
           }),
         }
       })
@@ -8830,6 +9912,8 @@ export function apply(ctx, rawConfig = {}) {
             if (req.method !== 'POST') {
               return json(res, 405, { ok: false, error: '只接受 POST（物理删除）' })
             }
+            // A03：迁移窗口内拒绝会直接改库的写（窗口只缓冲 log/archive/emotion）。
+            if (rejectWhileMigrating(res)) return
             if (!scopeDeleteGate.isUnlocked()) {
               return json(res, 403, { ok: false, error: '删除功能未开启，请先在页签点【开启删除功能】', reason: 'locked' })
             }
@@ -8844,6 +9928,8 @@ export function apply(ctx, rawConfig = {}) {
             scopeDeleteBusy = true
             claimedScopeDelete = true
             const body = await readBody(req)
+            // readBody 期间窗口可能才打开 —— 在真正的库写之前再查一次（同步段）。
+            if (rejectWhileMigrating(res)) return
             const scope = typeof body.scope === 'string' ? body.scope.trim() : ''
             const before = dbStore.snapshotScope(scope)
             const archive = before.tables.archive.all
@@ -9050,6 +10136,8 @@ export function apply(ctx, rawConfig = {}) {
                 : '记忆库不可用（文件式记忆已移除），info.projects 只是历史遗留统计',
               // 收尾语（心跳）：存在 policy.md，不在数据库
               heartbeat: readHeartbeat(),
+              // C06：客户端按字节校验收尾语输入，上限必须与服务端同一常量派生。
+              heartbeatMaxBytes: HEARTBEAT_MAX_BYTES,
               rootReason: store.rootReason,
               onSystemDrive: store.isSystemDriveTarget(store.root),
               drives: store.candidateDrives(),
@@ -9072,7 +10160,12 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/entries',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '记忆库不可用，无条目接口' })
+            if (!dbStoreExists()) {
+              return json(res, 503, {
+                ok: false,
+                error: dbStoreError ? `记忆库不可用：${dbStoreError}` : '记忆库不可用',
+              })
+            }
             const url = new URL(req.url, 'http://localhost')
             const q = url.searchParams
             // v2 拆表后必须知道查哪张表。
@@ -9148,7 +10241,12 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/entry',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '记忆库不可用' })
+            if (!dbStoreExists()) {
+              return json(res, 503, {
+                ok: false,
+                error: dbStoreError ? `记忆库不可用：${dbStoreError}` : '记忆库不可用',
+              })
+            }
             const url = new URL(req.url, 'http://localhost')
             const table = url.searchParams.get('table')
             const rawId = url.searchParams.get('id')
@@ -9184,7 +10282,12 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/archive',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '记忆库不可用' })
+            if (!dbStoreExists()) {
+              return json(res, 503, {
+                ok: false,
+                error: dbStoreError ? `记忆库不可用：${dbStoreError}` : '记忆库不可用',
+              })
+            }
             const url = new URL(req.url, 'http://localhost')
             const scope = url.searchParams.get('scope') || undefined
             const role = url.searchParams.get('role') || undefined
@@ -9246,18 +10349,39 @@ export function apply(ctx, rawConfig = {}) {
             const body = await readBody(req)
             const id = parseId(body.id)
             if (id === null) return json(res, 400, { ok: false, error: '需要 id（正整数）' })
-            // 表名来自 body，进 store 前先校验（store 层也有兜底，这里是为了错误更明确）
-            const table = body.table ? assertTable(body.table) : findTableById(id)
-            if (!table) return json(res, 400, { ok: false, error: `找不到 id=${id}` })
-            if (typeof body.text === 'string' && body.text.trim() !== '') {
-              dbStore.updateText(table, id, body.text.trim())
+            // A01：表名必须显式传，禁止按 id 猜表（四表 id 各自独立编号）
+            const table = requireTableForMutation(body.table)
+            // B03：至少要有非空 text 或 review 字段，否则不再 ok:true 空转。
+            if (Object.hasOwn(body, 'text') && typeof body.text !== 'string') {
+              return json(res, 400, { ok: false, error: 'text 必须是字符串' })
             }
-            if (body.review !== undefined) {
-              dbStore.setReview(table, id, body.review ?? null, body.reviewNote ?? null)
+            const text = typeof body.text === 'string' ? body.text.trim() : ''
+            const hasReview = Object.hasOwn(body, 'review')
+            if (!hasReview && text === '') {
+              return json(res, 400, { ok: false, error: '没有可更新的字段（需要非空 text 或 review）' })
             }
+            // B03：review 只允许 schema 约定的三种值（null / edited / retracted），
+            // 不能把任意类型写进 review 列。
+            if (hasReview && !(body.review === null || body.review === 'edited' || body.review === 'retracted')) {
+              return json(res, 400, { ok: false, error: 'review 只能是 null / edited / retracted' })
+            }
+            if (Object.hasOwn(body, 'reviewNote') && body.reviewNote !== null && typeof body.reviewNote !== 'string') {
+              return json(res, 400, { ok: false, error: 'reviewNote 必须是字符串或 null' })
+            }
+            // B03：updateText 与 setReview 同事务；任一失败整体回滚，不再部分生效。
+            // 条目不存在映射 404（区别于请求字段非法 400）。
+            // A03：窗口内拒绝（会只改旧库）。
+            if (rejectWhileMigrating(res)) return
+            dbStore.updateEntry(table, id, {
+              ...(text !== '' ? { text } : {}),
+              ...(hasReview ? { review: body.review, reviewNote: body.reviewNote ?? null } : {}),
+            })
             diag('entry-updated', { id, table })
             json(res, 200, { ok: true, id, table, entry: dbStore.getById(table, id) })
           } catch (error) {
+            if (error?.code === 'NOT_FOUND') {
+              return json(res, 404, { ok: false, error: String(error?.message ?? error) })
+            }
             json(res, 400, { ok: false, error: String(error?.message ?? error) })
           }
         },
@@ -9288,8 +10412,10 @@ export function apply(ctx, rawConfig = {}) {
             if (!['pref', 'redline', 'state'].includes(kind)) {
               return json(res, 400, { ok: false, error: `不支持的 kind：${kind}（只能是 pref / redline / state）` })
             }
+            // A03：窗口内拒绝（会只改旧库）。
+            if (rejectWhileMigrating(res)) return
             const r = dbStore.createEntry({ scope, kind, text, table })
-            diag('entry-created', { id: r.id, table: r.table, scope, kind, duplicate: r.duplicate })
+            diag('entry-created', { id: r.id, table: r.table, scope, kind: r.kind ?? kind, requestedKind: kind, duplicate: r.duplicate }) // A11：kind 记实际落库值
             json(res, 200, { ok: true, ...r, entry: dbStore.getById(r.table, r.id) })
           } catch (error) {
             json(res, 400, { ok: false, error: String(error?.message ?? error) })
@@ -9324,7 +10450,12 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/log',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 400, { ok: false, error: '记忆库不可用' })
+            // ★ A04：记忆库不可用是**服务端故障**，不是请求写错 → 503（retryable:true），
+            //   补记看到 503 会按可重试失败重新入队，不再把这一轮永久丢弃（硬约束 15）。
+            if (!dbStoreExists()) {
+              diag('log-db-unavailable', { via: 'http' })
+              return json(res, 503, { ok: false, error: '记忆库不可用', retryable: true })
+            }
             if (req.method !== 'POST') {
               return json(res, 405, { ok: false, error: '只接受 POST（写流水有副作用，别用 GET）' })
             }
@@ -9445,14 +10576,31 @@ export function apply(ctx, rawConfig = {}) {
             // 让调用方改传 scope 或改对 cwd，而不是默默写坏数据。
             let scope = typeof body.scope === 'string' ? body.scope.trim() : ''
             let scopeFrom = 'body'
+            // ★ A05：显式 scope 必须先过最小合法性校验（不要求已登记）。
+            //   否则 `__global__` / 控制字符 / 超长名字会直接污染流水表。
+            if (scope !== '' && !validateLogScopeName(scope)) {
+              diag('log-invalid-scope', { scope: scope.slice(0, 40), via: 'http' })
+              return json(res, 400, {
+                ok: false,
+                error: 'scope 不合法：不能超长、含控制字符或等于保留值 __global__',
+                scopeFrom,
+              })
+            }
             if (scope === '') {
               scopeFrom = 'cwd'
-              const cwd = typeof body.cwd === 'string' ? body.cwd : process.cwd()
+              // ★ A05：删掉 `process.cwd()` 回落。没传 cwd 就是调用方没说清项目，
+              // 回落到 DSH 主进程工作目录会凭空造出假 scope（硬约束 15）。
+              const cwd = typeof body.cwd === 'string' ? body.cwd : ''
+              if (cwd.trim() === '') {
+                return json(res, 400, {
+                  ok: false,
+                  error: '无法确定项目：请传已登记项目的 cwd，或直接传 scope。',
+                  scopeFrom,
+                })
+              }
               // ⚠️ 2026-11-17 修：这里必须是 isDirectoryPath 而不是 exists。
               //    exists 走 stat()，**文件也算存在** —— 传一个文件路径能通过校验，
               //    然后 basename 变成 scope 名（实测传 .../AGENTS.md → 建出 scope "AGENTS.md"）。
-              //    另外「在别的目录下跑命令」时 cwd 是真实存在的目录但不属于任何项目，
-              //    也会被发现——这一点由下面的 resolveProjectKey 兜底，不在本函数职责内。
               if (!(await isDirectoryPath(cwd))) {
                 return json(res, 400, {
                   ok: false,
@@ -9460,7 +10608,24 @@ export function apply(ctx, rawConfig = {}) {
                   scopeFrom,
                 })
               }
-              scope = store.resolveProjectKey(cwd, readStateSync(store))?.scope ?? ''
+              // ★ A05：resolveProjectKey 对**任何存在的目录**都会算 slugify(basename)，
+              // 不要求已登记，所以必须单独查 state.projects[resolved.key] 是否存在。
+              // 已登记时取 resolved.scope（保留改名项目 scope ≠ key 的映射）。
+              let state = { version: 2, lastConsolidate: null, projects: {} }
+              try {
+                state = readStateSync(store)
+              } catch (error) {
+                diag('log-state-FAILED', { message: String(error?.message ?? error) })
+              }
+              const resolved = store.resolveProjectKey(cwd, state)
+              if (!resolved?.key || !state?.projects?.[resolved.key]) {
+                return json(res, 400, {
+                  ok: false,
+                  error: `cwd 未登记为项目：${cwd}。请传已登记项目的 cwd，或直接传 scope。`,
+                  scopeFrom,
+                })
+              }
+              scope = resolved.scope
             }
             if (scope === '') {
               return json(res, 400, {
@@ -9494,7 +10659,7 @@ export function apply(ctx, rawConfig = {}) {
               scope,
               text,
               opts: { topic: topicFinal, summary, keywords },
-            })
+            }, r.id)
             diag('mem-写流水', {
               project: r.project,
               topic: topicFinal,
@@ -9504,18 +10669,6 @@ export function apply(ctx, rawConfig = {}) {
               via: 'http',
               scopeFrom,
             })
-            // ⚠️ 关键：把「本轮写过流水」记到 turnActivity。
-            //
-            // 不记的话，turn-stopping 里按轮结算的 writeFailStreak 会认为
-            // 这一轮没写 → 连续 4 轮后误报「你忘了写流水」。
-            // 那会把「换成新通道」变成「被自己的兜底机制反复指责」，
-            // 比不改还糟。sessionId 由查询参数带，拿不到就不记（宁可漏计数）。
-            //
-            // ⚠️ 这里同时是 `logRouteHits` 的唯一写入点。
-            //    键必须与 `turn-stopping` 里的 `sessionKey` 是同一个字符串：
-            //    那边是 `String(agent.session.id)`，这边是请求体里的 sessionId。
-            //    模型 POST 时若传错（或没传），这里记不上 —— 那是**预期的**
-            //    「宁可漏计数」，由 `sid !== ''` 守卫住。
             const sid = typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
             // ★ 2026-11-20：**补记自己发起的写入，不能算进主会话的轮次计数。**
             //
@@ -9546,63 +10699,60 @@ export function apply(ctx, rawConfig = {}) {
             //
             // `mem-写流水` / `log-written` 两行诊断**照常写**（它要可审计），
             // 库里那条也照常落 —— 只跳过「按会话记账」这一步。
-            const fromBackfill = body.backfill === true
+            // ★ D07 / C26：补记身份不再由请求体自证。
+            //   `body.backfill === true` 可被任何调用方伪造，伪造后就能跳过
+            //   按会话记账 → 毒掉漏记判据（硬约束 15）。只有本插件进程自己
+            //   发出的补记请求（`runBackfillTask`）才带进程内随机 nonce 请求头；
+            //   普通 `/log` 无论请求体写什么都按用户写入记账。
+            const fromBackfill = isInternalBackfillRequest(req, BACKFILL_NONCE)
             if (sid !== '' && fromBackfill) {
-              diag('log-from-backfill', { sid, id: r.id, note: '补记写入，不参与轮次计数' })
-            }
-            if (sid !== '' && !fromBackfill) {
-              const rec = turnActivity.get(sid) ?? { writes: 0, wroteMemory: false, wroteLog: false }
-              rec.wroteLog = true
-              turnActivity.set(sid, rec)
-              logRouteHits.set(sid, (logRouteHits.get(sid) ?? 0) + 1)
+              diag('log-from-backfill', { sid: sid.slice(0, 12), id: r.id, note: '补记写入，不参与轮次计数' })
+            } else if (body.backfill === true) {
+              // 请求体自称补记但没带（或带错）内部凭据：不再采信，仍按用户写入记账。
+              diag('log-backfill-claim-rejected', { sid: sid === '' ? null : sid.slice(0, 12), id: r.id })
             }
 
-            // ★ 2026-11-17：按轮计数，识别「同一轮写了多条」。
+            // ★ A06：/log 的记账全部收口到 recordTurnLogWrite（与标记通道同一入口）。
+            //   `logRouteHits` 语义不变：仅「有真实 sid 且非补记」时 +1，
+            //   它是「/log 被调了几次」的诊断量，**不是**写入凭据。
+            //   补记写入（fromBackfill）不进本入口，也不推进 logRouteHits。
             //
-            // ## 为什么需要它
-            //
-            // 历史实现里 `turnActivity` 以 `sessionId` 为键，一轮内写 3 条
-            // 只是把同一个 `wroteLog=true` 重复赋值 —— **事后完全分不清**
-            // 「一轮写了 3 条」和「三轮各写 1 条」。
-            //
-            // 实测（2026-11-17 05:53:52）：因为把 `system-reminder`（上下文刷新）
-            // 误当成新一轮，我在**同一轮**里写了 3 条流水。那一刻的断点记录是
-            // `logRouteHits:3` —— 计数器看得见「调了 3 次」，却无法判断
-            // 它们属于同一轮。这一条就是补上那个判断能力。
-            //
-            // ## 为什么不拦截
-            //
-            // **不拒绝第 2 条及以后的写入。** 一轮里写多条多数是正常的
-            // （先给方案、做完再看结果，各记一条 —— 今天实测 9 次多于 1 条，
-            //  其中 6 次是这种正当形态）。盲目去重会**丢掉真实内容**，
-            // 那比多记一条严重得多。
-            //
-            // 所以这里只**记录并留痕**，把判断权交给人和日志：
-            //   · turn=N 且 writes>1 → 写一条 `log-same-turn-multi` 诊断，
-            //     事后一眼能看出哪一轮重记了；
-            //   · 响应里带 `turn` 与 `turnWrites`，让调用方也看得见。
-            //
-            // 这样重记从「完全不可见」变成「有据可查」，且零数据损失。
+            // ★ C26：只对「格式合法 + 本进程见过的真实会话」记账：
+            //   · sid 不符合 `session-<uuid>` 或超长 → 不建任何 Map 键、不记账；
+            //   · 格式合法但从没出现在生命周期维护的 Map 里 → 视为未知会话，不记账。
+            //     `currentTurn` / `turnLogWrites` 只由 agent/pre-step、agent/turn-stopping
+            //     写入，`turnActivity` 只由 tools/result（真实 agent.session.id）和
+            //     已通过校验的 /log / 标记通道写入 —— 因此「在 Map 里」等价于
+            //     「来自真实会话生命周期」，伪造 uuid 进不来。
+            //   · 写入本身照常落库（硬约束 15），只跳过记账；坏 sid 留诊断。
             let turnOfLog = null
             let turnWrites = null
-            // ⚠️ 补记写入同样**不许**推进 `turnLogWrites`（见上面 `fromBackfill` 那段）：
-            //    它是 `backfill-check` 判「本轮写没写」的第二个量，
-            //    被补记推高就等于把下一轮的真实漏记判成「已写」。
-            if (sid !== '' && !fromBackfill) {
-              const known = currentTurn.get(sid)
-              if (Number.isInteger(known)) {
-                turnOfLog = known
-                const counter = turnLogWrites.get(sid)
-                if (counter !== undefined && counter.turn === known) {
-                  counter.writes += 1
-                  turnWrites = counter.writes
-                } else {
-                  // 没有计数器（插件刚重启 / 没收到 pre-step）→ 从 1 起算
-                  turnLogWrites.set(sid, { turn: known, writes: 1 })
-                  turnWrites = 1
+            if (!fromBackfill) {
+              const sidFormatBad = sid !== '' && !isValidSessionId(sid)
+              const sidKnown = sid !== '' && !sidFormatBad &&
+                (currentTurn.has(sid) || turnLogWrites.has(sid) || turnActivity.has(sid))
+              if (sid !== '' && !sidKnown) {
+                diag('log-sid-rejected', {
+                  id: r.id,
+                  sid: sid.slice(0, 12),
+                  sidLen: sid.length,
+                  reason: sidFormatBad ? 'invalid-format' : 'unknown-session',
+                })
+              } else {
+                if (sid !== '') {
+                  logRouteHits.set(sid, (logRouteHits.get(sid) ?? 0) + 1)
+                  capSessionMap(logRouteHits, SESSION_STATE_LIMIT)
                 }
-                if (turnWrites > 1) {
-                  diag('log-same-turn-multi', { turn: known, writes: turnWrites, logId: r.id })
+                const accounted = recordTurnLogWrite(sid, currentTurn.get(sid), {
+                  via: 'log',
+                  count: 1,
+                  logId: r.id,
+                })
+                turnOfLog = accounted.turnOfLog
+                turnWrites = accounted.turnWrites
+                if (sid !== '') {
+                  capSessionMap(turnActivity, SESSION_STATE_LIMIT)
+                  capSessionMap(turnLogWrites, SESSION_STATE_LIMIT)
                 }
               }
             }
@@ -9701,7 +10851,23 @@ export function apply(ctx, rawConfig = {}) {
               turnWrites,
             })
           } catch (error) {
-            json(res, 400, { ok: false, error: String(error?.message ?? error) })
+            // ★ A04：catch 里既有输入校验异常（readBody 的坏 JSON / 超大 body），
+            //   也有 appendLog / noteMigrateWindowWrite 的 SQLite/磁盘内部故障。
+            //   旧版一律 400，补记把它当「请求本身错、不可重试」→ 永久丢一轮。
+            //   现在按 classifyLogRouteError 分流：输入仍 4xx，内部故障 503/500 + retryable。
+            const classified = classifyLogRouteError(error)
+            diag('log-write-FAILED', {
+              status: classified.status,
+              kind: classified.kind,
+              retryable: classified.retryable,
+              error: String(error?.message ?? error).slice(0, 200),
+              via: 'http',
+            })
+            json(res, classified.status, {
+              ok: false,
+              error: String(error?.message ?? error),
+              retryable: classified.retryable,
+            })
           }
         },
       },
@@ -9739,6 +10905,8 @@ export function apply(ctx, rawConfig = {}) {
                 error: '需要 confirm:true 才会真删；先用 dryRun:true 看会删多少',
               })
             }
+            // A03：窗口内拒绝物理删除（会只改旧库且无法重放）。
+            if (rejectWhileMigrating(res)) return
             const r = dbStore.purgeByStatus(table, statuses, { dryRun })
             diag('purge-by-status', { table, statuses, dryRun, deleted: r.deleted ?? 0, byStatus: r.byStatus })
             logger.info?.(
@@ -9771,6 +10939,8 @@ export function apply(ctx, rawConfig = {}) {
             if (body.confirm !== true) {
               return json(res, 400, { ok: false, error: '需要 confirm:true' })
             }
+            // A03：窗口内拒绝 VACUUM（会重写旧库）。
+            if (rejectWhileMigrating(res)) return
             const r = dbStore.vacuum()
             diag('vacuum', r.after)
             logger.info?.(
@@ -9804,6 +10974,9 @@ export function apply(ctx, rawConfig = {}) {
             if (req.method !== 'POST') {
               return json(res, 405, { ok: false, error: '只接受 GET / POST' })
             }
+            // A03：收尾语写在 policy.md（会被迁移复制）。窗口内直接拒绝；
+            // 已排队的写由 writeHeartbeatSerialized 在任务开头再查一次。
+            if (rejectWhileMigrating(res)) return
             const body = await readBody(req)
             // ⚠️ 2026-11-28 修（待办 E）：**必须区分「没传 text」与「传了空串」。**
             //
@@ -9827,10 +11000,17 @@ export function apply(ctx, rawConfig = {}) {
               })
             }
             const text = body.text.trim()
-            const saved = await writeHeartbeat(text)
+            const saved = await writeHeartbeatSerialized(text)
             diag('heartbeat-saved', { empty: text === '' })
             json(res, 200, { ok: true, text: saved })
           } catch (error) {
+            if (error?.code === 'HEARTBEAT_MIGRATING') {
+              return json(res, 409, {
+                ok: false,
+                code: 'ROOT_MOVE_IN_PROGRESS',
+                error: '记忆根目录正在迁移，请等迁移完成后再修改收尾语',
+              })
+            }
             json(res, 400, { ok: false, error: String(error?.message ?? error) })
           }
         },
@@ -9848,8 +11028,8 @@ export function apply(ctx, rawConfig = {}) {
             const body = await readBody(req)
             const id = parseId(body.id)
             if (id === null) return json(res, 400, { ok: false, error: '需要 id（正整数）' })
-            const table = body.table ? assertTable(body.table) : findTableById(id)
-            if (!table) return json(res, 400, { ok: false, error: `找不到 id=${id}` })
+            // A01：删除尤其危险（profile/rules/emotion 是物理删），必须显式表名
+            const table = requireTableForMutation(body.table)
             // ★ 2026-12-04 改：删除语义按表区分（用户明确要求）。
             //
             // ## 为什么分成两种
@@ -9871,6 +11051,8 @@ export function apply(ctx, rawConfig = {}) {
             // ⚠️ **不要**把 `logs` 也改成真删：流水是历史，且
             //    `purgeByStatus` 那套「清垃圾」的护栏（拒绝 active）与
             //    「用户主动删这一条」是两回事，混在一起会让护栏失效。
+            // A03：窗口内拒绝（会只改旧库）。
+            if (rejectWhileMigrating(res)) return
             const HARD_DELETE_TABLES = new Set(['profile', 'rules', 'emotion'])
             let result
             if (HARD_DELETE_TABLES.has(table)) {
@@ -9906,33 +11088,43 @@ export function apply(ctx, rawConfig = {}) {
             }
             const body = await readBody(req)
 
+            // A03：单条与批量两条分支都会写库；readBody 之后、写库之前（同步段）统一拦。
+            if (rejectWhileMigrating(res)) return
             // 支持批量：{ items: [{id, table, topic}, ...] }
             if (Array.isArray(body.items)) {
-              const results = []
+              // A01：先整批校验 table / id，全部通过后才落库，避免缺 table 的项
+              // 或前面合法项造成部分写入；不回落到 findTableById。
+              // B03：topic 也在这里全量校验（显式字段 + 字符串 + 白名单），
+              // 全部通过后交给 dbStore.setTopics 在一个事务里写入（零部分写入）。
+              const validated = []
               for (const it of body.items) {
-                try {
-                  const id = parseId(it.id)
-                  const table = id === null ? null : (it.table ? assertTable(it.table) : findTableById(id))
-                  if (id === null || !table) {
-                    results.push({ id: it.id, ok: false, error: '找不到条目' })
-                    continue
-                  }
-                  results.push({ ...dbStore.setTopic(table, id, it.topic), table })
-                } catch (e) {
-                  results.push({ id: it.id, ok: false, error: String(e?.message ?? e) })
+                if (!it || typeof it !== 'object') {
+                  return json(res, 400, { ok: false, error: '批量 items 中每项都必须是对象，且必须指定 table（profile / rules / emotion / logs）与 id（正整数）' })
                 }
+                const id = parseId(it.id)
+                const table = requireTableForMutation(it.table)
+                if (id === null) {
+                  return json(res, 400, { ok: false, error: `批量 items 中 id 非法（${String(it.id)}），需要正整数` })
+                }
+                const normalized = normalizeEntryTopic(it.topic, Object.hasOwn(it, 'topic'))
+                if (normalized.error) {
+                  return json(res, 400, { ok: false, error: `批量 items 中第 ${validated.length + 1} 项：${normalized.error}` })
+                }
+                validated.push({ id, table, topic: normalized.topic })
               }
+              const results = dbStore.setTopics(validated)
               const changed = results.filter((r) => r.ok).length
               diag('entry-topic-batch', { total: results.length, changed })
               return json(res, 200, { ok: true, total: results.length, changed, results })
             }
 
-            // 单条：{ id, table?, topic }
+            // 单条：{ id, table, topic } —— A01 必须显式 table
             const id = parseId(body.id)
             if (id === null) return json(res, 400, { ok: false, error: '需要 id（正整数）' })
-            const table = body.table ? assertTable(body.table) : findTableById(id)
-            if (!table) return json(res, 400, { ok: false, error: `找不到 id=${id}` })
-            const r = dbStore.setTopic(table, id, body.topic)
+            const table = requireTableForMutation(body.table)
+            const normalized = normalizeEntryTopic(body.topic, Object.hasOwn(body, 'topic'))
+            if (normalized.error) return json(res, 400, { ok: false, error: normalized.error })
+            const r = dbStore.setTopic(table, id, normalized.topic)
             diag('entry-topic', { id, table, to: r.to })
             json(res, 200, { ok: true, ...r, table })
           } catch (error) {
@@ -9959,8 +11151,10 @@ export function apply(ctx, rawConfig = {}) {
             if (!['active', 'stale', 'deleted'].includes(status)) {
               return json(res, 400, { ok: false, error: 'status 只能是 active / stale / deleted' })
             }
-            const table = body.table ? assertTable(body.table) : findTableById(id)
-            if (!table) return json(res, 400, { ok: false, error: `找不到 id=${id}` })
+            // A01：状态变更必须显式表名，禁止按 id 猜表
+            const table = requireTableForMutation(body.table)
+            // A03：窗口内拒绝（会只改旧库）。
+            if (rejectWhileMigrating(res)) return
             const r = dbStore.setStatus(table, id, status)
             diag('entry-status', { id, table, status })
             json(res, 200, { ok: true, ...r, table, entry: dbStore.getById(table, id) })
@@ -9983,6 +11177,8 @@ export function apply(ctx, rawConfig = {}) {
             const id = parseId(body.id)
             if (id === null) return json(res, 400, { ok: false, error: '需要 id（正整数）' })
             // 单向操作：项目 → 全局允许，全局 → 项目不提供
+            // A03：窗口内拒绝（会只改旧库）。
+            if (rejectWhileMigrating(res)) return
             const r = dbStore.upgradeToGlobal(id)
             diag('entry-upgraded', { id, from: r.from })
             json(res, 200, { ok: true, ...r, table: 'rules', entry: dbStore.getById('rules', id) })
@@ -9998,7 +11194,12 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/persona-check',
         handler: async (_req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '记忆库不可用' })
+            if (!dbStoreExists()) {
+              return json(res, 503, {
+                ok: false,
+                error: dbStoreError ? `记忆库不可用：${dbStoreError}` : '记忆库不可用',
+              })
+            }
             const issues = dbStore.scanPersona()
             json(res, 200, {
               ok: true,
@@ -10062,8 +11263,24 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/search',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '记忆库不可用' })
             const url = new URL(req.url, 'http://localhost')
+            // 2026-12-27：显式拒绝 topic 参数（含空值 `topic=` 与无值 `topic`）。
+            // 为什么要拒而不是忽略：`dbStore.search` 从设计上就没有 topic 过滤，
+            // 以前静默忽略会让调用方把分类参数误当检索条件（带不带 topic 返回同样的 hits）。
+            // 只查参数是否**存在**、不看取值 —— 空值也一律 400，口径统一；且必须先于 dbStoreExists()（库不可用时带 topic 也要 400）。
+            // 结果里的 `topic` 字段只用于展示，不是检索条件。
+            if (url.searchParams.has('topic')) {
+              return json(res, 400, {
+                ok: false,
+                error: 'search 不支持 topic 过滤（结果里的 topic 字段仅用于展示）；请去掉 topic 参数',
+              })
+            }
+            if (!dbStoreExists()) {
+              return json(res, 503, {
+                ok: false,
+                error: dbStoreError ? `记忆库不可用：${dbStoreError}` : '记忆库不可用',
+              })
+            }
             const q = (url.searchParams.get('q') || '').trim()
             if (!q) return json(res, 400, { ok: false, error: '需要 q 参数' })
             // 2026-11-14：**不再猜测当前项目**。
@@ -10184,6 +11401,19 @@ export function apply(ctx, rawConfig = {}) {
             if (rawTarget === '' || !looksAbsolute) {
               return json(res, 400, { ok: false, error: '需要绝对路径（或用 ~ 开头的路径）' })
             }
+            // C27（硬约束 14 / D04 A）：目标落在任一已登记工作区内部（含相等 / 嵌套）
+            // 直接拒绝，不弹确认、不执行迁移。必须放在迁移窗口 / rootMoveInFlight 占位
+            // 之前：拒绝不该开窗，也不该让后续请求看到「迁移进行中」的假状态。
+            // 这里 await readState 会破坏「检查→beginMigrateWindow 无 await」的原子段，
+            // 所以本检查必须排在下面的并发互斥检查之前（互斥检查之后到开窗仍是同步段）。
+            try {
+              await store.assertRootTargetOutsideWorkspaces(target)
+            } catch (error) {
+              if (error?.code === 'TARGET_IN_REGISTERED_WORKSPACE') {
+                return json(res, 400, { ok: false, code: error.code, error: error.message })
+              }
+              throw error
+            }
             // 2026-12-24 P2-1：并发 /root/move 互斥。
             // 从这里的检查到 beginMigrateWindow() 之间没有任何 await（同步原子段），
             // 两个并发请求不会同时越过检查。否则第二次 begin 会清空第一次的
@@ -10205,24 +11435,48 @@ export function apply(ctx, rawConfig = {}) {
             beginMigrateWindow()
             let migrateResult
             let dbOk = false
+            let rebindAttempted = false
+            let migrationCommitted = false
+            // ★ 关窗必须在 rebind **之后**：replay 只能往新库里写。
+            // 失败路径传 false —— 此时 root/dbStore 都没真正切换，
+            // 数据本来就在旧库，丢弃重放账是正确的（见 endMigrateWindow 注释）。
+            //
+            // ⚠️ 用 finally 而不是只在成功分支调：迁移中途抛错时若不关窗，
+            // `migratingWindow` 会永远为 true，此后**所有**写都只记账不重放，
+            // 而记账账本没人消费 —— 那就是把待办 B 换成了更糟的静默丢写。
             try {
-              // 传 retargetLogs：迁移一完成就把日志落点切到新目录，
-              // 之后的新日志直接写新位置，不用等重启。
-              migrateResult = await store.migrateRoot(target, retargetLogs)
-              // ⚠️ 迁移只搬文件，不搬数据库连接。这里必须重新绑定，
-              // 否则插件继续读写旧库（用户会看到"迁移后记忆空了"）。
-              // 详见 rebindDbStore 的注释。
-              dbOk = rebindDbStore(migrateResult.root)
+              // A03：整个迁移（prepare + commit）在 migrateRoot 内部的
+              // serialize 锁里完成；提交段的钩子在这里装配。
+              // 传 retargetLogs：迁移一完成就把日志落点切到新目录。
+              migrateResult = await store.migrateRoot(target, retargetLogs, {
+                // 提交段同步调用：rebind 新库后立即重放窗口写，中间不能有 await
+                //（否则新库自动分配的 id 会与旧库 sourceId 相撞）。
+                rebind: (nextRoot) => {
+                  rebindAttempted = true
+                  // ⚠️ 迁移只搬文件，不搬数据库连接。这里必须重新绑定，
+                  // 否则插件继续读写旧库（用户会看到"迁移后记忆空了"）。
+                  dbOk = rebindDbStore(nextRoot)
+                  return dbOk
+                },
+                // 切指针前把窗口内已落旧库的写重放进新库（并写 journal）。
+                flushWindow: true,
+                getDbStore: () => dbStore,
+              })
+              migrationCommitted = true
             } finally {
-              // ★ 关窗必须在 rebind **之后**：replay 只能往新库里写。
-              // 失败路径传 false —— 此时 root/dbStore 都没真正切换，
-              // 数据本来就在旧库，丢弃重放账是正确的（见 endMigrateWindow 注释）。
-              //
-              // ⚠️ 用 finally 而不是只在成功分支调：迁移中途抛错时若不关窗，
-              // `migratingWindow` 会永远为 true，此后**所有**写都只记账不重放，
-              // 而记账账本没人消费 —— 那就是把待办 B 换成了更糟的静默丢写。
-              const rep = endMigrateWindow(dbStore, dbOk === true)
-              if (rep.replayed > 0 || rep.failed > 0 || rep.discarded > 0) {
+              // 提交未完成但试过 rebind：先切回旧库，再关窗丢弃重放账（旧库本来就有那些写）。
+              if (!migrationCommitted && rebindAttempted) {
+                try {
+                  dbOk = rebindDbStore(sourceRoot)
+                } catch (rollbackFailure) {
+                  dbOk = false
+                  diag('root-move-commit-rollback-failed', {
+                    message: String(rollbackFailure?.message ?? rollbackFailure),
+                  })
+                }
+              }
+              const rep = endMigrateWindow(dbStore, migrationCommitted === true && dbOk === true)
+              if (rep.replayed > 0 || rep.failed > 0 || rep.discarded > 0 || rep.skipped > 0) {
                 diag('root-migrated-window', rep)
               }
             }
@@ -10271,7 +11525,67 @@ export function apply(ctx, rawConfig = {}) {
                   '请手动修改 cordis.patch.yml 的 root 后重启。',
               })
             }
-            await editor.edit(entry, (current) => ({ ...current, root: target }))
+            try {
+              await editor.edit(entry, (current) => ({ ...current, root: target }))
+            } catch (configError) {
+              // B05（2026-12-28）：migrateRoot / rebindDbStore 已成功、只有配置没写成。
+              // 这时绝不能落进外层 catch —— 那句「你的记忆没有动」
+              // （sourceIntact:true）在 root / 指针 / dbStore 已切新根之后是假的。
+              // 目标根只是源根的一份快照，源根从未被改写：把内存 root、配置、
+              // 数据库连接、根目录指针与日志落点整体切回旧根，再如实报「未生效」。
+              const configMessage = String(configError?.message ?? configError)
+              let rollbackOk = false
+              let rollbackError = null
+              let restoredDbOk = false
+              try {
+                store.setRoot(sourceRoot)
+                restoredDbOk = rebindDbStore(sourceRoot)
+                writePointer(sourceRoot)
+                retargetLogs(sourceRoot)
+                rollbackOk =
+                  restoredDbOk && store.root === sourceRoot && readPointer()?.root === sourceRoot
+              } catch (rollbackFailure) {
+                rollbackError = String(rollbackFailure?.message ?? rollbackFailure)
+              }
+              diag('root-move-config-failed', {
+                target: result.root,
+                sourceRoot,
+                rolledBack: rollbackOk,
+                restoredDbOk,
+                rollbackError,
+                message: configMessage,
+              })
+              if (rollbackOk) {
+                return json(res, 500, {
+                  ok: false,
+                  code: 'ROOT_MOVE_CONFIG_WRITE_FAILED',
+                  rolledBack: true,
+                  root: sourceRoot,
+                  sourceRoot,
+                  dbRebound: false,
+                  error:
+                    `写入配置失败（${configMessage}），本次迁移未生效：\n` +
+                    `已把根目录、数据库连接与根目录指针全部回滚到原记忆目录，记忆仍完好可用。\n` +
+                    `  原目录：${sourceRoot}\n` +
+                    `目标位置留有一份本次迁移生成的副本（未删除）；确认不需要后可手动清理。`,
+                })
+              }
+              return json(res, 500, {
+                ok: false,
+                code: 'ROOT_MOVE_CONFIG_WRITE_FAILED_ROLLBACK_INCOMPLETE',
+                rolledBack: false,
+                root: store.root,
+                sourceRoot,
+                targetRoot: result.root,
+                dbRebound: restoredDbOk,
+                needsRestart: true,
+                error:
+                  `写入配置失败（${configMessage}），且自动回滚未完成` +
+                  `（${rollbackError ?? (restoredDbOk ? '根目录指针未切回' : '旧数据库未能重新打开')}）。\n` +
+                  `当前内存中的根目录是：${store.root}；目标目录：${result.root}。\n` +
+                  `请手动把 cordis.patch.yml 的 root 改成与之一致后重启，并检查原目录：${sourceRoot}`,
+              })
+            }
             json(res, 200, {
               ok: true,
               moved: result.moved,
@@ -10370,6 +11684,15 @@ export function apply(ctx, rawConfig = {}) {
             if (from === '' || to === '') {
               return json(res, 400, { ok: false, error: '需要 from 与 to' })
             }
+            // B06：from/to 都走公共 scope 名校验（与 /log 显式 scope 同一规则）。
+            //   否则控制字符 / 超长名字 / 保留值会经改名进入数据库；dryRun 也必须拦，
+            //   不能预览一个真点下去必然非法的目标。
+            if (!validateScopeName(from) || !validateScopeName(to)) {
+              return json(res, 400, {
+                ok: false,
+                error: 'scope 名不合法：不能超长（>128 字符）、含控制字符或等于保留值 __global__',
+              })
+            }
 
             if (body.dryRun === true) {
               // 干跑 = 只采「迁前快照」，不写库。
@@ -10425,6 +11748,8 @@ export function apply(ctx, rawConfig = {}) {
               })
             }
 
+            // A03：窗口内拒绝改名（只改旧库、切库后会丢）；readBody 之后、真正写库之前（同步段）。
+            if (rejectWhileMigrating(res)) return
             const result = dbStore.renameScope(from, to, {
               allowMerge: body.allowMerge === true,
             })
@@ -10450,8 +11775,16 @@ export function apply(ctx, rawConfig = {}) {
             // 源键 `proj-newx` 不存在 → 整段逻辑跳过 → `scope` 字段**残留旧值**，
             // 于是库里的 scope 叫 proj-new、state 却还指 proj-newx —— 数据看不见。
             //
-            // 所以要按三个方向找源条目：**键 === from**、**键 === to**、
-            // 或**某条目的 .scope === from**。找到哪个就改哪个，一个都没有才算无关联。
+            // ## A12（2026-12-27）：按有效 scope 枚举**所有**命中，不按键名优先
+            //
+            // 旧实现依次试 `projects[from]` → `projects[to]` → 找到第一个 `.scope === from`
+            // 就 `break`，cleanup 还按 `other === from` / `o.scope === from|to` 删键。
+            // 三个真实故障：
+            //   ① 多个目录共用同一 scope 时只改了一个，其余仍指旧 scope；
+            //   ② `key === from` 是另一个真实占用者时被优先改写或误删；
+            //   ③ 改名到已有 scope（合并）时把目标项目登记删掉。
+            // 现在复用 `collectProjectsForScope`（与删除页同口径：缺省 `.scope` 跟随键），
+            // 找出所有有效 scope === from 的登记逐个改，其余一律不删（宁可少删，不误删）。
             //
             // ## 键该不该跟着改？答案是「不改」
             //
@@ -10476,34 +11809,31 @@ export function apply(ctx, rawConfig = {}) {
                 const st = await store.readState()
                 const projects = st.projects ?? {}
 
-                // 依次尝试：键===from → 键===to → .scope===from
-                let key = undefined
-                if (projects[from] !== undefined) key = from
-                else if (projects[to] !== undefined) key = to
-                else {
-                  for (const [k, v] of Object.entries(projects)) {
-                    if (v && v.scope === from) { key = k; break }
+                // 有效 scope === from 的全部条目（含缺省跟随键、键===to 的反向映射）
+                const syncedKeys = []
+                for (const key of collectProjectsForScope(projects, from).keys) {
+                  const entry = projects[key]
+                  if (!entry || typeof entry !== 'object') continue
+                  if (key === to) {
+                    // 记忆名回到了目录名 → 删掉映射字段，回到「缺省跟随」
+                    delete entry.scope
+                  } else {
+                    entry.scope = to
                   }
+                  syncedKeys.push(key)
                 }
+                if (syncedKeys.length === 0) return
 
-                if (key === undefined) return
-
-                const entry = projects[key]
-                if (key === to) {
-                  // 记忆名回到了目录名 → 删掉映射字段，回到「缺省跟随」
-                  delete entry.scope
-                } else {
-                  entry.scope = to
-                }
-                // 若另一侧残留同源键（历史遗留），清掉 —— 它的数据已经迁走了
-                for (const other of new Set([from, to])) {
-                  if (other !== key && projects[other] !== undefined) {
-                    const o = projects[other]
-                    if (o && (o.scope === from || o.scope === to || other === from)) delete projects[other]
-                  }
-                }
+                // 清理（A12）：不删任何项目登记。有效 scope === from 的条目已在上面全部
+                // 指向 to；`projects[from]` / `projects[to]` 只要有效 scope 不是 from，
+                // 就是独立项目或目标项目的真实占用者，删掉会丢映射。宁可少删，不要误删。
                 await store.writeState(st)
-                stateSynced = { key, scope: key === to ? null : to }
+                const primary = syncedKeys.find((k) => k !== to) ?? syncedKeys[0]
+                stateSynced = {
+                  key: primary,
+                  scope: primary === to ? null : to,
+                  keys: syncedKeys,
+                }
               })
             } catch (error) {
               // 2026-12-24 修（P1-2）：库已改名但 state.json 没同步时，绝不能再返回
@@ -10545,7 +11875,12 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/scope/list',
         handler: async (_req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 200, { ok: true, scopes: [] })
+            if (!dbStoreExists()) {
+              return json(res, 503, {
+                ok: false,
+                error: dbStoreError ? `记忆库不可用：${dbStoreError}` : '记忆库不可用',
+              })
+            }
             json(res, 200, { ok: true, scopes: dbStore.listScopesWithData() })
           } catch (error) {
             json(res, 500, { ok: false, error: String(error?.message ?? error) })
@@ -10652,6 +11987,11 @@ export function apply(ctx, rawConfig = {}) {
     // 解锁靠页签按钮（10 分钟），不再依赖环境变量；env 仍可作「启动即解锁」。
     routes.push(...scopeDeleteRoutes)
 
+    // B01：预期路由清单 = 本次 apply 实际构建出的 routes 表（按运行环境动态生成），
+    // 健康自检拿它和 registeredRoutes 精确比对，避免 `>= 3` 放过部分注册失败。
+    expectedRoutes = routes.map((route) => route.path)
+    routeTableReady = true
+
     const disposers = routes.map((route) => {
       try {
         // ★ 2026-12-04：**准入检查包在注册点**，不在 handler 内部。
@@ -10667,7 +12007,9 @@ export function apply(ctx, rawConfig = {}) {
         diag('route-registered', { path: route.path })
         return disposer
       } catch (error) {
-        diag('route-FAILED', { path: route.path, message: String(error?.message ?? error) })
+        const message = String(error?.message ?? error)
+        registrationErrors.push(`${route.path}: ${message}`)
+        diag('route-FAILED', { path: route.path, message })
         return () => {}
       }
     })
@@ -10740,13 +12082,26 @@ export function apply(ctx, rawConfig = {}) {
       checks.push({ name: 'inject:systemPrompt', ok: injectedPrompt === true })
 
       // 3. 命令与路由
-      checks.push({ name: 'command:memory', ok: registeredCommand === true })
-      // 路由数会随功能增长（数据库编辑接口让 3 条变 8 条），
-      // 所以判断「至少有基础 3 条」而不是精确等于某个数 ——
-      // 写死数量会让每次加路由都造成一次假报警。
+      // 注册失败原因记在 registrationErrors（`command:memory: 原因`）；flag 只在
+      // register 成功之后才置位（B01），两者缺一都判失败。
+      const commandRegErr = registrationErrors.find((e) => e.startsWith('command:memory: '))
+      checks.push({
+        name: 'command:memory',
+        ok: registeredCommand === true && commandRegErr === undefined,
+        detail: commandRegErr ?? '',
+      })
+      // 预期路由清单来自本次 apply 的 routes 表（按运行环境动态生成），
+      // 与注册成功的 registeredRoutes 精确比对：少一条/多一条都判失败。
+      const missingRoutes = expectedRoutes.filter((p) => !registeredRoutes.includes(p))
+      const unexpectedRoutes = registeredRoutes.filter((p) => !expectedRoutes.includes(p))
       checks.push({
         name: 'routes',
-        ok: registeredRoutes.length >= 3,
+        ok:
+          routeTableReady === true &&
+          expectedRoutes.length > 0 &&
+          missingRoutes.length === 0 &&
+          unexpectedRoutes.length === 0 &&
+          registeredRoutes.length === expectedRoutes.length,
         detail: registeredRoutes,
       })
 
@@ -10763,6 +12118,14 @@ export function apply(ctx, rawConfig = {}) {
           detail = String(e?.message ?? e)
         }
         checks.push({ name: 'db:readable', ok, detail })
+      } else {
+        // B01：dbStore 未打开（undefined / 打开失败）时也必须 push 一项失败，
+        // 不能少一项还报「全部就位」。失败原因来自 initDbStore 的 catch。
+        checks.push({
+          name: 'db:readable',
+          ok: false,
+          detail: dbStoreError ?? 'dbStore 未初始化（记忆库不可用）',
+        })
       }
       // 5. 记忆根目录可访问（文件回退路径仍然需要）
       checks.push({ name: 'root:readable', ok: syncPathExists(store.root) })
@@ -11185,19 +12548,61 @@ export function apply(ctx, rawConfig = {}) {
   const BACKFILL_QUEUE_LIMIT = 20
 
   /**
-   * 从本轮事件里取 user 原话 / assistant 回复。
+   * 从**本轮**事件区间里取 user 原话 / assistant 回复（B14）。
    *
-   * ⚠️ **`user/message` 的 `data` 里没有 `turn` 字段**（恒 undefined）。
-   * 2026-11-20 在这个上面栽过：拿 `turn` 当判据，user 侧永远被过滤掉，
-   * 整轮判成「没有用户文本」。
+   * 旧实现：扫整个会话的 `user/message`，只排除 `runtime-context`，
+   * 然后取「全 session 最后一条」—— 于是：
+   *   · 本轮没说话或本轮只有合成来源时，会把上一轮用户原话拿去补记；
+   *   · `skill-invocation` / `working-directory` / `todo-reminder` / `schedule` /
+   *     `goal` / `agent-message` / `webhook` 等合成来源被当成用户说；
+   *   · **`user/message` 的 `data` 里没有 `turn` 字段**（恒 undefined），
+   *     2026-11-20 在这个上面栽过：拿 `turn` 当判据，user 侧永远被过滤掉，
+   *     整轮判成「没有用户文本」。
    *
-   * 正确做法：assistant 用 `turn` 过滤；user 退回到「最近一条」。
+   * 现在：
+   *   · 由 `agent/pre-step` 在本轮 step/start、user/message 落库前记下
+   *     `{ turn, fromSeq }`（同一轮多步只记第一次）；`turn/end` 传 `event.seq`
+   *     作半开区间上界。只对 `[fromSeq, toSeqExclusive)` 调
+   *     `snapshotEvents(fromSeq, toSeqExclusive)`，不再扫整个会话。
+   *   · user/message 只认 `source.kind === 'user'`。DSH `MessageSourceMap`
+   *     里浏览器/远程用户输入的接口键虽叫 `user-rpc`，其运行时 `kind` 仍是
+   *     `'user'`（见本机 @deepseek-ai/dsh-llm 的 MessageSourceMap 声明），
+   *     所以判据就是 `kind === 'user'`，不另收字面量 `'user-rpc'`。
+   *     其余合成来源（runtime-context / skill-invocation / working-directory /
+   *     todo-reminder / schedule / goal / agent-message / webhook …）的 kind
+   *     各不相同，全部排除。
+   *   · 没有可用快照（没有 pre-step 记录）或本 turn 没有真实 user 时返回空，
+   *     调用方按既有契约 `userText.trim() === ''` 跳过补记；绝不回退到
+   *     全 session 最后一条 user 消息。
+   *   · seq 缺失 / 非整数 / 越界 / 乱序的事件一律不采信（合法区间内按 seq
+   *     排序后取最后一条）。
    */
-  const collectTurnTexts = (session, turn) => {
-    const users = []
-    const assistants = []
+  const collectTurnTexts = (session, turn, endSeq) => {
     try {
-      for (const ev of session.snapshotEvents() ?? []) {
+      const sid = session?.id === undefined || session?.id === null ? null : String(session.id)
+      if (sid === null) return { userText: '', assistantText: '' }
+      const snap = turnTextSnapshots.get(sid)
+      turnTextSnapshots.delete(sid)
+      if (snap === undefined || snap.turn !== turn) {
+        return { userText: '', assistantText: '' }
+      }
+      const fromSeq = snap.fromSeq
+      if (!Number.isInteger(fromSeq) || fromSeq < 0) {
+        return { userText: '', assistantText: '' }
+      }
+      const sessionEnd = Number.isInteger(session?.seq) && session.seq >= 0 ? session.seq : null
+      const toSeqExclusive = Number.isInteger(endSeq) && endSeq >= 0 ? endSeq : sessionEnd
+      if (!Number.isInteger(toSeqExclusive) || toSeqExclusive <= fromSeq) {
+        return { userText: '', assistantText: '' }
+      }
+      if (typeof session?.snapshotEvents !== 'function') {
+        return { userText: '', assistantText: '' }
+      }
+      const users = []
+      const assistants = []
+      for (const ev of session.snapshotEvents(fromSeq, toSeqExclusive) ?? []) {
+        const seq = ev?.seq
+        if (!Number.isInteger(seq) || seq < fromSeq || seq >= toSeqExclusive) continue
         const d = ev?.data
         const t = (d?.message?.content ?? d?.content ?? [])
           .filter((b) => b?.type === 'text')
@@ -11205,22 +12610,22 @@ export function apply(ctx, rawConfig = {}) {
           .join('\n')
         if (t.trim() === '') continue
         if (ev.type === 'user/message') {
-          // 只收「人说的」：插件注入的 runtime-context 不算
           const kind = d?.source?.kind ?? d?.message?.source?.kind
-          if (kind === 'runtime-context') continue
-          users.push({ seq: ev.seq ?? 0, text: t })
+          if (kind !== 'user') continue
+          users.push({ seq, text: t })
         } else if (ev.type === 'assistant/message') {
           if (d?.turn !== turn) continue
-          assistants.push(t)
+          assistants.push({ seq, text: t })
         }
+      }
+      users.sort((a, b) => a.seq - b.seq)
+      assistants.sort((a, b) => a.seq - b.seq)
+      return {
+        userText: (users.length > 0 ? users[users.length - 1].text : '').slice(0, 3000),
+        assistantText: assistants.map((a) => a.text).join('\n').slice(0, 6000),
       }
     } catch {
       return { userText: '', assistantText: '' }
-    }
-    users.sort((a, b) => a.seq - b.seq)
-    return {
-      userText: (users.length > 0 ? users[users.length - 1].text : '').slice(0, 3000),
-      assistantText: assistants.join('\n').slice(0, 6000),
     }
   }
 
@@ -11428,6 +12833,21 @@ export function apply(ctx, rawConfig = {}) {
    */
   const runBackfillTask = async (task) => {
     const startedAt = Date.now()
+    // ★ A05：没有合法 scope 的任务不 POST —— /log 已不再回落到 process.cwd()，
+    // 这里提前拦住并留痕，避免把整轮补记静默丢弃（硬约束 15）。
+    if (!validateLogScopeName(task?.scope)) {
+      diag('backfill-skip-no-scope', {
+        key: task?.key,
+        turn: task?.turn,
+        sid: typeof task?.sessionId === 'string' ? task.sessionId.slice(0, 12) : null,
+        cwd: task?.cwd ?? null,
+      })
+      return {
+        ok: false,
+        retryable: false,
+        detail: { reason: 'no scope', key: task?.key },
+      }
+    }
     const generated = await generateBackfillText(task.userText, task.assistantText)
     if (!generated.ok) {
       diag('backfill-gen-failed', { key: task.key, ...generated.detail })
@@ -11471,7 +12891,12 @@ export function apply(ctx, rawConfig = {}) {
       // 走 `retryable: true` 分支（服务端只是慢，内容没坏）。
       const res = await fetch(`${base}/api/dsh-memory/log`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        // ★ D07 / C26：内部补记凭据走请求头，不再靠请求体 `backfill: true` 自证。
+        //   这个 nonce 只在本进程闭包内，不写盘/不进响应/不进诊断。
+        headers: {
+          'Content-Type': 'application/json',
+          [BACKFILL_AUTH_HEADER]: BACKFILL_NONCE,
+        },
         signal: AbortSignal.timeout(BACKFILL_POST_TIMEOUT_MS),
         body: JSON.stringify({
           text: generated.text,
@@ -11500,27 +12925,32 @@ export function apply(ctx, rawConfig = {}) {
           scope: typeof task.scope === 'string' && task.scope !== '' ? task.scope : undefined,
           sessionId: task.sessionId,
           topic: task.topic,
-          // ★ 告诉 `/log`「这次写入是补记发的」，让它跳过按会话记账。
-          //   少这一位会毒掉**下一轮**的漏记判据（详见 `/log` 里 `fromBackfill` 那段）。
-          backfill: true,
+          // ⚠️ 不要在这里写 `backfill: true` —— 请求体可被伪造，D07 起不再采信；
+          //    补记身份只由上面的请求头证明（见 `/log` 里 `fromBackfill` 那段）。
         }),
       })
       if (!res.ok) {
         const body = await res.text().catch(() => '')
-        diag('backfill-post-failed', { key: task.key, status: res.status, body: body.slice(0, 200) })
-        // ★ 2026-11-20：**5xx / 429 可重试，4xx 不可**。
+        let parsedBody = null
+        try { parsedBody = JSON.parse(body) } catch { /* 非 JSON 响应体不影响状态码判据 */ }
+        const bodyRetryable = parsedBody?.retryable === true
+        // ★ A04：**5xx / 429 / 服务端明确 retryable:true 的 4xx 可重试**。
         //
-        // 4xx 是「请求本身错了」（topic 不在白名单、正文空、cwd 不是目录），
+        // 4xx 且未标 retryable 才是「请求本身错了」（topic 不在白名单、正文空、cwd 不是目录），
         // 重试一百次结果一样 —— 那种必须放弃，否则会无限重试同一条坏数据。
-        // 5xx 与 429 是「服务端这会儿不行」，隔一轮再来多半就好。
-        const retryable = res.status >= 500 || res.status === 429
-        return { ok: false, retryable, detail: { status: res.status } }
+        // 5xx / 429 / 显式 retryable 是「服务端这会儿不行」，隔一轮再来多半就好。
+        const retryable = bodyRetryable === true || res.status >= 500 || res.status === 429
+        diag('backfill-post-failed', {
+          key: task.key, status: res.status, body: body.slice(0, 200), retryable,
+        })
+        return { ok: false, retryable, detail: { status: res.status, retryable } }
       }
       const json = await res.json().catch(() => ({}))
       return {
         ok: json?.ok === true,
-        // 200 但 `ok !== true`：服务端明确说没写进去 → 不是临时故障，不重试
-        retryable: false,
+        // ★ A04：200 但 `ok !== true` 时，服务端若显式标了 retryable:true 仍可重试；
+        //   否则视为永久失败（防止把确定性错误无限重试）。
+        retryable: json?.ok !== true && json?.retryable === true,
         detail: {
           id: json?.id ?? null,
           turn: json?.turn ?? null,
@@ -11726,11 +13156,16 @@ export function apply(ctx, rawConfig = {}) {
           raw: rawTurn === undefined ? null : String(rawTurn),
           turnType: typeof rawTurn,
         })
+        // B17：非整数 turn 也是一次 turn/end 的收尾 —— 清掉本轮状态，
+        // 否则取消/异常轮次的记录会留到下一轮。
+        cleanupSessionTurnState(sid, { keepFailStreak: true })
         return
       }
       const turn = rawTurn
 
-      // 本轮写没写 —— 两处真实写入痕迹
+      // 本轮写没写 —— 只认 recordTurnLogWrite 落下的写入凭据。
+      // routeHits 仍读取/写 diag/清理，仅用于可观测，不作「写了」的依据：
+      // 「调过 /log 但失败」不能算写入成功（A06）。
       const settled = turnLogWrites.get(sid)
       const wroteCount =
         settled !== undefined && settled.turn === turn ? Number(settled.writes) || 0 : 0
@@ -11748,24 +13183,57 @@ export function apply(ctx, rawConfig = {}) {
       // 下一轮就会被误判成「写过」→ 真实漏记不入队。
       logRouteHits.delete(sid)
 
-      if (wroteCount > 0 || routeHits > 0) {
+      if (wroteCount > 0) {
+        // B17：写过的轮次以前在这里直接 return，currentTurn / turnLogWrites /
+        // turnActivity / turnStartedAt / turnTextSnapshots 全留在 Map 里。
+        // 现在所有早退分支都要清（writeFailStreak 跨轮累计，保留）。
+        cleanupSessionTurnState(sid, { keepFailStreak: true })
         return
       }
 
       // 没有 user 文本的轮次不补（纯工具步 / 空的）
-      const { userText, assistantText } = collectTurnTexts(session, turn)
+      // B14：event.seq 是本轮 turn/end 的 seq，作半开区间上界（不含 turn/end 自身）
+      const { userText, assistantText } = collectTurnTexts(session, turn, event?.seq)
+
+      // B17：本轮结束判定需要的东西（wroteCount / routeHits / turn 文本快照）
+      // 都已读完 → 清掉本会话的本轮 Map 键；后续分支都不再读它们。
+      // writeFailStreak 是跨轮计数，turn/end 必须保留（见 cleanupSessionTurnState）。
+      cleanupSessionTurnState(sid, { keepFailStreak: true })
+
       if (userText.trim() === '') {
         diag('backfill-skip', { turn, reason: 'no user text' })
         return
       }
 
-      const scope = store.resolveProjectKey(session?.header?.cwd ?? null, readStateSync(store))?.scope ?? null
+      // ★ A05：与 /log 同口径 —— 必须是「已登记项目的 cwd」且 scope 合法才入队。
+      // resolveProjectKey 对任何存在的目录都会算 slugify(basename)，不要求已登记，
+      // 所以这里单独查 state.projects[resolved.key]，否则补记会造出假 scope。
+      let state = { version: 2, lastConsolidate: null, projects: {} }
+      try {
+        state = readStateSync(store)
+      } catch (error) {
+        diag('backfill-state-FAILED', { message: String(error?.message ?? error) })
+      }
+      const cwd = session?.header?.cwd ?? null
+      const resolved = store.resolveProjectKey(cwd, state)
+      const registered = resolved?.key !== undefined && state?.projects?.[resolved.key] !== undefined
+      const scope = registered ? resolved.scope : null
+      if (!registered || !validateLogScopeName(scope)) {
+        diag('backfill-skip-no-scope', {
+          key: `${sid}:${turn}`,
+          turn,
+          sid: sid.slice(0, 12),
+          cwd,
+          reason: !registered ? 'unregistered-cwd' : 'invalid-scope',
+        })
+        return
+      }
       const task = {
         key: `${sid}:${turn}`,
         sessionId: sid,
         turn,
         scope,
-        cwd: session?.header?.cwd ?? null,
+        cwd,
         topic: '开发日志',
         userText,
         assistantText,
@@ -11785,6 +13253,22 @@ export function apply(ctx, rawConfig = {}) {
     } catch (error) {
       // 补记坏了绝不能影响会话
       logger.warn?.(`[dsh-memory] 补记判定失败：${error?.message ?? error}`)
+    }
+  })
+
+  // ---- B17：会话离开 live store → 清掉所有按会话的进程内状态 ----
+  //
+  // DSH 契约：`session/disposed` 在已公告的会话离开 store 时触发一次；
+  // 监听器失败由宿主记录并吞掉，不影响主流程。这里默认连 `writeFailStreak`
+  // 一起清（turn/end 不清它 —— 它跨轮累计连续漏记）。正常轮次还会在 pre-step /
+  // turn/end 清理，且所有 Map 都有 `SESSION_STATE_LIMIT` 硬上界兜底。
+  // 不挂 `agent/disposed`：清理走 session 生命周期事件 + agent.ctx.effect（既有约定）。
+  safeOn('session/disposed', (session) => {
+    try {
+      const sid = session?.id === undefined || session?.id === null ? null : String(session.id)
+      if (sid !== null) cleanupSessionTurnState(sid)
+    } catch (error) {
+      logger.warn?.(`[dsh-memory] 会话状态清理失败：${error?.message ?? error}`)
     }
   })
 }
@@ -11903,4 +13387,39 @@ export function interpretRequestBody(buffer, maxBytes = MAX_REQUEST_BODY_BYTES) 
     throw err
   }
   return parsed
+}
+
+/**
+ * A04：把 `/api/dsh-memory/log` 的 catch 异常分成「客户端输入错」与「服务端内部错」。
+ *
+ * 纯函数，便于行为级回归与故障注入直接调用；不依赖 apply 闭包。
+ *
+ *   · `readBody` / `interpretRequestBody` 抛出的输入异常 → 400/413（retryable:false）；
+ *     它们和路由里显式的空正文 / 非法 topic / cwd 不是目录属于同一类，绝不能当 5xx。
+ *   · SQLite busy / locked / full / ioerr / cantopen / readonly / corrupt / nomem
+ *     及对应的英文底层文案 → 503（retryable:true）：库忙、磁盘满、库打不开，
+ *     隔一会儿重试有希望成功。
+ *   · 其余未预期内部异常 → 500，retryable:false：多半是确定性代码 bug，
+ *     主动告诉调用方别盲目重试；补记侧仍会按 `res.status >= 500` 做有限次重试
+ *     （最多 2 次、间隔 60s），在「不无限循环」与「不永久丢一条记忆」之间取平衡。
+ *
+ * @param {unknown} error
+ * @returns {{ status: number, retryable: boolean, kind: string }}
+ */
+export function classifyLogRouteError(error) {
+  const code = typeof error?.code === 'string' ? error.code.toUpperCase() : ''
+  const message = String(error?.message ?? error ?? '')
+  const haystack = `${code} ${message}`.toLowerCase()
+  if (code === 'BODY_TOO_LARGE') {
+    return { status: 413, retryable: false, kind: 'input-body-too-large' }
+  }
+  if (code === 'INVALID_BODY_JSON' || code === 'INVALID_BODY_TYPE') {
+    return { status: 400, retryable: false, kind: 'input-body-invalid' }
+  }
+  const STORAGE_TRANSIENT_RE =
+    /\bsqlite_(busy|locked|full|ioerr|cantopen|readonly|corrupt|nomem)\b|database is locked|database table is locked|disk i\/o error|database or disk is full|unable to open database|attempt to write a readonly database|database disk image is malformed|out of memory|\benospc\b|\beacces\b|\berofs\b|\beperm\b/i
+  if (STORAGE_TRANSIENT_RE.test(haystack)) {
+    return { status: 503, retryable: true, kind: 'storage-transient' }
+  }
+  return { status: 500, retryable: false, kind: 'internal-unexpected' }
 }

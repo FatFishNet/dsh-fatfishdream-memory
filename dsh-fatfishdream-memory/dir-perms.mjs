@@ -36,7 +36,9 @@
 
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { chmodSync, statSync } from 'node:fs'
+import { chmodSync, closeSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 
 const execFileAsync = promisify(execFile)
 
@@ -77,16 +79,181 @@ async function runIcacls(args) {
  * 探测「这个路径现在能不能读」。
  *
  * 用作改权限**之后**的验收，也用作改之前的基线。
- * 判据故意选「能打开并读到一个字节」而不是「exists」——
- * 存在但读不了，正是改错权限后的典型形态。
+ * 判据故意选「真的打开并读到一个字节 / 真的列出目录」而不是「exists」或
+ * 「statSync」—— 存在但读不了，正是改错权限后的典型形态。
+ * 实测（Windows）：`icacls <file> /deny <user>:(RD)` 之后 `statSync` 仍成功，
+ * 而 open/read 报 EPERM；目录同理（stat 通过、readdir 报 EPERM）。
+ * 拿 stat 当判据等于没验收（B07）。
+ *
+ * 文件：open → 读 1 字节 → finally 里必定 close；失败一律返回 false、绝不抛出。
+ * 目录：readdirSync（能列出条目才算「能读这个目录」）。
+ *
+ * 导出供回归脚本直接验证（`selfcheck-audit-b07-dir-perms-verify.mjs`）。
+ *
+ * @param {string} target 文件或目录路径
+ * @returns {boolean}
  */
-function canRead(path) {
+export function canRead(target) {
+  let fd = -1
   try {
-    statSync(path)
+    const st = statSync(target)
+    if (st.isDirectory()) {
+      readdirSync(target)
+      return true
+    }
+    fd = openSync(target, 'r')
+    readSync(fd, Buffer.alloc(1), 0, 1, 0)
     return true
   } catch {
     return false
+  } finally {
+    // 成功与失败都要关句柄；关闭失败不改变「能否读」的结论，也不许抛出去
+    if (fd >= 0) {
+      try {
+        closeSync(fd)
+      } catch {
+        /* ignore */
+      }
+    }
   }
+}
+
+/**
+ * 「宽松 ACL」的 SDDL 判据（语言无关）。
+ *
+ * `icacls <target> /save <file>` 写出的 DACL 用 SDDL 表示，well-known 组固化成
+ * 两字母缩写（BU = BUILTIN\Users、AU = Authenticated Users、WD = Everyone），
+ * **不随 Windows 显示语言变化**；名字解析失败时还可能回落成原始 SID，
+ * 所以缩写与原始 SID 两种都认。
+ *
+ * 为什么不再直接对 `icacls <target>` 的 stdout 匹配英文组名：德/法等本地化系统
+ * 会把组名显示成 `VORDEFINIERT\Benutzer` 之类，英文正则匹配不上 →
+ * 误判「本来就够严」直接 ALREADY，静默不生效（B07）。
+ */
+const LOOSE_ACL_SDDL = /;;;(?:BU|S-1-5-32-545|AU|S-1-5-11|WD|S-1-1-0)\)/i
+
+/**
+ * 临时 ACL 快照目录清理。失败不影响判定，也不许抛出。
+ */
+function cleanupAclDir(dir) {
+  if (typeof dir !== 'string' || dir === '') return
+  try {
+    rmSync(dir, { recursive: true, force: true })
+  } catch {
+    /* 临时目录清理失败不影响判定，也不许抛 */
+  }
+}
+
+/** 去掉 BOM / 统一换行 —— 比较「ACL 有没有变」时不让格式差异变成假变化。 */
+function normalizeAclText(text) {
+  return String(text ?? '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trim()
+}
+
+/**
+ * 用 `icacls <target> /save <file>` 把目标当前 DACL 存成快照。
+ *
+ * C35：快照不只是拿来判「宽松不宽松」，apply 之前那份还要留到失败时
+ * 比较与回滚（`/restore`）。所以本函数**不清理**临时目录 —— 调用方用完
+ * 必须调 `cleanupAclSnapshot`，成功/失败路径都要清。
+ *
+ * @param {string} target 目录或文件
+ * @returns {Promise<{ok:true, dir:string, file:string, sddl:string, acl:string, loose:boolean}|{ok:false, stage:string}>}
+ */
+async function saveAclSnapshot(target) {
+  let dir = ''
+  try {
+    dir = mkdtempSync(path.join(os.tmpdir(), 'dsh-dirperms-acl-'))
+  } catch {
+    return { ok: false, stage: 'mkdtemp' }
+  }
+  const file = path.join(dir, 'acl.sddl')
+  try {
+    const done = await runIcacls([target, '/save', file])
+    if (done === null) {
+      cleanupAclDir(dir)
+      return { ok: false, stage: 'icacls' }
+    }
+    let sddl = ''
+    try {
+      // /save 写出的是 UTF-16LE（带 BOM），Node 的 utf16le 解码能正确识别
+      sddl = readFileSync(file, 'utf16le')
+    } catch {
+      cleanupAclDir(dir)
+      return { ok: false, stage: 'read' }
+    }
+    return {
+      ok: true,
+      dir,
+      file,
+      sddl,
+      acl: normalizeAclText(sddl),
+      loose: LOOSE_ACL_SDDL.test(sddl),
+    }
+  } catch {
+    cleanupAclDir(dir)
+    return { ok: false, stage: 'unexpected' }
+  }
+}
+
+/** 清理 `saveAclSnapshot` 建的临时目录；对象形状不对也安静跳过。 */
+function cleanupAclSnapshot(snapshot) {
+  if (snapshot && typeof snapshot === 'object') cleanupAclDir(snapshot.dir)
+}
+
+/**
+ * 读一次目标当前 ACL（供失败恢复路径回读用）。
+ * @returns {Promise<{ok:true, acl:string, loose:boolean}|{ok:false, stage:string}>}
+ */
+async function readAclState(target) {
+  const snap = await saveAclSnapshot(target)
+  if (!snap.ok) return { ok: false, stage: snap.stage }
+  const out = { ok: true, acl: snap.acl, loose: snap.loose }
+  cleanupAclSnapshot(snap)
+  return out
+}
+
+/**
+ * 用 `icacls <target> /save <file>` 读目标 DACL，判断是否含普通用户组。
+ *
+ * @param {string} target 目录或文件
+ * @returns {Promise<boolean|null>} null = icacls 失败/超时/结果读不到 —— 调用方必须降级
+ */
+async function hasLooseAcl(target) {
+  const snap = await saveAclSnapshot(target)
+  if (!snap.ok) return null
+  try {
+    return snap.loose
+  } finally {
+    cleanupAclSnapshot(snap)
+  }
+}
+
+// 紧急恢复可读性的授权（不是回滚到原 ACL —— 目的是别把插件自己锁在门外）。
+// 目录用 (OI)(CI)；文件**不能**带 (OI)(CI)：实测文件上带继承标志会产出空 DACL。
+const EMERGENCY_GRANT_DIR = '*S-1-5-11:(OI)(CI)M'
+const EMERGENCY_GRANT_FILE = '*S-1-5-11:M'
+function emergencyGrantArgs(target, isDir) {
+  return [target, '/grant', isDir ? EMERGENCY_GRANT_DIR : EMERGENCY_GRANT_FILE]
+}
+
+// C35：同一目标的权限操作在进程内串行化。并发的两次 securePathPerms 各自
+// 持快照，若交错 apply/重试/回滚会互相覆盖；按解析后的路径排队即可。
+const permsLocks = new Map()
+function withTargetPermsLock(target, fn) {
+  let key = String(target)
+  try {
+    key = path.resolve(key).toLowerCase()
+  } catch {
+    /* 解析不了就用原串作 key，至少同串调用仍能串行 */
+  }
+  const prev = permsLocks.get(key) ?? Promise.resolve()
+  const run = prev.then(fn, fn)
+  const tail = run.then(() => {}, () => {})
+  permsLocks.set(key, tail)
+  tail.then(() => {
+    if (permsLocks.get(key) === tail) permsLocks.delete(key)
+  })
+  return run
 }
 
 /**
@@ -138,18 +305,39 @@ export async function securePathPerms(target, opts = {}) {
     return { status: PERMS_RESULT.SKIPPED, reason: 'no-current-user' }
   }
 
-  // 先记原 ACL。改坏了要能还原 —— 这不是「稳妥起见」，
-  // 是因为改错的直接后果是**插件自己读不了记忆库**。
-  const before = await runIcacls([target])
-  if (before === null) {
+  // 同一目标的并发调用在进程内串行化（见 withTargetPermsLock）。
+  return withTargetPermsLock(target, () => securePathPermsOnWindows(target, user, log))
+}
+
+/**
+ * Windows 分支入口：先取调用前 ACL 快照，保证 `finally` 里无论
+ * 成功/异常都清理临时快照目录（C35）。
+ */
+async function securePathPermsOnWindows(target, user, log) {
+  const snapshot = await saveAclSnapshot(target)
+  if (!snapshot.ok) {
     return { status: PERMS_RESULT.DEGRADED, reason: 'icacls-unavailable' }
   }
+  try {
+    return await securePathPermsWithSnapshot(target, user, log, snapshot)
+  } finally {
+    cleanupAclSnapshot(snapshot)
+  }
+}
 
+/**
+ * Windows 分支本体（snapshot 由外层持有并在返回后清理）。
+ *
+ * 保留原有注释与判断顺序（B07 的 verify===null / SID / SDDL 判据均不动），
+ * 仅把「读原 ACL」从临时读改成保留快照（C35 失败恢复需要调用前 ACL）。
+ */
+async function securePathPermsWithSnapshot(target, user, log, snapshot) {
+  // 先读原 ACL（`/save` → SDDL，语言无关）并保留快照。读不到就没法安全地改
+  // —— 降级（外层已处理）；也拿不到失败时可回滚的基线。
   // 已经是「只有自己 + 系统/管理员」的形态就不必动。
-  // 判据：输出里出现 Users / Authenticated Users / Everyone 才算需要收窄。
-  // （正向列举各版本文案不一，用反向判据更稳。）
-  const loose = /(?:^|\s)(?:BUILTIN\\Users|NT AUTHORITY\\Authenticated Users|Everyone)\b/im.test(before)
-  if (!loose) {
+  // 判据见 LOOSE_ACL_SDDL：只认 well-known SID/缩写，不依赖 icacls 的
+  // 本地化显示名（B07）。
+  if (!snapshot.loose) {
     return { status: PERMS_RESULT.ALREADY }
   }
 
@@ -175,8 +363,10 @@ export async function securePathPerms(target, opts = {}) {
   //    所以收窄的目标是「去掉**普通用户**」，不是「去掉所有人」：
   //    当前用户 + SYSTEM + Administrators 三条保留。管理员本来就能夺权，
   //    把他们留着的成本是零，收益是「系统工具照常工作」。
-  const grantSystem = `NT AUTHORITY\\SYSTEM:${inherit}F`
-  const grantAdmins = `BUILTIN\\Administrators:${inherit}F`
+  // 参数一律用 well-known SID（`*S-...`）：组名在非英文 Windows 上是本地化的，
+  // 写英文组名可能解析失败、静默不生效（B07）。
+  const grantSystem = `*S-1-5-18:${inherit}F` // NT AUTHORITY\SYSTEM
+  const grantAdmins = `*S-1-5-32-544:${inherit}F` // BUILTIN\Administrators
 
   // ⚠️ **`/inheritance:r` 只删「继承来的」ACE，删不掉「显式 grant 的」。**
   //
@@ -195,13 +385,13 @@ export async function securePathPerms(target, opts = {}) {
   //    目录是「谁都进不去」的状态，若此时进程被杀，用户就真打不开了。
   const removeGroups = [
     '/remove:g',
-    'BUILTIN\\Users',
+    '*S-1-5-32-545', // BUILTIN\Users
     '/remove:g',
-    'NT AUTHORITY\\Authenticated Users',
+    '*S-1-5-11', // NT AUTHORITY\Authenticated Users
     '/remove:g',
-    'Everyone',
+    '*S-1-1-0', // Everyone
   ]
-  const done = await runIcacls([
+  const applyArgs = [
     target,
     '/inheritance:r',
     ...removeGroups,
@@ -211,11 +401,15 @@ export async function securePathPerms(target, opts = {}) {
     grantSystem,
     '/grant',
     grantAdmins,
-  ])
+  ]
+  const done = await runIcacls(applyArgs)
 
   if (done === null) {
-    // icacls 失败 —— 原 ACL 未被改动（icacls 是原子应用），直接降级
-    return { status: PERMS_RESULT.DEGRADED, reason: 'icacls-apply-failed' }
+    // ⚠️ C35：icacls 非 0 退出/超时**不等于**「原 ACL 未改动」—— 它可能已
+    //    部分应用了前面的操作。必须回读当前 ACL 再决定（见
+    //    recoverAfterApplyFailure）：未变才报 icacls-apply-failed，
+    //    已变则重试/回滚，并把实际状态与尝试写进 detail。
+    return await recoverAfterApplyFailure(target, snapshot, applyArgs, isDir, log)
   }
 
   // 验收 ①：改完必须仍能读。读不了说明把自己锁在外面了。
@@ -223,21 +417,152 @@ export async function securePathPerms(target, opts = {}) {
     // 回滚：把继承恢复 + 授予 Authenticated Users 读，至少保证能用。
     // ⚠️ 这里只在「彻底读不了」时才走，且尽量宽松 —— 目的是**恢复可用**，
     //    不是恢复成原始形态（原始形态的具体 ACE 我们没法逐条重建）。
-    await runIcacls([target, '/grant', 'NT AUTHORITY\\Authenticated Users:(OI)(CI)M'])
+    // 回滚授权同样用 SID（`*S-1-5-11` = Authenticated Users），不依赖本地化组名；
+    // 文件不能带 (OI)(CI)（会产生空 DACL），见 emergencyGrantArgs。
+    await runIcacls(emergencyGrantArgs(target, isDir))
     return { status: PERMS_RESULT.DEGRADED, reason: 'read-back-failed-rolled-back' }
   }
 
-  // 验收 ②：**必须复查**普通用户组真的没了。
+  // 验收 ②：**必须复查**普通用户组真的没了，复查同样走 `/save` 的 SDDL
+  //   （语言无关，见 hasLooseAcl）。
   //   为什么不能只靠「icacls 没报错」：上面那个显式 ACE 的坑就是这样漏过去的 ——
   //   icacls 返回 0，用户组还在，一切看起来成功。这正是本项目反复记的
   //   「不报错但行为错」。复查一次的成本是一次进程调用，值。
-  const verify = await runIcacls([target])
-  if (verify !== null && /(?:^|\s)(?:BUILTIN\\Users|NT AUTHORITY\\Authenticated Users|Everyone)\b/im.test(verify)) {
+  //   ⚠️ verify === null（icacls 失败/超时/读不到 SDDL）**不等于**「组已经没了」：
+  //      判不出来就必须报 DEGRADED，不能静默当成功（B07；与 promoteIntegrityLevel
+  //      在 verify === null 时返回 DEGRADED 的契约一致）。
+  const verify = await hasLooseAcl(target)
+  if (verify === null) {
+    return { status: PERMS_RESULT.DEGRADED, reason: 'icacls-verify-failed' }
+  }
+  if (verify) {
     return { status: PERMS_RESULT.DEGRADED, reason: 'groups-still-present-after-apply' }
   }
 
   log('dir-perms-applied', { platform: 'win32', target: isDir ? 'dir' : 'file' })
   return { status: PERMS_RESULT.APPLIED }
+}
+
+/**
+ * icacls apply 非 0 退出/超时后的恢复（C35）。
+ *
+ * 旧实现直接返回 `icacls-apply-failed` 并注释「原 ACL 未被改动（icacls 是
+ * 原子应用）」—— 这是错的：icacls 一次带多个操作时可能已经执行了一部分
+ * 才失败/被杀掉。所以这里必须先回读当前 ACL，按实际状态处理：
+ *
+ *   1. 回读失败 → `icacls-apply-failed-acl-unknown`（不知道有没有变，绝不
+ *      谎称「未改动」）。
+ *   2. 回读与调用前快照一致 → `icacls-apply-failed`（这次是**核实过**未变）。
+ *   3. 已变且已经达到目标形态（无宽松组且仍可读）→ APPLIED（如实带 detail）。
+ *   4. 已变但未达标 → 重试同一 apply 命令一次；重试后仍不达标 → 用调用前
+ *      快照 `icacls <父目录> /restore <快照文件> /C` 尽力回滚。
+ *      ⚠️ `/restore` 需要 SeRestorePrivilege，非提升进程会 exit 1300 ——
+ *      回滚失败时如实报 `icacls-apply-failed-partial` / `...rollback-unverified`，
+ *      不谎称已还原。
+ *
+ * 任何一步「读不了」→ 紧急授权保证可用，沿用既有的
+ * `read-back-failed-rolled-back` 语义；每个返回都带可审计的 detail
+ * （是否变化、是否重试、回滚结果）。
+ */
+async function recoverAfterApplyFailure(target, snapshot, applyArgs, isDir, log) {
+  const detail = {
+    targetType: isDir ? 'dir' : 'file',
+    applyArgs: [...applyArgs],
+    applyExit: 'non-zero-or-timeout',
+    aclChanged: null,
+    retried: false,
+    retryApplied: false,
+    rollback: 'not-needed',
+    restored: false,
+  }
+  const finish = (status, reason, extra) => ({
+    status,
+    ...(reason ? { reason } : {}),
+    detail: { ...detail, ...(extra ?? {}) },
+  })
+
+  const first = await readAclState(target)
+  if (!first.ok) {
+    return finish(PERMS_RESULT.DEGRADED, 'icacls-apply-failed-acl-unknown', {
+      stage: 'readback-after-apply',
+      readback: first.stage,
+    })
+  }
+  detail.aclChanged = first.acl !== snapshot.acl
+  if (!detail.aclChanged) {
+    return finish(PERMS_RESULT.DEGRADED, 'icacls-apply-failed', { readback: 'unchanged' })
+  }
+
+  // 虽然退出非 0，但回读显示已经是目标形态（无宽松组且可读）——按实际状态报
+  if (!first.loose && canRead(target)) {
+    log('dir-perms-applied', {
+      platform: 'win32',
+      target: isDir ? 'dir' : 'file',
+      recovered: 'readback',
+    })
+    return finish(PERMS_RESULT.APPLIED, '', { readback: 'tight' })
+  }
+
+  // 已部分生效：重试一次同一 apply 命令
+  detail.retried = true
+  const retry = await runIcacls(applyArgs)
+  detail.retryApplied = retry !== null
+
+  if (!canRead(target)) {
+    await runIcacls(emergencyGrantArgs(target, isDir))
+    return finish(PERMS_RESULT.DEGRADED, 'read-back-failed-rolled-back', {
+      stage: 'after-retry',
+      canRead: false,
+    })
+  }
+
+  const second = await readAclState(target)
+  if (!second.ok) {
+    return finish(PERMS_RESULT.DEGRADED, 'icacls-apply-failed-acl-unknown', {
+      stage: 'readback-after-retry',
+      readback: second.stage,
+    })
+  }
+  if (second.acl === snapshot.acl) {
+    detail.restored = true
+    detail.rollback = 'retry-restored'
+    return finish(PERMS_RESULT.DEGRADED, 'icacls-apply-failed', { readback: 'restored' })
+  }
+  if (!second.loose) {
+    log('dir-perms-applied', { platform: 'win32', target: isDir ? 'dir' : 'file', recovered: 'retry' })
+    return finish(PERMS_RESULT.APPLIED, '', { readback: 'tight' })
+  }
+
+  // 重试后仍未达标：用调用前快照尽力回滚到「调用前 ACL」。
+  // `/restore` 的目录参数是**目标的父目录**（快照文件里记的是相对名）。
+  // 非提升进程没有 SeRestorePrivilege 时该命令恒失败 —— 所以必须回读确认。
+  const restoreRoot = path.dirname(path.resolve(target))
+  const restore = await runIcacls([restoreRoot, '/restore', snapshot.file, '/C'])
+  detail.rollback = restore === null ? 'failed' : 'ok'
+
+  if (!canRead(target)) {
+    await runIcacls(emergencyGrantArgs(target, isDir))
+    return finish(PERMS_RESULT.DEGRADED, 'read-back-failed-rolled-back', {
+      stage: 'after-rollback',
+      canRead: false,
+    })
+  }
+
+  const third = await readAclState(target)
+  if (!third.ok) {
+    return finish(PERMS_RESULT.DEGRADED, 'icacls-apply-failed-rollback-unverified', {
+      stage: 'readback-after-rollback',
+      readback: third.stage,
+    })
+  }
+  if (third.acl === snapshot.acl) {
+    detail.restored = true
+    return finish(PERMS_RESULT.DEGRADED, 'icacls-apply-failed-rolled-back', { readback: 'restored' })
+  }
+  return finish(PERMS_RESULT.DEGRADED, 'icacls-apply-failed-partial', {
+    readback: 'changed',
+    restored: false,
+  })
 }
 
 /**

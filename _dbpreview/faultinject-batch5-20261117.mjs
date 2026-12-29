@@ -86,8 +86,8 @@ trial(
 trial(
   'A 去掉迁移失败时的 db.close()',
   'schema',
-  '      // close 本身也可能失败（库被占用等），但**绝不能再掩盖原始错误**。\n      try {\n        db.close()\n      } catch {',
-  '      // close 本身也可能失败（库被占用等），但**绝不能再掩盖原始错误**。\n      try {\n        void 0\n      } catch {',
+  '  } catch (e) {\n    // close 本身也可能失败，但绝不能用它的错误掩盖原始错误。\n    try {\n      db.close()\n    } catch {',
+  '  } catch (e) {\n    // close 本身也可能失败，但绝不能用它的错误掩盖原始错误。\n    try {\n      void 0\n    } catch {',
   true,
 )
 

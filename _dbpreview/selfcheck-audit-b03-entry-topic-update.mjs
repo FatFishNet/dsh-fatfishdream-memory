@@ -7,6 +7,12 @@
  *    任意 topic 都不校验白名单；批量逐条写入，中途抛错时前面的条目已生效。
  * ② `/entry/update` 无任何有效字段、条目不存在都返回 ok:true；
  *    review 类型不受限；先 updateText 再 setReview，后者失败时正文已写入。
+ * ③ R17-B03 口径统一：`/entry/topic` 批量不存在条目曾返回 400，与
+ *    `/entry/update` 的 404 不一致；无 review 时传 `reviewNote` 曾被静默忽略。
+ * ④ B03 复查（2026-12-29 代码审计复查 §3.1）：批量 404 修完后，单条
+ *    `/entry/topic` 不存在条目仍落 400 —— setTopic 抛的普通 Error 没有
+ *    NOT_FOUND code，路由 catch 映射不到。修复：setTopic 带上 code=NOT_FOUND，
+ *    路由既有映射统一 404；「表不支持 topic」「坏表名」仍走普通 Error → 400。
  *
  * ## 怎么测（行为级，不碰真实记忆根）
  *
@@ -17,7 +23,7 @@
  *
  * ## 变异自证
  *
- * 在系统临时目录复制源码副本，分别把 7 处防线改回旧行为 / 撤掉，
+ * 在系统临时目录复制源码副本，分别把 9 处防线改回旧行为 / 撤掉，
  * 断言每次至少红 1 条；finally 清理副本，不留 `.mutbak`。
  */
 import fs from 'node:fs'
@@ -290,6 +296,51 @@ async function runSuite(indexSrc, storeMod, storeSrc) {
       `status=${empty.status} body=${JSON.stringify(empty.body)} row=${JSON.stringify(row)}`)
     store.close()
   }
+  // ---- ①a 单条：表不支持 topic → 400（不被 NOT_FOUND→404 映射误伤）----
+  {
+    const { store, profileId, logAId, logBId } = mk()
+    const beforeLogs = snapshotLogs(store, logAId, logBId)
+    const rt = buildRuntime(indexSrc, storeMod, store)
+    const res = await rt.route(ROUTES.topic)({ id: profileId, table: 'profile', topic: '技术讨论' })
+    check('/entry/topic 单条表不支持 topic（profile）→ 400（普通 Error 不映射 404）',
+      res.status === 400 && /没有 topic 列/.test(String(res.body?.error ?? '')),
+      `status=${res.status} body=${JSON.stringify(res.body)}`)
+    check('/entry/topic 单条表不支持 topic → profile 行零改动',
+      store.getById('profile', profileId)?.text === 'B03-PROFILE-ORIG' &&
+      snapshotLogs(store, logAId, logBId) === beforeLogs,
+      `profile=${JSON.stringify(store.getById('profile', profileId))}`)
+    store.close()
+  }
+  // ---- B03 复查（§3.1）：单条不存在条目曾落 400，与批量 404 不一致；----
+  // ---- 修复后 setTopic 抛 code=NOT_FOUND，路由既有 catch 统一映射 404。----
+  for (const table of ['logs', 'rules']) {
+    const { store, logAId, logBId, ruleId } = mk()
+    const beforeLogs = snapshotLogs(store, logAId, logBId)
+    const beforeRule = store.getById('rules', ruleId)
+    const rt = buildRuntime(indexSrc, storeMod, store)
+    const res = await rt.route(ROUTES.topic)({ id: 999999, table, topic: '技术讨论' })
+    check(`/entry/topic 单条不存在 id（${table}）→ 404、ok:false、文案含「不存在」`,
+      res.status === 404 && res.body?.ok === false &&
+      Object.keys(res.body ?? {}).sort().join(',') === 'error,ok' &&
+      /不存在/.test(String(res.body?.error ?? '')),
+      `status=${res.status} body=${JSON.stringify(res.body)}`)
+    check(`/entry/topic 单条不存在 id（${table}）→ 库中零改动`,
+      snapshotLogs(store, logAId, logBId) === beforeLogs &&
+      JSON.stringify(store.getById('rules', ruleId)) === JSON.stringify(beforeRule),
+      `logs=${snapshotLogs(store, logAId, logBId)} rules=${JSON.stringify(store.getById('rules', ruleId))}`)
+    store.close()
+  }
+  {
+    // 核对批量 setTopics 错误形状不受单条 setTopic 改动影响（code / updated 仍在）。
+    const { store } = mk()
+    let err = null
+    try { store.setTopics([{ id: 999999, table: 'logs', topic: '技术讨论' }]) } catch (e) { err = e }
+    check('setTopics 不存在条目错误形状：code=NOT_FOUND、updated=false、文案含「不存在」',
+      err !== null && err.code === 'NOT_FOUND' && err.updated === false &&
+      /不存在/.test(String(err?.message ?? err)),
+      err ? `msg=${err.message} code=${err.code} updated=${err.updated}` : '(未抛)')
+    store.close()
+  }
 
   // ============================================================
   // ② /entry/topic 批量：先全量校验，再事务写入（零部分写入）
@@ -349,10 +400,12 @@ async function runSuite(indexSrc, storeMod, storeSrc) {
         { id: 999999, table: 'logs', topic: '闲聊' },
       ],
     })
-    check('/entry/topic 批量中一项 id 不存在 → 整批 400 且零写入',
-      res.status === 400 && /不存在/.test(String(res.body?.error ?? '')) &&
+    check('/entry/topic 批量中一项 id 不存在 → 整批 404（与 /entry/update 同口径）且零写入',
+      res.status === 404 && /不存在/.test(String(res.body?.error ?? '')) &&
+      Object.keys(res.body ?? {}).sort().join(',') === 'error,ok' &&
+      res.body?.ok === false &&
       snapshotLogs(store, logAId, logBId) === before,
-      `status=${res.status} err=${res.body?.error}`)
+      `status=${res.status} body=${JSON.stringify(res.body)}`)
     store.close()
   }
   {
@@ -473,6 +526,21 @@ async function runSuite(indexSrc, storeMod, storeSrc) {
       res.status === 400 && JSON.stringify(store.getById('rules', ruleId)) === before,
       `status=${res.status} err=${res.body?.error}`)
     store.close()
+  }
+  for (const reviewNote of ['B03 无 review', null]) {
+    for (const extra of [{}, { text: 'B03-TEXT-REVIEW-NOTE' }]) {
+      const { store, ruleId } = mk()
+      const before = JSON.stringify(store.getById('rules', ruleId))
+      const rt = buildRuntime(indexSrc, storeMod, store)
+      const body = { id: ruleId, table: 'rules', reviewNote, ...extra }
+      const res = await rt.route(ROUTES.update)(body)
+      check(`/entry/update 无 review 字段传 reviewNote=${JSON.stringify(reviewNote)}` +
+        `${extra.text ? '（含 text）' : ''} → 明确 400 且零改动`,
+      res.status === 400 && /reviewNote/.test(String(res.body?.error ?? '')) &&
+      JSON.stringify(store.getById('rules', ruleId)) === before,
+      `status=${res.status} err=${res.body?.error} row=${JSON.stringify(store.getById('rules', ruleId))}`)
+      store.close()
+    }
   }
   {
     const { store, ruleId } = mk()
@@ -658,9 +726,15 @@ const MUTATIONS = [
     label: '/entry/update 不把 NOT_FOUND 映射为 404（退回 400）',
     file: 'index',
     apply: (src) => replaceOnce(src,
+      "            diag('entry-updated', { id, table })\n" +
+      "            json(res, 200, { ok: true, id, table, entry: dbStore.getById(table, id) })\n" +
+      "          } catch (error) {\n" +
       '            if (error?.code === \'NOT_FOUND\') {\n' +
       '              return json(res, 404, { ok: false, error: String(error?.message ?? error) })\n' +
       '            }\n',
+      "            diag('entry-updated', { id, table })\n" +
+      "            json(res, 200, { ok: true, id, table, entry: dbStore.getById(table, id) })\n" +
+      "          } catch (error) {\n" +
       '            // M5：404 映射已撤\n'),
   },
   {
@@ -680,6 +754,48 @@ const MUTATIONS = [
     apply: (src) => replaceOnce(src,
       '    return withFtsTransaction(writeBoth)',
       '    return writeBoth(open())'),
+  },
+  {
+    id: 'M8',
+    label: '/entry/topic 批量不存在条目退回 400（撤掉 NOT_FOUND→404 映射）',
+    file: 'index',
+    apply: (src) => replaceOnce(src,
+      "            if (error?.code === 'NOT_FOUND') {\n" +
+      "              return json(res, 404, { ok: false, error: String(error?.message ?? error) })\n" +
+      "            }\n" +
+      "            json(res, 400, { ok: false, error: String(error?.message ?? error) })\n" +
+      "          }\n" +
+      "        },\n" +
+      "      },\n" +
+      "      {\n" +
+      "        // 停用 / 启用 / 恢复删除。",
+      "            json(res, 400, { ok: false, error: String(error?.message ?? error) })\n" +
+      "          }\n" +
+      "        },\n" +
+      "      },\n" +
+      "      {\n" +
+      "        // 停用 / 启用 / 恢复删除。"),
+  },
+  {
+    id: 'M9',
+    label: '/entry/update 恢复无 review 时 reviewNote 静默忽略',
+    file: 'index',
+    apply: (src) => replaceOnce(src,
+      "            if (!hasReview && Object.hasOwn(body, 'reviewNote')) {\n" +
+      "              return json(res, 400, { ok: false, error: 'reviewNote 只能在同时提供 review 时使用' })\n" +
+      "            }\n",
+      "            // M9：无 review 时 reviewNote 静默忽略\n"),
+  },
+  {
+    id: 'M10',
+    label: 'setTopic 不存在条目撤掉 NOT_FOUND code（单条 404 退回 400）',
+    file: 'store',
+    apply: (src) => replaceOnce(src,
+      "      const error = new Error(`条目不存在（${t}#${id}，setTopic 未更新任何行）`)\n" +
+      "      error.code = 'NOT_FOUND'\n" +
+      "      error.updated = false\n" +
+      "      throw error\n",
+      "      throw new Error(`条目不存在（${t}#${id}，setTopic 未更新任何行）`)\n"),
   },
 ]
 

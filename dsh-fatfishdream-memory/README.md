@@ -6,10 +6,10 @@
 
 只依赖 DSH 客户端内置的 Node.js 原生 SQLite 模块，**零第三方运行时依赖**。
 
-> 版本 `1.4.7` · MIT 许可 · [npm](https://www.npmjs.com/package/dsh-fatfishdream-memory)
+> 版本 `1.4.8` · MIT 许可 · [npm](https://www.npmjs.com/package/dsh-fatfishdream-memory)
 >
 > **兼容性**：`engines.dsh` 要求 **`>=0.3.0-rc.0`** —— **DSH `0.2.2` 及更早会被拒绝安装**。
-> **只适配 DSH 0.3.0 及以上**（当前测试机 `0.3.0-rc.5`）；1.4.5 是最后一版「代码同时兼容两代宿主」的版本，
+> **只适配 DSH 0.3.0 及以上**（当前实测 `0.4.0-rc.2`）；1.4.5 是最后一版「代码同时兼容两代宿主」的版本，
 > 但其安装声明 `engines.dsh >=0.3.0-rc.0` 已拒绝 DSH 0.2.2 及更早版本，其后的代码也不再保留旧宿主兼容分支。
 > 仍停留在 0.2.2 的用户请固定使用 `1.4.5`。
 
@@ -314,7 +314,7 @@ $env:DSH_WEB_URL/api/dsh-memory/archive?scope=<项目名>&q=<关键词>&limit=50
 `enhancement:batchToolCalls` / `enhancement:disableWaitAgent` 会在对应开关开启但未生效时报告异常。
 
 **已知限制（与外部 / 宿主交互，2026-12-24）**：
-- Agent Teams 模式：DSH 0.3.0-rc.5 的 `team:policy` 提示仍提到 `wait_agent`；启用 Team 模式后
+- Agent Teams 模式：DSH 0.3.0-rc.5 的 `team:policy` 提示仍提到 `wait_agent`（2026-12-24 实测；0.4.0-rc.2 未单独复核）；启用 Team 模式后
   模型可能看到过时指引（`wait_agent` 已被隐藏），默认不启用 Team 时无影响。
 - workbuddy 路由：`tool-removal` 的 developer 提示可能不会送达模型（适配器不渲染 `toolsRemoved`）；
   工具表仍会正确更新，模型可能多尝试一次 `wait_agent`。
@@ -381,6 +381,22 @@ $env:DSH_WEB_URL/api/dsh-memory/archive?scope=<项目名>&q=<关键词>&limit=50
 > 修正误判靠扩充词典，不退回按阈值丢弃。
 
 ---
+
+## 1.4.8 更新了什么（2026-12-30）
+
+> **本版是 2026-12-27～30 的全量代码审计与两批复查修复，没有新增功能或页签**；schema 仍是 v6，没有迁移，升级不需要任何操作。
+> 无新增路由（仍 27 条），`engines.dsh` 仍是 `>=0.3.0-rc.0`；DSH 0.4.0-rc.2 已实测（四层确认通过、health 13/13）。
+
+| 类别 | 内容 |
+|---|---|
+| **安全与边界** | 标记通道两端统一为行首严格 `<!--mem-log`（服务端保持 5 捕获组，流式/CRLF 一致）；危险路由改方法级意图头（写方法需 `x-dsh-memory-intent: 1`，`POST /heartbeat` 仍强制）；拒绝符号链接/junction、UNC 目标、Windows 相对 root 与 `~foo`；目录权限只授当前用户并加真读校验/回读重试/失败快照回滚；补 scope、会话与 backfill nonce 校验 |
+| **数据、迁移与记账** | `migrateRoot` 增加迁移日志、启动恢复与哨兵安全重试；`state.json` 损坏显式降级；FTS 脏行自愈；开库失败先关句柄、事务统一 helper；写入记账统一 `recordTurnLogWrite`，`collectTurnTexts` 按真实 seq 取本轮文本，会话 Map 清理并设容量上限 |
+| **情绪与归档** | 修正 `不太`、礼貌语与否定语境的情绪判据；附件/图片消息在 `archive` 写带 `role` 的占位而非丢弃；启动期指针根与配置根不一致会记录并暴露在 `/state` |
+| **接口行为变化** | `/root/move` 配置写失败不再回滚，返回 `200 + ok:true + configWritten:false + needsRestart:true + warning`；`/state` 新增 `heartbeatMaxBytes` / `pointerRoot` / `rootIgnoredReason`，显式 root 被忽略时条件追加第 14 项 `config:root-ignored`；6 个只读路由库不可用时统一 503；`/search` 显式拒绝 `topic` 参数，`/entries` 与 `/archive` 空查询不再退化成全量 |
+| **客户端** | 修复异步竞态，补截断提示、页码钳制、scope 回退、`loadInfo` 三态、心跳字节限额、目录名占位、确认态重置、`DOMContentLoaded` 清理与码点预算截断 |
+| **回归** | 测试脚本 125 → 182（新增 56 个 `selfcheck-audit-*` 与 `faultinject-migrate-sentinel`），47 个变异锚点全匹配，全量回归 `TOTAL=182 FAIL=0` |
+
+> 完整记录见 [CHANGELOG](https://github.com/FatFishNet/dsh-fatfishdream-memory/blob/master/CHANGELOG.md) 1.4.8 一节。
 
 ## 1.4.7 更新了什么（2026-12-24）
 

@@ -52,12 +52,14 @@ import { promisify } from 'node:util'
 import { syncBuiltinESMExports } from 'node:module'
 import { createHash } from 'node:crypto'
 import childProcDefault from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { runCaptured } from './lib-spawn-capture.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.resolve(HERE, '..')
 const SRC_DIR = path.join(REPO, 'dsh-fatfishdream-memory')
 const MOD_PATH = path.join(SRC_DIR, 'dir-perms.mjs')
+const INDEX_PATH = path.join(SRC_DIR, 'index.js')
 const IS_WIN = process.platform === 'win32'
 const USER = process.env.USERNAME || process.env.USER || ''
 
@@ -635,9 +637,19 @@ async function main() {
   check('同目标并发锁存在且被 securePathPerms 调用',
     CODE.includes('withTargetPermsLock') &&
       /return withTargetPermsLock\(target, \(\) => securePathPermsOnWindows/.test(CODE))
-  check('文件/目录紧急授权参数分开（文件不带 (OI)(CI)）',
+  // R19：紧急授权只授当前用户 F（目录 (OI)(CI)F / 文件 F），不再授 AU/BU/WD
+  const emergencyBlock = (() => {
+    const m = CODE.match(
+      /const\s+EMERGENCY_GRANT_DIR\s*=[\s\S]*?function\s+emergencyGrantArgs\s*\([^)]*\)\s*\{[\s\S]*?\n\}/,
+    )
+    return m ? m[0] : ''
+  })()
+  check('文件/目录紧急授权参数分开且只授当前用户 F（不含 AU/BU/WD）',
     CODE.includes('EMERGENCY_GRANT_DIR') && CODE.includes('EMERGENCY_GRANT_FILE') &&
-      CODE.includes("'*S-1-5-11:M'"))
+      emergencyBlock !== '' && emergencyBlock.includes('(OI)(CI)F') &&
+      emergencyBlock.includes('${user}:F') &&
+      !/(?:S-1-5-11|S-1-5-32-545|S-1-1-0)/.test(emergencyBlock),
+    emergencyBlock === '' ? '(紧急授权代码块未定位到)' : emergencyBlock.slice(0, 300))
 
   // B07 三点契约回退守卫
   check('B07：宽松判据仍是 SDDL（LOOSE_ACL_SDDL）',
@@ -719,7 +731,7 @@ async function main() {
         id: 'M2',
         desc: 'apply 非 0 直接报 icacls-apply-failed（恢复旧的原子假设）',
         mutate: (src) => replaceOnce(src,
-          `    return await recoverAfterApplyFailure(target, snapshot, applyArgs, isDir, log)`,
+          `    return await recoverAfterApplyFailure(target, snapshot, applyArgs, isDir, log, user)`,
           `    return { status: PERMS_RESULT.DEGRADED, reason: 'icacls-apply-failed' }`),
         expect: 'B1 部分生效+重试成功：APPLIED（不再报 apply-failed）',
       },
@@ -815,11 +827,447 @@ async function main() {
         red.length === 0 ? '(没有红)' : red.map((r) => r.name).join('；'))
     }
   }
+
+  // R09 运行时接线 + 变异自证（父子进程隔离 HOME，避免碰真实指针）
+  const r09Tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'c35-r09-'))
+  let r09ChildCode = 1
+  try {
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--r09-worker'], {
+      stdio: 'inherit',
+      env: { ...process.env, R09_WORKER: '1', R09_TMP: r09Tmp },
+    })
+    r09ChildCode = await new Promise((resolve) => {
+      child.on('error', () => resolve(1))
+      child.on('exit', (c) => resolve(c ?? 1))
+    })
+  } finally {
+    fs.rmSync(r09Tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
+  }
+  check('R09 运行时接线与变异自证子进程全绿', r09ChildCode === 0,
+    `worker exit=${r09ChildCode}`)
 }
 
 // ============================================================
 // 运行 + 清理 + 收尾校验
 // ============================================================
+
+// ============================================================
+// R09：recoverAfterApplyFailure 的 detail 必须在生产日志里可见
+//
+// 用父子进程隔离临时 HOME/USERPROFILE/DSH_HOME（指针文件 ~/.dsh/memory-root.json），
+// 把整个模块目录复制到临时目录、只替换副本的 dir-perms.mjs 为「返回带 detail 的
+// degraded 结果」的桩，然后加载副本 index.js 走真实的启动与 /root/move 路径，
+// 从真实 diag 日志文件里解析 detail。绝不改生产文件、绝不碰真实记忆根。
+// ============================================================
+const R09_PROBE = 'R09-DETAIL-PROBE'
+const R09_INDEX_BEFORE = sha256(fs.readFileSync(INDEX_PATH))
+
+function r09PatchDirPermsCopy(src, mode = 'degraded') {
+  const anchor = 'export async function securePathPerms(target, opts = {}) {'
+  const parts = src.split(anchor)
+  if (parts.length !== 2) throw new Error('R09 stub 锚点不唯一: ' + anchor)
+  const degradedStub = `
+export async function securePathPerms() {
+  return {
+    status: PERMS_RESULT.DEGRADED,
+    reason: 'icacls-apply-failed-rolled-back',
+    detail: {
+      aclChanged: true,
+      retried: true,
+      retryApplied: false,
+      rollback: 'ok',
+      restored: true,
+      readback: 'restored',
+      r09Probe: '${R09_PROBE}',
+    },
+  }
+}
+`
+  const appliedStub = `
+export async function securePathPerms(target, opts = {}) {
+  const log = typeof opts?.log === 'function' ? opts.log : () => {}
+  log('dir-perms-applied', {
+    platform: 'win32', target: 'root', recovered: 'retry', r09Probe: '${R09_PROBE}',
+  })
+  return {
+    status: PERMS_RESULT.APPLIED,
+    detail: {
+      aclChanged: true,
+      retried: true,
+      retryApplied: true,
+      rollback: 'not-needed',
+      restored: false,
+      readback: 'tight',
+      r09Probe: '${R09_PROBE}',
+    },
+  }
+}
+`
+  return parts.join('async function securePathPermsProduction(target, opts = {}) {') +
+    (mode === 'applied' ? appliedStub : degradedStub)
+}
+
+function r09MakeCopiedPkg(name, mutateIndex = null, mode = 'degraded') {
+  const base = path.join(process.env.R09_TMP, name)
+  const pkg = path.join(base, 'pkg')
+  fs.mkdirSync(base, { recursive: true })
+  fs.cpSync(SRC_DIR, pkg, { recursive: true })
+  const dp = path.join(pkg, 'dir-perms.mjs')
+  fs.writeFileSync(dp, r09PatchDirPermsCopy(fs.readFileSync(dp, 'utf8'), mode), 'utf8')
+  if (mutateIndex) {
+    const idx = path.join(pkg, 'index.js')
+    const m = mutateIndex(fs.readFileSync(idx, 'utf8'))
+    if (m.n < 1 || m.src === '') throw new Error(`R09 变异锚点未命中（${m.n}）`)
+    fs.writeFileSync(idx, m.src, 'utf8')
+  }
+  return pkg
+}
+
+async function r09Worker() {
+  const TMP = process.env.R09_TMP
+  const FAKE_HOME = path.join(TMP, 'home')
+  const FAKE_DSH_HOME = path.join(FAKE_HOME, '.dsh')
+  const POINTER_FILE = path.join(FAKE_DSH_HOME, 'memory-root.json')
+  process.env.USERPROFILE = FAKE_HOME
+  process.env.HOME = FAKE_HOME
+  process.env.DSH_HOME = FAKE_DSH_HOME
+  fs.mkdirSync(FAKE_DSH_HOME, { recursive: true })
+
+  let passR = 0
+  let failR = 0
+  const badR = []
+  function t(name, ok, detail = '') {
+    if (ok) {
+      passR++
+      console.log(`  ✅ ${name}`)
+    } else {
+      failR++
+      badR.push(`${name}${detail ? ' — ' + detail : ''}`)
+      console.log(`  ❌ ${name}${detail ? '  ← ' + detail : ''}`)
+    }
+    return ok
+  }
+
+  const noop = () => {}
+  const localDay = (date = new Date()) => {
+    const p = (n) => String(n).padStart(2, '0')
+    return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())}`
+  }
+
+  function makeCtx(opts = {}) {
+    const routes = []
+    const warns = []
+    const ctx = {
+      logger: { info: noop, warn: (m) => warns.push(String(m)), error: noop, debug: noop },
+      on: () => noop,
+      effect: (factory) => {
+        try {
+          const d = typeof factory === 'function' ? factory() : undefined
+          return typeof d === 'function' ? d : noop
+        } catch {
+          return noop
+        }
+      },
+      get: (name) => (name === 'configEditor' && opts.configEditor ? opts.configEditor : undefined),
+      inject: (names, cb) => {
+        const injected = { effect: ctx.effect, on: ctx.on, logger: ctx.logger, get: ctx.get }
+        if (names.includes('webServer')) {
+          injected.webServer = {
+            register: (r) => { routes.push(r); return noop },
+            getOrigin: () => 'http://127.0.0.1:7859',
+          }
+        }
+        if (names.includes('commands')) injected.commands = { register: () => noop }
+        if (names.includes('agents')) injected.agents = { list: () => [] }
+        cb(injected)
+        return noop
+      },
+      systemPrompt: { context: () => noop, section: () => noop },
+      fiber: opts.configEditor ? { entry: { id: 'r09-test-entry' } } : undefined,
+    }
+    return { ctx, routes, warns }
+  }
+  function makeReq(urlPath, method = 'GET', body = undefined) {
+    let buf = Buffer.alloc(0)
+    if (body !== undefined) buf = Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body), 'utf8')
+    return {
+      method,
+      url: urlPath,
+      headers: {
+        host: '127.0.0.1:7859',
+        origin: 'http://127.0.0.1:7859',
+        'x-dsh-memory-intent': '1',
+      },
+      async *[Symbol.asyncIterator]() {
+        if (buf.length) yield buf
+      },
+    }
+  }
+  async function call(routes, urlPath, method = 'GET', body = undefined) {
+    const route = routes.find((r) => r.path === urlPath)
+    if (!route) throw new Error('route not captured: ' + urlPath)
+    const out = { status: null, payload: null }
+    await route.handler(makeReq(urlPath, method, body), {
+      writeHead(s) { out.status = s },
+      end(txt) {
+        try { out.payload = JSON.parse(txt) } catch { out.payload = { raw: String(txt) } }
+      },
+    })
+    return out
+  }
+  async function waitReady(f, appliedAt) {
+    const until = Date.now() + 15000
+    for (;;) {
+      const st = await call(f.routes, '/api/dsh-memory/state')
+      const at = Date.parse(st.payload?.health?.checkedAt ?? '')
+      if (st.payload?.health?.checked === true && Number.isFinite(at) && at >= appliedAt) return st
+      if (Date.now() > until) throw new Error('R09 waitReady timeout')
+      await new Promise((r) => setTimeout(r, 50))
+    }
+  }
+  function setPointer(root) {
+    if (root === null) {
+      try { fs.unlinkSync(POINTER_FILE) } catch { /* 本来就不存在 */ }
+      return
+    }
+    fs.writeFileSync(POINTER_FILE,
+      JSON.stringify({ root, savedAt: '2026-12-29T00:00:00.000Z' }, null, 2) + '\n', 'utf8')
+  }
+  async function seedRoot(name) {
+    const dir = path.join(TMP, name)
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'policy.md'), '## r09 测试规则\n', 'utf8')
+    fs.writeFileSync(path.join(dir, 'state.json'),
+      JSON.stringify({ version: 2, lastConsolidate: null, projects: {} }, null, 2) + '\n', 'utf8')
+    const { createDbStore } = await import(pathToFileURL(path.join(SRC_DIR, 'db-store.mjs')).href)
+    const s = createDbStore(path.join(dir, 'memory.db'), {}, () => {})
+    s.appendLog('seed', 'r09seed', { topic: '开发日志', summary: 'r09 种子' })
+    s.close()
+    return dir
+  }
+  function readDiag(root, stage) {
+    const file = path.join(root, 'logs', `${localDay()}.log`)
+    if (!fs.existsSync(file)) return []
+    return fs.readFileSync(file, 'utf8').split('\n')
+      .filter((l) => l.includes(`[${stage}]`))
+      .map((l) => {
+        const i = l.indexOf('{')
+        if (i < 0) return { raw: l }
+        try { return JSON.parse(l.slice(i)) } catch { return { raw: l } }
+      })
+  }
+  function hasDetail(obj) {
+    return obj?.detail?.r09Probe === R09_PROBE &&
+      obj.detail.rollback === 'ok' && obj.detail.restored === true &&
+      obj.detail.aclChanged === true
+  }
+  async function boot(mod, root) {
+    setPointer(root)
+    const f = makeCtx()
+    const appliedAt = Date.now()
+    mod.apply(f.ctx, { root })
+    await waitReady(f, appliedAt)
+    return f
+  }
+  /** 返回一组命名断言的结果，供变异自证精确点名「哪条本该变红」。 */
+  async function wiringRows(pkg, tag) {
+    const mod = await import(pathToFileURL(path.join(pkg, 'index.js')).href + `?r09=${tag}`)
+    const source = await seedRoot(`source-${tag}`)
+    const f = await boot(mod, source)
+    const diagLines = readDiag(source, 'dir-perms-degraded')
+    const items = diagLines[0]?.items ?? []
+    const rootItem = items.find((x) => x.target === 'root')
+    const fileItem = items.find((x) => typeof x.target === 'string' && x.target.endsWith('memory.db'))
+    const rows = []
+    rows.push({
+      name: 'S1 dir-perms-degraded 的 items 含 root 与 memory.db 两条降级',
+      ok: Array.isArray(items) && rootItem !== undefined && fileItem !== undefined &&
+        rootItem.status === 'degraded' &&
+        rootItem.reason === 'icacls-apply-failed-rolled-back',
+      detail: JSON.stringify(items).slice(0, 300),
+    })
+    rows.push({
+      name: 'S2 root 项透传 detail（含 rollback/restored/probe）',
+      ok: hasDetail(rootItem),
+      detail: JSON.stringify(rootItem),
+    })
+    rows.push({
+      name: 'S3 memory.db 文件项透传 detail',
+      ok: hasDetail(fileItem),
+      detail: JSON.stringify(fileItem),
+    })
+    rows.push({
+      name: 'S4 logger.warn 含 rollback/restored 摘要',
+      ok: f.warns.some((w) => w.includes('rollback=ok') && w.includes('restored=true')),
+      detail: JSON.stringify(f.warns).slice(0, 300),
+    })
+
+    // 再走一次 /root/move，断言 migrateRoot 的 permsNote 带 detail 进 diag
+    const target = path.join(TMP, `target-${tag}`)
+    const configEditor = { edit: async (_entry, updater) => updater({ root: source, id: 'r09-test-entry' }) }
+    const f2 = makeCtx({ configEditor })
+    const appliedAt = Date.now()
+    mod.apply(f2.ctx, { root: source })
+    await waitReady(f2, appliedAt)
+    const mv = await call(f2.routes, '/api/dsh-memory/root/move', 'POST', { root: target })
+    const mgDiag = readDiag(target, 'root-migrate-perms-degraded')[0] ?? null
+    rows.push({
+      name: 'S5 /root/move 成功且 root-migrate-perms-degraded 带 detail',
+      ok: mv.status === 200 && mv.payload?.saved === true && mv.payload?.root === target &&
+        hasDetail(mgDiag) && mgDiag.status === 'degraded' &&
+        mgDiag.reason === 'icacls-apply-failed-rolled-back',
+      detail: `move=${JSON.stringify(mv.payload).slice(0, 160)} diag=${JSON.stringify(mgDiag)}`,
+    })
+    rows.push({
+      name: 'S6 迁移 logger.warn 含 rollback/restored 摘要',
+      ok: f2.warns.some((w) => w.includes('迁移后的目录权限未能完全收窄') &&
+        w.includes('rollback=ok') && w.includes('restored=true')),
+      detail: JSON.stringify(f2.warns).slice(0, 300),
+    })
+    return rows
+  }
+
+  /** R09 重试成功（APPLIED + detail）也必须进日志；不写 degraded 事件。 */
+  async function wiringRowsApplied(pkg, tag) {
+    const mod = await import(pathToFileURL(path.join(pkg, 'index.js')).href + `?r09applied=${tag}`)
+    const source = await seedRoot(`source-applied-${tag}`)
+    const f = await boot(mod, source)
+    const rec = readDiag(source, 'dir-perms-recovered')[0] ?? null
+    const items = rec?.items ?? []
+    const rootItem = items.find((x) => x.target === 'root')
+    const fileItem = items.find((x) => typeof x.target === 'string' && x.target.endsWith('memory.db'))
+    const rows = []
+    rows.push({
+      name: 'S7 启动期重试成功写 dir-perms-recovered（含 root 与 memory.db）',
+      ok: Array.isArray(items) && rootItem !== undefined && fileItem !== undefined &&
+        rootItem.detail?.r09Probe === R09_PROBE &&
+        rootItem.detail?.recovered === 'retry' &&
+        fileItem.detail?.recovered === 'retry',
+      detail: JSON.stringify({ rec, degraded: readDiag(source, 'dir-perms-degraded') }).slice(0, 300),
+    })
+    rows.push({
+      name: 'S8 启动期重试成功不写 dir-perms-degraded',
+      ok: readDiag(source, 'dir-perms-degraded').length === 0,
+      detail: JSON.stringify(readDiag(source, 'dir-perms-degraded')).slice(0, 300),
+    })
+
+    const target = path.join(TMP, `target-applied-${tag}`)
+    const configEditor = { edit: async (_entry, updater) => updater({ root: source, id: 'r09-test-entry' }) }
+    const f2 = makeCtx({ configEditor })
+    const appliedAt = Date.now()
+    mod.apply(f2.ctx, { root: source })
+    await waitReady(f2, appliedAt)
+    const mv = await call(f2.routes, '/api/dsh-memory/root/move', 'POST', { root: target })
+    const mgRec = readDiag(target, 'root-migrate-perms-recovered')[0] ?? null
+    const mgItems = mgRec?.items ?? []
+    rows.push({
+      name: 'S9 /root/move 重试成功写 root-migrate-perms-recovered',
+      ok: mv.status === 200 && mv.payload?.saved === true && mv.payload?.root === target &&
+        Array.isArray(mgItems) &&
+        mgItems.some((x) => x.detail?.r09Probe === R09_PROBE && x.detail?.recovered === 'retry'),
+      detail: `move=${JSON.stringify(mv.payload).slice(0, 160)} rec=${JSON.stringify(mgRec)}`,
+    })
+    rows.push({
+      name: 'S10 /root/move 重试成功不写 root-migrate-perms-degraded',
+      ok: readDiag(target, 'root-migrate-perms-degraded').length === 0,
+      detail: JSON.stringify(readDiag(target, 'root-migrate-perms-degraded')).slice(0, 300),
+    })
+    return rows
+  }
+
+  console.log('\n=== 4. R09 运行时：detail 从 securePathPerms 进生产日志（副本+桩）===\n')
+  const prodRows = await wiringRows(r09MakeCopiedPkg('prod'), 'prod')
+  for (const r of prodRows) t(r.name, r.ok, r.detail)
+
+  console.log('\n=== 4b. R09 运行时：重试成功（APPLIED + detail）也必须进日志 ===\n')
+  const appliedRows = await wiringRowsApplied(
+    r09MakeCopiedPkg('applied', null, 'applied'), 'applied')
+  for (const r of appliedRows) t(r.name, r.ok, r.detail)
+
+  // 变异自证：只改临时副本 index.js 的透传接线，断言必须变红
+  console.log('\n=== 5. R09 变异自证（临时副本，不碰生产文件）===\n')
+  const mutations = [
+    {
+      id: 'M-R09-1',
+      desc: 'ensureLayout root 分支丢 detail',
+      mutate: (src) => replaceOnce(src,
+        `permsReport.push({ target: 'root', status: perms.status, reason: perms.reason ?? null, detail: perms.detail ?? null })`,
+        `permsReport.push({ target: 'root', status: perms.status, reason: perms.reason ?? null })`),
+      expect: 'S2 root 项透传 detail（含 rollback/restored/probe）',
+    },
+    {
+      id: 'M-R09-2',
+      desc: 'ensureLayout 文件分支丢 detail',
+      mutate: (src) => replaceOnce(src,
+        `permsReport.push({ target: f, status: r.status, reason: r.reason ?? null, detail: r.detail ?? null })`,
+        `permsReport.push({ target: f, status: r.status, reason: r.reason ?? null })`),
+      expect: 'S3 memory.db 文件项透传 detail',
+    },
+    {
+      id: 'M-R09-3',
+      desc: 'migrateRoot root 与逐文件分支都丢 detail',
+      mutate: (src) => {
+        const a = replaceOnce(src,
+          `migratedPermsNote = { target: 'root', status: perms.status, reason: perms.reason ?? null, detail: perms.detail ?? null }`,
+          `migratedPermsNote = { target: 'root', status: perms.status, reason: perms.reason ?? null }`)
+        if (a.n !== 1) return { src: '', n: 0 }
+        const b = replaceOnce(a.src,
+          `migratedPermsNote = { target: f, status: r.status, reason: r.reason ?? null, detail: r.detail ?? null }`,
+          `migratedPermsNote = { target: f, status: r.status, reason: r.reason ?? null }`)
+        return { src: b.src, n: a.n + b.n }
+      },
+      expect: 'S5 /root/move 成功且 root-migrate-perms-degraded 带 detail',
+    },
+    {
+      id: 'M-R09-4',
+      desc: 'dir-perms-degraded diag 把 items 削成 target/status/reason',
+      mutate: (src) => replaceOnce(src,
+        `diag('dir-perms-degraded', { items: permIssues })`,
+        `diag('dir-perms-degraded', { items: permIssues.map(({ target, status, reason }) => ({ target, status, reason })) })`),
+      expect: 'S2 root 项透传 detail（含 rollback/restored/probe）',
+    },
+    {
+      id: 'M-R09-5',
+      desc: 'root-migrate-perms-degraded diag 不带 detail',
+      mutate: (src) => replaceOnce(src,
+        `diag('root-migrate-perms-degraded', result.permsNote)`,
+        `diag('root-migrate-perms-degraded', { target: result.permsNote.target, status: result.permsNote.status, reason: result.permsNote.reason })`),
+      expect: 'S5 /root/move 成功且 root-migrate-perms-degraded 带 detail',
+    },
+  ]
+  for (const m of mutations) {
+    let pkg = null
+    let rows = []
+    let err = ''
+    try {
+      pkg = r09MakeCopiedPkg(m.id, m.mutate)
+      rows = await wiringRows(pkg, m.id)
+    } catch (e) {
+      err = String(e?.message ?? e)
+    }
+    const red = rows.filter((r) => !r.ok).map((r) => r.name)
+    t(`${m.id} 锚点唯一且能构造变异副本（${m.desc}）`, err === '', err)
+    t(`${m.id} 预期断言「${m.expect}」变红`, red.includes(m.expect),
+      red.length === 0 ? '(全绿 = 断言没守住这个变异)' : red.join('；'))
+  }
+
+  t('生产 index.js SHA256 未被测试改动', sha256(fs.readFileSync(INDEX_PATH)) === R09_INDEX_BEFORE,
+    R09_INDEX_BEFORE.slice(0, 16))
+  t('生产 dir-perms.mjs SHA256 未被测试改动', sha256(fs.readFileSync(MOD_PATH)) === BEFORE_HASH,
+    BEFORE_HASH.slice(0, 16))
+  console.log(`\nR09 结果：PASS=${passR} FAIL=${failR}`)
+  if (failR > 0) {
+    console.log('失败项：')
+    for (const b of badR) console.log('  - ' + b)
+  }
+  return failR
+}
+
+if (process.env.R09_WORKER === '1') {
+  const f = await r09Worker()
+  process.exit(f > 0 ? 1 : 0)
+}
+
 let fatal = null
 try {
   await main()

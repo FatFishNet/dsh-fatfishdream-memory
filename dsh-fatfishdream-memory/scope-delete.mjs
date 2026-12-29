@@ -331,28 +331,65 @@ export function createTokenStore({ ttlMs = SCOPE_DELETE_TTL_MS, now = () => Date
  *
  * 环境变量 `DSH_MEMORY_ALLOW_SCOPE_DELETE=1` 仍可作「启动即解锁」的高级用法。
  *
- * @param {{ttlMs?: number, now?: () => number, initial?: boolean}} [opts]
+ * @param {{ttlMs?: number, now?: () => number, initial?: boolean, onLock?: (info: {reason: 'manual'|'timeout'}) => void}} [opts]
  */
 export function createUnlockGate({
   ttlMs = SCOPE_DELETE_UNLOCK_TTL_MS,
   now = () => Date.now(),
   initial = false,
+  onLock,
 } = {}) {
   // Infinity 表示「本进程启动即解锁」（环境变量用法），不会过期
   let until = initial ? Infinity : 0
+  let wasUnlocked = Boolean(initial)
+  let firingOnLock = false
 
-  const isUnlocked = () => now() < until
+  /**
+   * 关锁跃迁回调（手动 lock / 超时自动锁，审计 C24）。
+   * 包 try/catch + 重入保护：回调抛错或回调里再碰 gate，都不能让关锁失效。
+   */
+  const fireOnLock = (reason) => {
+    if (typeof onLock !== 'function' || firingOnLock) return
+    firingOnLock = true
+    try {
+      onLock({ reason })
+    } catch {
+      // 回调只负责作废旧令牌等善后，异常不得向上抛
+    } finally {
+      firingOnLock = false
+    }
+  }
+
+  /**
+   * 懒检测「解锁 → 超时自动锁」跃迁：只触发一次 onLock('timeout')。
+   * isUnlocked / expiresAt / remainingMs / unlock 都会经过这里，
+   * 所以哪怕超时后没有任何请求来查 status，直接 re-unlock 也会先结算这次关锁。
+   */
+  const syncExpiry = () => {
+    const unlocked = now() < until
+    if (wasUnlocked && !unlocked) {
+      wasUnlocked = false
+      fireOnLock('timeout')
+    }
+    return unlocked
+  }
+
+  const isUnlocked = () => syncExpiry()
 
   return {
     isUnlocked,
-    /** 解锁 ttlMs 毫秒，返回到期时间戳 */
+    /** 解锁 ttlMs 毫秒，返回到期时间戳（先结算可能已发生的超时关锁） */
     unlock() {
+      syncExpiry()
       until = now() + ttlMs
+      wasUnlocked = true
       return until
     },
-    /** 立即锁定 */
+    /** 立即锁定（手动关锁，同步触发 onLock('manual')） */
     lock() {
       until = 0
+      wasUnlocked = false
+      fireOnLock('manual')
     },
     /** 解锁中返回到期时间戳，否则 null */
     expiresAt() {

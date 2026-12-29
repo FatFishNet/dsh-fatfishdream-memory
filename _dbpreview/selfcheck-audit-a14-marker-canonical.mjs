@@ -2,9 +2,15 @@
  * A14 + C16：唯一标记规范（D02=A、D03=A）的同一语料双端一致性 + 变异自证。
  *
  * ## 规范（client.js 擦除器 / index.js 解析器同一口径）
- *   1. 行首严格 `^<!--mem-log\b`：无缩进、只认 `mem-log`（旧 fact/note/fix 两端都不处理）；
- *   2. 只剥标记，不吞 `-->` 后的同行正文；
+ *   1. 行首严格 `^<!--mem-log` + 后缀「参数 / 部分参数名（文末未带 =）/ 换行（含 CRLF）/`-->`」判据（R15 复查修复）：
+ *      无缩进、只认 `mem-log`（旧 fact/note/fix 两端都不处理），
+ *      `mem-log-topic=` 类畸形后缀两端都不认（可见但不入库）；
+ *   2. 完整标记区间与 server `MEM_MARKER_RE` 完全一致（含开标签自带 `-->` + 正文 + 收盘 `-->`
+ *      整段剥除、参数固定顺序）；单行紧凑只有一个 `-->`（服务端不解析）不剥、不判完整、不入库，
+ *      不吞完整标记收尾 `-->` 后的同行正文；
  *   3. 未闭合标记保持流式整段擦除语义，但遇到下一条行首标记即停，且不跨过已闭合标记；
+ *      同一节点多条未闭合标记必须由 stripMemMarkers 循环逐条擦净（R15）；
+ *      标记体长度与服务端一致、不设 5000 字上限（R15）；
  *   4. 命令式注释 `<!--` 后空白含 Tab，`hasMarker` / `hasCompleteMarker` 与擦除谓词同口径；
  *   5. C16：解析器正文 tempered，第一条缺 `-->` 不吞掉第二条完整标记的参数与正文；
  *      保持 5 个捕获组 `[1]=kind [2]=topic [3]=summary [4]=keywords [5]=正文`、参数顺序不变。
@@ -49,6 +55,9 @@ function buildClient(src) {
   ]) {
     if (!src.includes(anchor)) throw new Error(`client.js 接线锚点缺失：${anchor}`)
   }
+  // R15：stripMemMarkers 必须循环处理同一节点的多条未闭合标记。
+  // 从源码检测，保证「去掉循环」的变异会让本 harness 一起退回单次 exec。
+  const partialLoop = /for \(;;\)\s*\{\s*MEM_PARTIAL_RE\.lastIndex = 0\s*const partial = MEM_PARTIAL_RE\.exec\(after\)\s*if \(!partial\) break/.test(src)
   const MEM_STRIP_RE = extractRegex(src, 'MEM_STRIP_RE')
   const MEM_PARTIAL_RE = extractRegex(src, 'MEM_PARTIAL_RE')
   const MEM_COMMENT_LIKE_RE = extractRegex(src, 'MEM_COMMENT_LIKE_RE')
@@ -62,14 +71,24 @@ function buildClient(src) {
   }
   const factory = new Function(
     'MEM_STRIP_RE', 'MEM_PARTIAL_RE', 'MEM_COMMENT_LIKE_RE', 'MARKER_HINT_RE', 'COMPLETE_MARKER_HINT',
+    'partialLoop',
     `${hasMarkerSrc}
      ${hasCompleteMarkerSrc}
      function strip(text, opts = {}) {
        let after = text
        if (opts.skipPartial !== true) {
-         MEM_PARTIAL_RE.lastIndex = 0
-         const partial = MEM_PARTIAL_RE.exec(after)
-         if (partial) after = after.slice(0, partial.index) + after.slice(partial.index + partial[0].length)
+         if (partialLoop) {
+           for (;;) {
+             MEM_PARTIAL_RE.lastIndex = 0
+             const partial = MEM_PARTIAL_RE.exec(after)
+             if (!partial) break
+             after = after.slice(0, partial.index) + after.slice(partial.index + partial[0].length)
+           }
+         } else {
+           MEM_PARTIAL_RE.lastIndex = 0
+           const partial = MEM_PARTIAL_RE.exec(after)
+           if (partial) after = after.slice(0, partial.index) + after.slice(partial.index + partial[0].length)
+         }
        }
        after = after.replace(MEM_STRIP_RE, '')
        after = after.replace(MEM_COMMENT_LIKE_RE, '')
@@ -78,7 +97,8 @@ function buildClient(src) {
      return { hasMarker, hasCompleteMarker, strip }`,
   )
   return {
-    ...factory(MEM_STRIP_RE, MEM_PARTIAL_RE, MEM_COMMENT_LIKE_RE, MARKER_HINT_RE, COMPLETE_MARKER_HINT),
+    ...factory(MEM_STRIP_RE, MEM_PARTIAL_RE, MEM_COMMENT_LIKE_RE, MARKER_HINT_RE, COMPLETE_MARKER_HINT, partialLoop),
+    partialLoop,
     regexes: { MEM_STRIP_RE, MEM_PARTIAL_RE, MEM_COMMENT_LIKE_RE, MARKER_HINT_RE, COMPLETE_MARKER_HINT },
   }
 }
@@ -142,14 +162,16 @@ const CORPUS = [
     expectDualRecognized: true,
   },
   {
+    // 2026-12-29 R15 复查修复：只有一个 `-->` 的紧凑单行服务端不解析 → 客户端也不得擦掉（D03）。
     id: 'C04b-紧凑闭合+同行正文',
     text: '<!--mem-log topic=开发日志 --> 后文',
-    strip: ' 后文',
-    stripFast: ' 后文',
+    strip: '<!--mem-log topic=开发日志 --> 后文',
+    stripFast: '<!--mem-log topic=开发日志 --> 后文',
     hasMarker: true,
-    hasCompleteMarker: true,
+    hasCompleteMarker: false,
     partialStandalone: false,
     server: [],
+    dualReject: true,
   },
   {
     id: 'C05-Tab命令式注释',
@@ -235,14 +257,133 @@ const CORPUS = [
     expectDualRecognized: true,
   },
   {
+    // 开标签自带 `-->` 后正文再收盘 `-->`：服务端把整段（含第二个 `-->`）解析为一条流水，
+    // 客户端必须整段擦除，而不是只擦开标签留下裸正文与孤儿 `-->`。
     id: 'C12-开标签自带箭头',
     text: '<!--mem-log topic=测试 -->\n这是一条正文\n-->',
-    strip: '\n这是一条正文\n-->',
-    stripFast: '\n这是一条正文\n-->',
+    strip: '',
+    stripFast: '',
     hasMarker: true,
     hasCompleteMarker: true,
+    partialStandalone: false,
     server: [{ kind: 'mem-log', topic: '测试', summary: undefined, keywords: undefined, body: '\n这是一条正文\n' }],
     expectDualRecognized: true,
+  },
+  {
+    // R15 畸形后缀：旧 \b 会擦、服务端不认（擦掉即永不入库）；对齐后可见但不入库。
+    id: 'C13-畸形后缀mem-log-topic',
+    text: '前文\n<!--mem-log-topic=开发日志\n畸形正文\n-->\n后文',
+    strip: '前文\n<!--mem-log-topic=开发日志\n畸形正文\n-->\n后文',
+    stripFast: '前文\n<!--mem-log-topic=开发日志\n畸形正文\n-->\n后文',
+    hasMarker: false,
+    hasCompleteMarker: false,
+    server: [],
+    dualReject: true,
+  },
+  {
+    id: 'C13b-畸形后缀流式未闭合',
+    text: '前文\n<!--mem-log-topic=开发日志\n还在写',
+    strip: '前文\n<!--mem-log-topic=开发日志\n还在写',
+    stripFast: '前文\n<!--mem-log-topic=开发日志\n还在写',
+    hasMarker: false,
+    hasCompleteMarker: false,
+    server: [],
+    dualReject: true,
+  },
+  {
+    // R15 同一节点多条未闭合标记：stripMemMarkers 必须循环逐条擦净。
+    id: 'C14-同节点多条未闭合标记',
+    text: '结论\n<!--mem-log topic=第一条\n正文一\n<!--mem-log topic=第二条\n正文二',
+    strip: '结论\n',
+    stripFast: '结论\n<!--mem-log topic=第一条\n正文一\n<!--mem-log topic=第二条\n正文二',
+    hasMarker: true,
+    hasCompleteMarker: false,
+    server: [],
+  },
+  {
+    // R15 超长标记体：旧 5000 字上限漏擦，服务端无上限照常入库 → 两端对齐。
+    id: 'C15-超长标记体两端一致',
+    text: '<!--mem-log topic=开发日志 summary=超长\n' + '很长的正文。'.repeat(1000) + '\n--> 后文',
+    strip: ' 后文',
+    stripFast: ' 后文',
+    hasMarker: true,
+    hasCompleteMarker: true,
+    server: [{
+      kind: 'mem-log', topic: '开发日志', summary: '超长',
+      keywords: undefined, body: '很长的正文。'.repeat(1000) + '\n',
+    }],
+    expectDualRecognized: true,
+  },
+  // 2026-12-29 R15 §2.5 / §5 第 4 条：流式写到参数名、还没出现 `=` 的中间态
+  // （topic / summary / keywords 的全部非空前缀，含完整参数名尚未敲出 `=` 的时刻）
+  // 在节点文本末尾必须被隐藏/擦除；hasMarker=true（要排队扫描）、hasCompleteMarker=false（不走快擦）、server 不认。
+  ...['topic', 'summary', 'keywords'].flatMap((word) =>
+    Array.from({ length: word.length }, (_, i) => word.slice(0, i + 1)).map((prefix) => ({
+      id: `C16-流式参数名-${word}-${prefix}`,
+      text: '前文\n<!--mem-log ' + prefix,
+      strip: '前文\n',
+      stripFast: '前文\n<!--mem-log ' + prefix,
+      hasMarker: true,
+      hasCompleteMarker: false,
+      server: [],
+    }))),
+  {
+    // CRLF 标准标记：`\r?\n` 显式收尾，topic/summary/keywords 不得把 `\r` 吞进捕获组。
+    id: 'C17-CRLF标准标记',
+    text: '前文\r\n<!--mem-log topic=开发日志 summary=CRLF摘要 keywords=KW1｜KW2\r\n正文第一行\r\n正文第二行\r\n-->\r\n后文',
+    strip: '前文\r\n\r\n后文',
+    stripFast: '前文\r\n\r\n后文',
+    hasMarker: true,
+    hasCompleteMarker: true,
+    partialStandalone: false,
+    server: [{
+      kind: 'mem-log', topic: '开发日志', summary: 'CRLF摘要',
+      keywords: 'KW1｜KW2', body: '正文第一行\r\n正文第二行\r\n',
+    }],
+    expectDualRecognized: true,
+  },
+  {
+    // CRLF 无参数标记：开标签直接 CRLF 换行，服务端与客户端都必须认。
+    id: 'C18-CRLF无参数标记',
+    text: '<!--mem-log\r\n正文\r\n-->',
+    strip: '',
+    stripFast: '',
+    hasMarker: true,
+    hasCompleteMarker: true,
+    partialStandalone: false,
+    server: [{ kind: 'mem-log', topic: undefined, summary: undefined, keywords: undefined, body: '正文\r\n' }],
+    expectDualRecognized: true,
+  },
+  {
+    id: 'C19-CRLF双箭头整段擦',
+    text: '<!--mem-log topic=测试 -->\r\n这是一条正文\r\n-->',
+    strip: '',
+    stripFast: '',
+    hasMarker: true,
+    hasCompleteMarker: true,
+    partialStandalone: false,
+    server: [{ kind: 'mem-log', topic: '测试', summary: undefined, keywords: undefined, body: '\r\n这是一条正文\r\n' }],
+    expectDualRecognized: true,
+  },
+  {
+    id: 'C20-CRLF流式部分参数名',
+    text: '前文\r\n<!--mem-log top',
+    strip: '前文\r\n',
+    stripFast: '前文\r\n<!--mem-log top',
+    hasMarker: true,
+    hasCompleteMarker: false,
+    server: [],
+  },
+  {
+    id: 'C21-CRLF紧凑单箭头不擦不入库',
+    text: '<!--mem-log topic=开发日志 --> 后文\r\n下一行',
+    strip: '<!--mem-log topic=开发日志 --> 后文\r\n下一行',
+    stripFast: '<!--mem-log topic=开发日志 --> 后文\r\n下一行',
+    hasMarker: true,
+    hasCompleteMarker: false,
+    partialStandalone: false,
+    server: [],
+    dualReject: true,
   },
 ]
 
@@ -271,6 +412,7 @@ function coreAssertions(clientSrc, indexSrc) {
   eq('client 与 server 都认行首严格 ^<!--mem-log',
     client.regexes.MEM_STRIP_RE.source.startsWith('^<!--mem-log')
     && server.MEM_MARKER_RE.source.startsWith('^<!--(mem-log)'), true)
+  eq('client stripMemMarkers 循环处理多条未闭合标记', client.partialLoop, true)
 
   for (const c of CORPUS) {
     const p = c.id
@@ -285,6 +427,7 @@ function coreAssertions(clientSrc, indexSrc) {
         client.regexes.MEM_PARTIAL_RE.test(c.text), c.partialStandalone)
     }
 
+    server.MEM_MARKER_RE.lastIndex = 0
     const hits = [...c.text.matchAll(server.MEM_MARKER_RE)]
     eq(`${p} server 匹配条数`, hits.length, c.server.length)
     if (c.server.length > 0 && hits.length === c.server.length) {
@@ -298,6 +441,16 @@ function coreAssertions(clientSrc, indexSrc) {
     // 两端一致性：规范内的 mem-log 标记两端都认；其余形态两端都不按 mem-log 写
     eq(`${p} 双端一致：规范标记两端都认（否则都不认）`,
       c.server.length > 0 && c.hasCompleteMarker, c.expectDualRecognized === true)
+    if (c.dualReject) {
+      eq(`${p} 双端都不认（可见但不入库）`, c.server.length === 0 && !c.hasCompleteMarker, true)
+    }
+    // 2026-12-29 R15 复查修复：客户端完整擦除区间必须与服务端解析区间逐字一致 ——
+    // 防止「客户端擦掉但服务端不入库」或「服务端入库整段、客户端只擦开标签」。
+    client.regexes.MEM_STRIP_RE.lastIndex = 0
+    const clientFullMatches = [...c.text.matchAll(client.regexes.MEM_STRIP_RE)].map((m) => m[0])
+    const serverFullMatches = hits.map((m) => m[0])
+    eq(`${p} 完整标记区间双端一致（STRIP == MEM_MARKER_RE match[0]）`,
+      JSON.stringify(clientFullMatches), JSON.stringify(serverFullMatches))
   }
 
   // Tab 注释闸门与空格形式一致（元素节点同样触发）
@@ -326,23 +479,30 @@ console.log(`${pass} 通过 / ${fail} 失败（共 ${base.checks} 条断言）`)
 for (const f of base.failures) console.log(`  ❌ ${f}`)
 
 // ── 变异自证：系统临时目录源码副本，finally 清理，无 .mutbak ──
+const SUFFIX_NEW = '[ \\t]*(?:\\r?\\n|-->|$)|[ \\t]+(?:topic|summary|keywords)=|[ \\t]+(?:t(?:o(?:p(?:i(?:c)?)?)?)?|s(?:u(?:m(?:m(?:a(?:r(?:y)?)?)?)?)?)?|k(?:e(?:y(?:w(?:o(?:r(?:d(?:s)?)?)?)?)?)?)?)(?![\\s\\S])'
+const SUFFIX_R15 = '[ \\t]*(?:\\n|-->|$)|[ \\t]+(?:topic|summary|keywords)='
+const CLIENT_PARAMS_BODY = '(?:[ \\t]+topic=[^\\n]*?)?(?:[ \\t]+summary=[^\\n]*?)?(?:[ \\t]+keywords=[^\\n]*?)?[ \\t]*(?:\\r?\\n|-->)(?:(?!^<!--mem-log)[\\s\\S])*?-->'
+const STRIP_LINE = `const MEM_STRIP_RE = /^<!--mem-log(?=${SUFFIX_NEW})${CLIENT_PARAMS_BODY}/gm`
+const PARTIAL_LINE = `const MEM_PARTIAL_RE = /^<!--mem-log(?=${SUFFIX_NEW})(?!(?:(?!^<!--mem-log)[\\s\\S])*?-->)(?:(?!^<!--mem-log)[\\s\\S])*/gm`
+const HINT_LINE = `const MARKER_HINT_RE = /^<!--mem-log(?=${SUFFIX_NEW})|<!--[ \\t]/m`
+const COMPLETE_LINE = `const COMPLETE_MARKER_HINT = /(?:^<!--mem-log${CLIENT_PARAMS_BODY}|<!--[ \\t][\\s\\S]*?-->)/m`
 const MUTATIONS = [
   {
     name: 'M1 恢复 MEM_STRIP_RE 缩进匹配',
     file: 'client.js',
-    from: 'const MEM_STRIP_RE = /^<!--mem-log\\b',
-    to: 'const MEM_STRIP_RE = /^[ \\t]*<!--mem-log\\b',
+    from: 'const MEM_STRIP_RE = /^<!--mem-log(?=',
+    to: 'const MEM_STRIP_RE = /^[ \\t]*<!--mem-log(?=',
   },
   {
     name: 'M2 恢复 MEM_STRIP_RE 旧 kind',
     file: 'client.js',
-    from: 'const MEM_STRIP_RE = /^<!--mem-log\\b',
-    to: 'const MEM_STRIP_RE = /^<!--mem-(?:log|fact|note|fix)\\b',
+    from: 'const MEM_STRIP_RE = /^<!--mem-log(?=',
+    to: 'const MEM_STRIP_RE = /^<!--mem-(?:log|fact|note|fix)(?=',
   },
   {
     name: 'M3 恢复 PARTIAL 吞后文（旧正则）',
     file: 'client.js',
-    from: 'const MEM_PARTIAL_RE = /^<!--mem-log\\b(?!(?:(?!^<!--mem-log)[\\s\\S])*?-->)(?:(?!^<!--mem-log)[\\s\\S])*/gm',
+    from: PARTIAL_LINE,
     to: 'const MEM_PARTIAL_RE = /^[ \\t]*<!--mem-(?:l(?:og)?|f(?:act|ix)?|n(?:ote)?)?[\\s\\S]*$/m',
   },
   {
@@ -354,20 +514,77 @@ const MUTATIONS = [
   {
     name: 'M5 hasMarker 不认 Tab',
     file: 'client.js',
-    from: 'const MARKER_HINT_RE = /^<!--mem-log\\b|<!--[ \\t]/m',
-    to: 'const MARKER_HINT_RE = /^<!--mem-log\\b|<!-- /m',
+    from: HINT_LINE,
+    to: HINT_LINE.replace('<!--[ \\t]', '<!-- '),
   },
   {
     name: 'M6 COMPLETE_MARKER_HINT 不认 Tab',
     file: 'client.js',
-    from: 'const COMPLETE_MARKER_HINT = /(?:^<!--mem-log\\b|<!--[ \\t])[\\s\\S]*?-->/m',
-    to: 'const COMPLETE_MARKER_HINT = /(?:^<!--mem-log\\b|<!-- )[\\s\\S]*?-->/m',
+    from: COMPLETE_LINE,
+    to: COMPLETE_LINE.replace('<!--[ \\t]', '<!-- '),
   },
   {
     name: 'M7 MEM_STRIP_RE 退回行尾约束（吞/漏同行后文）',
     file: 'client.js',
-    from: 'const MEM_STRIP_RE = /^<!--mem-log\\b(?:(?!^<!--mem-log)[\\s\\S]){0,5000}?-->/gm',
-    to: 'const MEM_STRIP_RE = /^<!--mem-log\\b(?:(?!^<!--mem-log)[\\s\\S]){0,5000}?-->[ \\t]*$/gm',
+    from: STRIP_LINE,
+    to: `const MEM_STRIP_RE = /^<!--mem-log(?=${SUFFIX_NEW})${CLIENT_PARAMS_BODY}[ \\t]*$/gm`,
+  },
+  {
+    // R15 三项变异自证：恢复 \\b / 去掉循环 / 恢复 5000 上限 → 新增断言必须红
+    name: 'M8 R15 恢复 \\b 后缀（畸形后缀被擦）',
+    file: 'client.js',
+    all: true,
+    expectRedPrefixes: ['C13-'],
+    from: '<!--mem-log(?=' + SUFFIX_NEW + ')',
+    to: '<!--mem-log\\b',
+  },
+  {
+    name: 'M9 R15 去掉 PARTIAL 循环（只擦首条未闭合）',
+    file: 'client.js',
+    expectRedPrefixes: ['C14-'],
+    from: 'for (;;) {\n            MEM_PARTIAL_RE.lastIndex = 0\n            const partial = MEM_PARTIAL_RE.exec(after)\n            if (!partial) break',
+    to: 'if (true) {\n            MEM_PARTIAL_RE.lastIndex = 0\n            const partial = MEM_PARTIAL_RE.exec(after)\n            if (!partial) break',
+  },
+  {
+    name: 'M10 R15 恢复 5000 字上限（超长标记体漏擦）',
+    file: 'client.js',
+    expectRedPrefixes: ['C15-'],
+    from: '(?:(?!^<!--mem-log)[\\s\\S])*?-->/gm',
+    to: '(?:(?!^<!--mem-log)[\\s\\S]){0,5000}?-->/gm',
+  },
+  {
+    // 去掉「部分参数名（文末未带 =）」后缀分支，退回 R15 原后缀 → 流式参数名中间态全部露出。
+    name: 'M11 R15修复前后缀（去掉部分参数名分支）',
+    file: 'client.js',
+    all: true,
+    expectRedPrefixes: ['C16-', 'C20-'],
+    from: SUFFIX_NEW,
+    to: SUFFIX_R15,
+  },
+  {
+    // 客户端退回只擦到第一个 `-->`：双 `-->` 只擦开标签，且单 `-->` 紧凑行被静默擦掉。
+    name: 'M12 恢复客户端只擦开标签到第一个箭头',
+    file: 'client.js',
+    expectRedPrefixes: ['C12-', 'C04b-'],
+    from: STRIP_LINE,
+    to: `const MEM_STRIP_RE = /^<!--mem-log(?=${SUFFIX_NEW})(?:(?!^<!--mem-log)[\\s\\S])*?-->/gm`,
+  },
+  {
+    // 客户端四个正则去掉 `\\r?` → 无参数 CRLF 开标签等无法识别。
+    name: 'M13 client 去掉 CRLF 换行支持',
+    file: 'client.js',
+    all: true,
+    expectRedPrefixes: ['C18-'],
+    from: '\\r?\\n',
+    to: '\\n',
+  },
+  {
+    // 服务端开标签换行退回只认 `\\n` → CRLF 无参数标记不入库，CRLF keywords 混入 `\\r`。
+    name: 'M14 server 去掉 CRLF 换行支持',
+    file: 'index.js',
+    from: '[ \\t]*(?:\\r?\\n|-->)',
+    to: '[ \\t]*(?:\\n|-->)',
+    expectRedPrefixes: ['C17-', 'C18-'],
   },
 ]
 
@@ -379,12 +596,16 @@ try {
     const mutIndex = path.join(tmp, 'index.js')
     let c = realClientSrc
     let i = realIndexSrc
+    const targetSrc = mut.file === 'client.js' ? c : i
+    const anchorCount = targetSrc.split(mut.from).length - 1
+    // 非 all 变异必须锚点唯一，防止子串误改别处造成假 KILLED；all 变异必须真的命中多处。
+    if (mut.all ? anchorCount < 2 : anchorCount !== 1) {
+      throw new Error(`${mut.name}: 变异锚点匹配数异常 = ${anchorCount}（all=${!!mut.all}）`)
+    }
     if (mut.file === 'client.js') {
-      if (!c.includes(mut.from)) throw new Error(`${mut.name}: 变异锚点不存在`)
-      c = c.replace(mut.from, mut.to)
+      c = mut.all ? c.replaceAll(mut.from, mut.to) : c.replace(mut.from, mut.to)
     } else {
-      if (!i.includes(mut.from)) throw new Error(`${mut.name}: 变异锚点不存在`)
-      i = i.replace(mut.from, mut.to)
+      i = mut.all ? i.replaceAll(mut.from, mut.to) : i.replace(mut.from, mut.to)
     }
     fs.writeFileSync(mutClient, c, 'utf8')
     fs.writeFileSync(mutIndex, i, 'utf8')
@@ -393,6 +614,11 @@ try {
     console.log(`${red >= 1 ? '✅' : '❌'} ${mut.name}: 红 ${red} 条 / ${res.checks} 条断言` +
       (red > 0 ? `（例：${res.failures[0].split(':')[0]}）` : ' ← 变异存活'))
     check(`${mut.name} 至少红 1 条`, red >= 1)
+    const prefixes = mut.expectRedPrefixes ?? (mut.expectRedPrefix ? [mut.expectRedPrefix] : [])
+    for (const prefix of prefixes) {
+      const hitNew = res.failures.some((f) => f.startsWith(prefix))
+      check(`${mut.name} 目标断言（${prefix}）变红`, hitNew)
+    }
   }
   const leftovers = fs.readdirSync(tmp).filter((f) => f.endsWith('.mutbak'))
   check('临时目录无 .mutbak 残留', leftovers.length === 0)

@@ -100,6 +100,20 @@ const CASES = [
     topic: '开发日志',
     summary: undefined,
   },
+  {
+    // 2026-12-29 R15 复查修复：CRLF 换行参数捕获组不得混入 `\r`（\r?\n 显式收尾）。
+    name: 'H. CRLF 标准标记（参数不带 \\r）',
+    text: '<!--mem-log topic=开发日志 summary=CRLF摘要 keywords=KW1｜KW2\r\n正文\r\n-->',
+    expectMatch: true,
+    topic: '开发日志',
+    summary: 'CRLF摘要',
+    keywords: 'KW1｜KW2',
+  },
+  {
+    name: 'H2. CRLF 无参数标记（开标签后直接 \\r\\n）',
+    text: '<!--mem-log\r\n正文\r\n-->',
+    expectMatch: true,
+  },
 ]
 
 for (const c of CASES) {

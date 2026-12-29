@@ -1,7 +1,7 @@
 /**
  * C20 回归：`joinWithBudget` 码点预算 + `updateText` summary 口径。
  *
- * ## 守的两个缺口（docs/代码审计修复清单.md C20）
+ * ## 守的两个缺口（审计 C20）
  *
  *   ① `joinWithBudget`（db-store.mjs）
  *      - 预算截断用 UTF-16 `slice`，可能切开 emoji 代理对（产生孤立 surrogate / U+FFFD）
@@ -161,6 +161,105 @@ function runBudgetCore(store, tag) {
     eq('预算扫描：所有输出无孤立 surrogate / U+FFFD', allNoBad)
     eq('预算扫描：count 始终 12', countOk)
     eq('预算小于省略标记字节时不出现「省略」标记', markerOnlyAllowed, `标记长度=${markerReserve12}`)
+  }
+
+  // ---------------------------------------------------------------- 精确预留：按实际省略条数，不按 lines.length
+  {
+    // R17-C20：旧实现按 byteLen(markerFor(lines.length)) 保守预留。
+    // 当实际 omitted 与 lines.length 的位数不同（9→10、99→100）时，
+    // 预留比实际标记多 1~2 字节，head/tail 因此提前截断、少保留整行。
+    const parseOops = (text) => {
+      const lines = text.split('\n')
+      const mi = lines.findIndex((l) => /^…（省略 \d+ 条）…$/.test(l))
+      return {
+        mi,
+        marker: mi >= 0 ? lines[mi] : '',
+        lead: mi >= 0 ? lines.slice(0, mi) : [],
+        tail: mi >= 0 ? lines.slice(mi + 1) : [],
+      }
+    }
+
+    // ① N=12，markerFor(12)=25B，实际 omitted=9 → 24B；B=378
+    //    精确预留：body=354 → headBudget=141(1 行) / tailBudget=213(3 行)，省略 8 条
+    //    保守预留：body=353 → tailBudget=212(2 行)，省略 9 条（提前截断 1 行）
+    {
+      const scope = `${tag}-reserve12`
+      const texts = []
+      for (let i = 0; i < 12; i++) texts.push(`L${String(i).padStart(2, '0')}-${'汉'.repeat(20)}😀`)
+      for (const t of texts) addRule(scope, t)
+      const step = bLen(`- ${texts[0]}`) + 1
+      eq('前提：精确预留-12 条规则行等字节（70B/行，含换行计 71）', step === 71, String(step))
+      const r = store.projectTextSync(scope, 378)
+      const p = parseOops(r.text)
+      eq(
+        'B=378 精确预留：头 1 + 尾 3 + 省略 8（不提前截断）',
+        r.truncated === true && r.count === 12 && p.marker === markerOops(8) &&
+          p.lead.length === 1 && p.tail.length === 3,
+        JSON.stringify({ lead: p.lead.length, tail: p.tail.length, marker: p.marker, bytes: bLen(r.text) }),
+      )
+      eq('B=378 精确预留：不超预算且无坏字符', bLen(r.text) <= 378 && noBadChars(r.text), String(bLen(r.text)))
+    }
+
+    // ② N=10 跨 9→10 位数边界，markerFor(10)=25B，实际 omitted=5 → 24B；B=379
+    //    精确预留：body=355 → headBudget=142(2 行) / tailBudget=213(3 行)，输出恰好 379B
+    //    保守预留：body=354 → headBudget=141(1 行)，少保留 1 行
+    {
+      const scope = `${tag}-reserve10`
+      const texts = []
+      for (let i = 0; i < 10; i++) texts.push(`M${String(i).padStart(2, '0')}-${'汉'.repeat(20)}😀`)
+      for (const t of texts) addRule(scope, t)
+      const step = bLen(`- ${texts[0]}`) + 1
+      eq('前提：精确预留-10 条规则行等字节（71B/行含换行）', step === 71, String(step))
+      const r = store.projectTextSync(scope, 379)
+      const p = parseOops(r.text)
+      eq(
+        'B=379 精确预留：头 2 + 尾 3 + 省略 5（位数边界不提前截断）',
+        r.truncated === true && r.count === 10 && p.marker === markerOops(5) &&
+          p.lead.length === 2 && p.tail.length === 3,
+        JSON.stringify({ lead: p.lead.length, tail: p.tail.length, marker: p.marker, bytes: bLen(r.text) }),
+      )
+      eq('B=379 精确预留：不超预算且恰好用满预算', bLen(r.text) <= 379 && bLen(r.text) === 379 && noBadChars(r.text),
+        String(bLen(r.text)))
+    }
+
+    // ③ N=100 跨 99→100 位数边界，markerFor(100)=26B，实际 omitted=65 → 25B；B=235
+    //    精确预留：body=210 → headBudget=84(14 行) / tailBudget=126(21 行)，输出恰好 235B
+    //    保守预留：body=209 → headBudget=83(13 行)，少保留 1 行
+    {
+      const scope = `${tag}-reserve100`
+      const texts = []
+      for (let i = 0; i < 100; i++) texts.push(String(i).padStart(3, '0'))
+      for (const t of texts) addRule(scope, t)
+      const step = bLen(`- ${texts[0]}`) + 1
+      eq('前提：精确预留-100 条规则行等字节（6B/行含换行）', step === 6, String(step))
+      const r = store.projectTextSync(scope, 235)
+      const p = parseOops(r.text)
+      eq(
+        'B=235 精确预留：头 14 + 尾 21 + 省略 65（三位数边界不提前截断）',
+        r.truncated === true && r.count === 100 && p.marker === markerOops(65) &&
+          p.lead.length === 14 && p.tail.length === 21,
+        JSON.stringify({ lead: p.lead.length, tail: p.tail.length, marker: p.marker, bytes: bLen(r.text) }),
+      )
+      eq('B=235 精确预留：不超预算且恰好用满预算', bLen(r.text) <= 235 && bLen(r.text) === 235 && noBadChars(r.text),
+        String(bLen(r.text)))
+
+      // 位数边界附近预算扫描：始终不超预算、省略条数自洽、无坏字符
+      let scanOk = true
+      let detail = ''
+      for (const B of [24, 25, 26, 100, 209, 210, 234, 235, 236, 240, 300, 600]) {
+        const s = store.projectTextSync(scope, B)
+        const q = parseOops(s.text)
+        if (bLen(s.text) > B || !noBadChars(s.text) || s.count !== 100) {
+          scanOk = false
+          if (!detail) detail = `B=${B} bytes=${bLen(s.text)}`
+        }
+        if (q.marker && Number(q.marker.match(/\d+/)[0]) !== 100 - q.lead.length - q.tail.length) {
+          scanOk = false
+          if (!detail) detail = `B=${B} omitted 不自洽`
+        }
+      }
+      eq('精确预留-100 位数边界预算扫描：不超预算 / 省略条数自洽 / 无坏字符', scanOk, detail)
+    }
   }
 
   // ---------------------------------------------------------------- 省略标记字节必须计入预算
@@ -529,8 +628,20 @@ try {
       label: 'M1-marker-not-reserved',
       suite: 'budget',
       describe: '省略标记不计预算（bodyBudget 不扣 markerReserve）',
-      from: '    const bodyBudget = Math.max(0, limit - markerReserve)',
-      to: '    const bodyBudget = limit',
+      from: '      bodyBudget = Math.max(0, limit - markerReserve)',
+      to: '      bodyBudget = limit',
+    },
+    {
+      label: 'M7-conservative-lines-length-reserve',
+      suite: 'budget',
+      describe: 'R17-C20 回退：按 lines.length 保守预留，不按实际省略条数收敛',
+      from:
+        '      omitted = lines.length - head.length - tail.length\n' +
+        '      if (omitted <= 0 || byteLen(markerFor(omitted)) === markerReserve) break\n' +
+        '      reserveCount = omitted',
+      to:
+        '      omitted = lines.length - head.length - tail.length\n' +
+        '      break',
     },
     {
       label: 'M2-fallback-marker-unconditional',

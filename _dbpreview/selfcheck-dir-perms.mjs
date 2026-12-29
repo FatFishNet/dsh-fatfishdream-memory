@@ -617,6 +617,13 @@ if (indexSrc !== '') {
     check('mkdir 在权限收窄之前（目录还不存在时 icacls 会报找不到路径）',
       mkdirRel >= 0 && firstCallRel > mkdirRel,
       `mkdir@${mkdirRel} firstCall@${firstCallRel}`)
+
+    // R09：每一条 permsReport.push 都必须带 detail（含兜底分支，保持字段形状一致）
+    const pushes = [...fnPair.body.matchAll(/permsReport\.push\(\{/g)]
+    const pushesWithDetail = [...fnPair.body.matchAll(/permsReport\.push\(\{[^}]*\bdetail:/g)]
+    check('★ R09 ensureLayout 的每条 permsReport.push 都带 detail（root/逐文件/兜底）',
+      pushes.length >= 2 && pushes.length === pushesWithDetail.length,
+      `push=${pushes.length} 带detail=${pushesWithDetail.length}`)
   }
 
   // ============================================================
@@ -671,7 +678,20 @@ if (indexSrc !== '') {
         mgOutside.length === 0,
         `${mgOutside.length} 处裸奔 —— 收权限失败会把一次成功的迁移变成失败`)
     }
+
+    // R09：migratedPermsNote 的每个赋值分支都带 detail
+    const notes = [...migratePair.body.matchAll(/migratedPermsNote\s*=\s*\{/g)]
+    const notesWithDetail = [...migratePair.body.matchAll(/migratedPermsNote\s*=\s*\{[^}]*\bdetail:/g)]
+    check('★ R09 migrateRoot 的每条 migratedPermsNote 都带 detail（root/逐文件/兜底）',
+      notes.length >= 2 && notes.length === notesWithDetail.length,
+      `note=${notes.length} 带detail=${notesWithDetail.length}`)
   }
+
+  // R09：两条 diag 原样带上含 detail 的对象（不在调用点剥离字段）
+  check("★ R09 diag('dir-perms-degraded') 原样传 permIssues（带 detail）",
+    /diag\('dir-perms-degraded',\s*\{\s*items:\s*permIssues\s*\}\s*\)/.test(indexSrc))
+  check("★ R09 diag('root-migrate-perms-degraded') 原样传 result.permsNote（带 detail）",
+    /diag\('root-migrate-perms-degraded',\s*result\.permsNote\s*\)/.test(indexSrc))
 }
 
 // package.json files —— 这是真实踩过的坑：漏一项 = npm 发布包里没这个文件
@@ -823,6 +843,19 @@ console.log('\n=== 6. 反向验证：证明前面的绿不是白给的 ===\n')
         rr?.status === PR.DEGRADED, JSON.stringify(rr))
       check("★ R3 且 reason 指向回滚（read-back-failed-rolled-back）",
         typeof rr?.reason === 'string' && /read-back/i.test(rr.reason), String(rr?.reason))
+      if (IS_WIN) {
+        const sddlFile = path.join(mutDir, 'after-emergency.sddl')
+        await icaclsOut([mutChild, '/save', sddlFile])
+        let sddl = ''
+        try {
+          sddl = fs.readFileSync(sddlFile, 'utf16le')
+        } catch {
+          sddl = ''
+        }
+        check('★ R3 降级后的 ACL 不含 AU/BU/WD（紧急授权不再授普通用户组）',
+          sddl !== '' && !/;;;(?:BU|S-1-5-32-545|AU|S-1-5-11|WD|S-1-1-0)\)/i.test(sddl),
+          sddl.replace(/\r?\n/g, ' ').slice(0, 300))
+      }
     }
   }
   removeTmp(mutDir)

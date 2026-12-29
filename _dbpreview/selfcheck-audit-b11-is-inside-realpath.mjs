@@ -47,6 +47,9 @@ function check(name, ok, detail = '') {
 function throws(fn) {
   try { fn(); return false } catch { return true }
 }
+function errorMessage(fn) {
+  try { fn(); return '' } catch (error) { return String((error && error.message) || error) }
+}
 
 /** 从真实源码按大括号配对抽出函数定义。 */
 function extractFn(name) {
@@ -224,6 +227,27 @@ try {
     check('目标是 dir symlink 拒绝', throws(() => assertNoPathLinks(sToMemSub)))
   }
   check('lstatSync 确实把 Windows junction 识别为符号链接', fs.lstatSync(jToMem).isSymbolicLink() === true)
+
+  console.log('\n=== 3b. assertNoPathLinks 错误文案（R13：指明链接祖先 + 可操作提示，不放松判定）===')
+  const HINT = '请改用不含 junction / 符号链接的真实路径'
+  const ancestorMsg = errorMessage(() => assertNoPathLinks(path.join(jParentToMem, 'fresh', 'deep')))
+  check('祖先是链接时错误消息标出具体链接祖先路径（而非目标路径）',
+    ancestorMsg.includes('链接祖先路径') && ancestorMsg.includes(jParentToMem) && !ancestorMsg.includes('fresh'),
+    ancestorMsg)
+  check('祖先是链接时错误消息带可操作提示', ancestorMsg.includes(HINT), ancestorMsg)
+  const targetMsg = errorMessage(() => assertNoPathLinks(jToMem))
+  check('目标本身是 junction 时错误消息指明该链接路径',
+    targetMsg.includes('链接祖先路径') && targetMsg.includes(jToMem), targetMsg)
+  check('目标本身是 junction 时错误消息带可操作提示', targetMsg.includes(HINT), targetMsg)
+  const outsideMsg = errorMessage(() => assertNoPathLinks(jToOutside))
+  check('指向外部的 junction 拒绝消息指明链接路径并带提示',
+    outsideMsg.includes('链接祖先路径') && outsideMsg.includes(jToOutside) && outsideMsg.includes(HINT),
+    outsideMsg)
+  if (hasSymlink) {
+    const symMsg = errorMessage(() => assertNoPathLinks(sToMemSub))
+    check('dir symlink 拒绝消息指明链接路径并带提示',
+      symMsg.includes('链接祖先路径') && symMsg.includes(sToMemSub) && symMsg.includes(HINT), symMsg)
+  }
 
   console.log('\n=== 4. migrateRoot 守卫（真实源码 B11-GUARD 块）===')
   check('拒绝 root 外 junction → root', throws(() => runMigrateGuard(mem, jToMem)))

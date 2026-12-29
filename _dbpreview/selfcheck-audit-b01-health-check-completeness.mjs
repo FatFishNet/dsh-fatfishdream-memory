@@ -16,9 +16,14 @@
  *       总数仍 13（不是 12 项全绿）；
  *     C `commands.register` 抛错 → command:memory 不通过 + registrationErrors 有记录；
  *     D 单条 route（/api/dsh-memory/log）注册抛错 → routes 不通过；
- *       其余路由仍成功注册且数量 > 3（证明旧 `>= 3` 判据会放过它）。
+ *       其余路由仍成功注册且数量 > 3（证明旧 `>= 3` 判据会放过它）；
+ *     E 显式 root 非法被忽略（R16 复查修复，2026-12-29）：rootIgnoredReason 非空时
+ *       必须出现条件性健康项 config:root-ignored（ok:false，总数 13+1=14），原因
+ *       文案进 detail（面板/状态行可见）；正常环境（A–D）不多项。
+ *       预写指针指向临时根：resolveRoot 丢弃非法显式 root 后走指针分支，
+ *       避免盘符探测碰到真实 D:\dsh-fatfishdream-memory。
  *
- * 父进程拿同一份套件在系统临时目录的源码副本上做 6 个变异（M1…M6），
+ * 父进程拿同一份套件在系统临时目录的源码副本上做 9 个变异（M1…M9），
  * 每个变异必须让至少一条**行为**断言变红；用完清理临时目录与副本，不留 .mutbak。
  *
  * 安全边界：进 `apply` 前把 USERPROFILE / HOME / DSH_HOME 指到临时目录
@@ -43,6 +48,40 @@ const SRC = fs.readFileSync(INDEX, 'utf8')
 const SRC_SHA = createHash('sha256').update(SRC).digest('hex')
 const RESULT_MARKER = '__B01_RESULT__'
 const noop = () => {}
+
+/**
+ * R18-B01：独立预期路由清单（与 index.js 的 routes 表/EXPECTED_ROUTE_PATHS 不共用数据源）。
+ * 交叉校验「实际注册集合」与这份清单：routes 表少一条/多一条都必须变红。
+ */
+const INDEPENDENT_EXPECTED_ROUTES = [
+  '/api/dsh-memory/state',
+  '/api/dsh-memory/entries',
+  '/api/dsh-memory/entry',
+  '/api/dsh-memory/archive',
+  '/api/dsh-memory/stats-breakdown',
+  '/api/dsh-memory/entry/update',
+  '/api/dsh-memory/entry/create',
+  '/api/dsh-memory/log',
+  '/api/dsh-memory/purge',
+  '/api/dsh-memory/vacuum',
+  '/api/dsh-memory/heartbeat',
+  '/api/dsh-memory/entry/delete',
+  '/api/dsh-memory/entry/topic',
+  '/api/dsh-memory/entry/status',
+  '/api/dsh-memory/entry/upgrade-global',
+  '/api/dsh-memory/persona-check',
+  '/api/dsh-memory/client-report',
+  '/api/dsh-memory/search',
+  '/api/dsh-memory/root/move',
+  '/api/dsh-memory/project/move',
+  '/api/dsh-memory/scope/rename',
+  '/api/dsh-memory/scope/list',
+  '/api/dsh-memory/enhancements',
+  '/api/dsh-memory/scope/delete/unlock',
+  '/api/dsh-memory/scope/delete/status',
+  '/api/dsh-memory/scope/delete/arm',
+  '/api/dsh-memory/scope/delete/delete',
+]
 
 function makeFakeCtx(opts = {}) {
   const routes = []
@@ -175,7 +214,7 @@ async function runSuite(indexPath, workRoot) {
   const baseUrl = pathToFileURL(indexPath).href
   let seq = 0
 
-  async function scenario(tag, prepare, ctxOpts, assertFn) {
+  async function scenario(tag, prepare, ctxOpts, assertFn, applyOpts) {
     try {
       const mod = await import(
         `${baseUrl}?b01=${encodeURIComponent(tag)}-${++seq}-${Date.now()}-${Math.random()
@@ -188,7 +227,8 @@ async function runSuite(indexPath, workRoot) {
       const f = makeFakeCtx(ctxOpts ?? {})
       let threw = null
       try {
-        mod.apply(f.ctx, { root })
+        // applyOpts：默认用临时根；场景 E 传非法显式 root 触发 rootIgnoredReason
+        mod.apply(f.ctx, applyOpts ?? { root })
       } catch (e) {
         threw = e
       }
@@ -243,6 +283,15 @@ async function runSuite(indexPath, workRoot) {
       'A5: 路由实际注册数 > 3（旧 >=3 判据无法区分部分失败）',
       f.routes.length > 3,
       `routes=${f.routes.length}`,
+    )
+    const got = f.routes.map((r) => r.path)
+    const missing = INDEPENDENT_EXPECTED_ROUTES.filter((p) => !got.includes(p))
+    const unexpected = got.filter((p) => !INDEPENDENT_EXPECTED_ROUTES.includes(p))
+    eq(
+      'A6: 实际注册路由与独立预期清单逐条一致（不多不少）',
+      missing.length === 0 && unexpected.length === 0 && got.length === INDEPENDENT_EXPECTED_ROUTES.length,
+      `registered=${got.length} expected=${INDEPENDENT_EXPECTED_ROUTES.length} ` +
+        `missing=${JSON.stringify(missing)} unexpected=${JSON.stringify(unexpected)}`,
     )
   })
 
@@ -352,6 +401,56 @@ async function runSuite(indexPath, workRoot) {
     },
   )
 
+  // ---- E 显式 root 非法被忽略（R16 复查修复 2026-12-29：rootIgnoredReason 条件性健康项）----
+  // 此前 rootIgnoredReason 只躺在 /state 上没有任何消费方；修复后必须在健康检查里
+  // 以条件项 config:root-ignored 露出（ok:false，原因进 detail），正常环境不多项。
+  await scenario(
+    'E-root-ignored',
+    (root) => {
+      // 预写指针指向临时根：resolveRoot 丢弃非法显式 root 后走指针分支选址，
+      // 记忆根落在临时目录里 —— 避免盘符探测碰到真实 D:\dsh-fatfishdream-memory。
+      const pointerRoot = path.join(root, 'pointer-root')
+      fs.mkdirSync(pointerRoot, { recursive: true })
+      fs.writeFileSync(path.join(pointerRoot, 'state.json'), '{}', 'utf8')
+      const home = path.join(path.dirname(root), 'home')
+      fs.mkdirSync(path.join(home, '.dsh'), { recursive: true })
+      fs.writeFileSync(
+        path.join(home, '.dsh', 'memory-root.json'),
+        JSON.stringify({ root: pointerRoot, savedAt: new Date().toISOString() }, null, 2) + '\n',
+        'utf8',
+      )
+    },
+    {},
+    (f, st, h) => {
+      eq(
+        'E1: 前置：/state 的 rootIgnoredReason 非空（配置确实被安全守卫丢弃）',
+        typeof st?.payload?.rootIgnoredReason === 'string' && st.payload.rootIgnoredReason.length > 0,
+        JSON.stringify(st?.payload?.rootIgnoredReason),
+      )
+      eq(
+        'E2: rootIgnoredReason 非空 → 条件性健康项 config:root-ignored 出现且是唯一失败项',
+        h?.ok === false && Array.isArray(h?.failed) && h.failed.length === 1 &&
+          h.failed[0] === 'config:root-ignored',
+        JSON.stringify({ ok: h?.ok, total: h?.total, failed: h?.failed }),
+      )
+      eq(
+        'E3: 总数 13+1=14（既有 13 项不删不变形，只条件性追加一项）',
+        h?.total === 14 && Array.isArray(h?.detail) && h.detail.length === 14,
+        JSON.stringify({ total: h?.total }),
+      )
+      eq(
+        'E4: detail 含 FAIL config:root-ignored: <原因>（面板 / 状态行可见原因）',
+        Array.isArray(h?.detail) && h.detail.some(
+          (d) => d.startsWith('FAIL config:root-ignored: ') &&
+            d.length > 'FAIL config:root-ignored: '.length,
+        ),
+        JSON.stringify(h?.detail),
+      )
+    },
+    // 非法显式 root（相对路径）：Windows 上 B08 判据丢弃它并改用自动选址
+    { root: 'invalid-explicit-root-not-absolute' },
+  )
+
   return results
 }
 
@@ -443,11 +542,11 @@ const MUTANTS = [
     label: '预期清单写死不包含 scope/delete 路由（正常环境误报）',
     replacements: [
       {
-        from: '    expectedRoutes = routes.map((route) => route.path)\n',
+        from: '    expectedRoutes = [...EXPECTED_ROUTE_PATHS]\n',
         to:
-          "    expectedRoutes = routes\n" +
-          "      .filter((route) => !route.path.startsWith('/api/dsh-memory/scope/delete/'))\n" +
-          '      .map((route) => route.path)\n',
+          '    expectedRoutes = EXPECTED_ROUTE_PATHS.filter(\n' +
+          "      (p) => !p.startsWith('/api/dsh-memory/scope/delete/')\n" +
+          '    )\n',
       },
     ],
   },
@@ -483,6 +582,45 @@ const MUTANTS = [
         to:
           '      const message = String(error?.message ?? error)\n' +
           "      diag('command-FAILED', { message })\n",
+      },
+    ],
+  },
+  {
+    id: 'M7',
+    label: 'routes 表少一条路由（删掉 scope/delete/delete）→ 独立预期清单必须抓到',
+    replacements: [
+      {
+        from: '    routes.push(...scopeDeleteRoutes)\n',
+        to: '    routes.push(...scopeDeleteRoutes.slice(0, 3))\n',
+      },
+    ],
+  },
+  {
+    id: 'M8',
+    label: 'routes 表多一条路由（注入额外探针路由）→ 独立预期清单必须抓到',
+    replacements: [
+      {
+        from: '    routes.push(...scopeDeleteRoutes)\n',
+        to:
+          '    routes.push(...scopeDeleteRoutes)\n' +
+          "    routes.push({ kind: 'exact', path: '/api/dsh-memory/unexpected-probe', handler: async () => {} })\n",
+      },
+    ],
+  },
+  {
+    id: 'M9',
+    label: 'rootIgnoredReason 条件性健康项整段删除（回到「仅 /state 暴露无消费方」状态）',
+    replacements: [
+      {
+        from:
+          '      if (store?.rootIgnoredReason) {\n' +
+          "        checks.push({\n" +
+          "          name: 'config:root-ignored',\n" +
+          '          ok: false,\n' +
+          '          detail: String(store.rootIgnoredReason),\n' +
+          '        })\n' +
+          '      }\n',
+        to: '',
       },
     ],
   },

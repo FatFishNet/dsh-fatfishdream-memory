@@ -1,7 +1,7 @@
 /**
  * A03 迁移事务化回归（2026-12-28 新增）。
  *
- * 守 4 个缺口（见 docs/代码审计修复清单.md A03）：
+ * 守 4 个缺口（2026-12-27 审计 A03）：
  *   ① migrateRoot 的 state 读改写不在 serialize 内 → 并发 registerProject /
  *      scope 改名写回会被迁移的旧 state 快照覆盖；
  *   ② 窗口重放在 setRoot + writePointer 之后 → 切指针后崩溃丢 pendingReplay；
@@ -701,8 +701,7 @@ async function scenarioRebindFailure(m, t, env) {
 // ======================================================================
 // 源码纪律（clean 源码静态断言）
 // ======================================================================
-function sourceAssertions(t) {
-  const src = fs.readFileSync(INDEX_FILE, 'utf8')
+function sourceAssertions(t, src = fs.readFileSync(INDEX_FILE, 'utf8')) {
   const migAt = src.indexOf('async function migrateRoot(')
   const migBlock = src.slice(migAt, migAt + 40000)
   t('S1 migrateRoot 自带 serialize 锁（递归打标避开重入）',
@@ -722,8 +721,55 @@ function sourceAssertions(t) {
   t('S4 rebind 与重放之间没有 await（防止新库先分配出相同 id）',
     /const rebound = options\.rebind\(nextRoot\)[\s\S]{0,900}?flushMigrateWindowWrites\(/.test(migBlock) &&
       !/const rebound = options\.rebind\(nextRoot\)[\s\S]{0,900}?await[\s\S]{0,200}?flushMigrateWindowWrites\(/.test(migBlock))
-  t('S5 启动时会在 apply 里调用 recoverMigrateJournal',
-    /diag\('root-resolved'[\s\S]{0,400}?recoverMigrateJournal\(store\.root, dbStore/.test(src))
+  // S5（2026-12-29 恢复 apply 范围内的判序/判距；复查记录 §3.1「A03 S5 被放宽」）：
+  // 旧写法对全文件做 indexOf 顺序比较 —— 把启动 recover 调用挪出 apply（只要文本上
+  // 仍晚于 root-resolved）也能通过，正是审计指出的洞。
+  // 现在：先配对 `export function apply(...)` 的参数括号与大括号定位函数体起止
+  //（apply 的第一个 `{` 是参数默认值 `= {}`，不能直接从头部找大括号），
+  // 再要求 recover 调用落在这个体内、唯一、晚于 root-resolved、间距有界。
+  const applyHeadAt = src.indexOf('export function apply(')
+  let applyBodyStart = -1
+  let applyBodyEnd = -1
+  if (applyHeadAt > 0) {
+    const pOpen = src.indexOf('(', applyHeadAt)
+    let pd = 0
+    let pClose = -1
+    for (let i = pOpen; i < src.length; i++) {
+      if (src[i] === '(') pd++
+      else if (src[i] === ')') { pd--; if (pd === 0) { pClose = i; break } }
+    }
+    const bOpen = src.indexOf('{', pClose)
+    let bd = 0
+    for (let i = bOpen; i < src.length; i++) {
+      if (src[i] === '{') bd++
+      else if (src[i] === '}') { bd--; if (bd === 0) { applyBodyEnd = i; break } }
+    }
+    if (applyBodyEnd > 0) applyBodyStart = bOpen
+  }
+  t('S5a 能配对定位 export function apply 的函数体（参数括号 + 大括号）',
+    applyBodyStart > 0 && applyBodyEnd > applyBodyStart,
+    JSON.stringify({ applyBodyStart, applyBodyEnd }))
+  const resolvedAt = src.indexOf("diag('root-resolved'")
+  const callText = 'recoverMigrateJournal(store.root, dbStore'
+  const callCount = src.split(callText).length - 1
+  const journalAt = src.indexOf(callText)
+  const callInsideApply = journalAt > applyBodyStart && journalAt < applyBodyEnd
+  t('S5b 启动 recoverMigrateJournal 在 apply 体内、唯一，且晚于 root-resolved 诊断',
+    applyBodyStart > 0 && callCount === 1 && callInsideApply &&
+      resolvedAt > applyBodyStart && resolvedAt < applyBodyEnd && resolvedAt < journalAt,
+    JSON.stringify({ applyBodyStart, applyBodyEnd, resolvedAt, journalAt, callCount }))
+  // 判距阈值 1500 字符的由来：clean 源码实测 root-resolved → recover 调用间距
+  // 798 字符（中间是 R11 的启动期指针不一致诊断块）。1500 ≈ 2 倍实测值，给
+  // 注释/文案修改留余量；但 apply 体全长 32 万字符 —— 把调用挪到 apply 内任何
+  // 其他位置或挪出 apply，间距都会远超 1500，必红（M9 自证）。
+  const S5_MAX_GAP = 1500
+  t(`S5c recover 调用紧随 root-resolved（间距 ≤${S5_MAX_GAP} 字符，不被挪离启动诊断序列）`,
+    callInsideApply && resolvedAt > 0 && journalAt - resolvedAt <= S5_MAX_GAP,
+    `实测间距 ${journalAt - resolvedAt}`)
+  const failedDiagAt = src.indexOf("diag('migrate-journal-recover-FAILED'")
+  t('S5d recover 失败会留下 migrate-journal-recover-FAILED 诊断（≤250 字符内，不静默吞错）',
+    callInsideApply && failedDiagAt > journalAt && failedDiagAt - journalAt <= 250,
+    `实测间距 ${failedDiagAt - journalAt}`)
   t('S6 窗口写路由用可重放缓冲：/log + 标记通道 + /memory append 都带 sourceId',
     /noteMigrateWindowWrite\([\s\S]{0,400}?r\.id\)/.test(src) &&
       /noteMigrateWindowWrite\('log', \{[\s\S]{0,400}?\}, r\.id\)/.test(src))
@@ -854,6 +900,78 @@ async function runWorker() {
       scenario: scenarioNormalRoute,
       edits: [{ from: '                  dbOk = rebindDbStore(nextRoot)\n', to: '                  dbOk = true\n' }],
     },
+    {
+      name: 'M9',
+      desc: '启动 recover 调用挪出 apply（模块级死函数）→ 旧的「全文件 indexOf 顺序」S5 也能通过，新 S5 必须红',
+      scenario: scenarioSourceAssertions,
+      edits: [
+        {
+          from:
+            '  // A03（2026-12-28）：上次迁移若在切指针后、关窗前崩溃，把目标根里的 journal\n' +
+            '  // 补进当前库。幂等键（旧库行 id）保证重复启动不会重复写入；没有 journal 时什么都不做。\n' +
+            '  try {\n' +
+            '    recoverMigrateJournal(store.root, dbStore, (stage, detail) => diag(stage, detail))\n' +
+            '  } catch (error) {\n' +
+            "    diag('migrate-journal-recover-FAILED', { message: String(error?.message ?? error) })\n" +
+            '  }\n',
+          to: '',
+        },
+        {
+          from: '}\n\n/**\n * 把 `dbStore.close()` 的返回值翻译成「要不要留痕、留哪一条」。',
+          to:
+            '}\n\n' +
+            '// 变异 M9：启动 recover 被挪出 apply —— 模块级死函数模拟「调用在 apply 之外」\n' +
+            'function mutM9RecoveredOutsideApply(store, dbStore, diag) {\n' +
+            '  try {\n' +
+            '    recoverMigrateJournal(store.root, dbStore, (stage, detail) => diag(stage, detail))\n' +
+            '  } catch (error) {\n' +
+            "    diag('migrate-journal-recover-FAILED', { message: String(error?.message ?? error) })\n" +
+            '  }\n' +
+            '}\n\n' +
+            '/**\n * 把 `dbStore.close()` 的返回值翻译成「要不要留痕、留哪一条」。',
+        },
+      ],
+    },
+    {
+      name: 'M10',
+      desc: '启动 recover 调用挪到 root-resolved 诊断之前（启动顺序颠倒）→ S5b/S5c 判序红',
+      scenario: scenarioSourceAssertions,
+      edits: [
+        {
+          from:
+            '  // A03（2026-12-28）：上次迁移若在切指针后、关窗前崩溃，把目标根里的 journal\n' +
+            '  // 补进当前库。幂等键（旧库行 id）保证重复启动不会重复写入；没有 journal 时什么都不做。\n' +
+            '  try {\n' +
+            '    recoverMigrateJournal(store.root, dbStore, (stage, detail) => diag(stage, detail))\n' +
+            '  } catch (error) {\n' +
+            "    diag('migrate-journal-recover-FAILED', { message: String(error?.message ?? error) })\n" +
+            '  }\n',
+          to: '',
+        },
+        {
+          from: "  diag('root-resolved', { root: resolvedRoot.root, reason: resolvedRoot.reason, logDir })",
+          to:
+            '  // 变异 M10：启动 recover 被挪到 root-resolved 之前（启动顺序颠倒）\n' +
+            '  try {\n' +
+            '    recoverMigrateJournal(store.root, dbStore, (stage, detail) => diag(stage, detail))\n' +
+            '  } catch (error) {\n' +
+            "    diag('migrate-journal-recover-FAILED', { message: String(error?.message ?? error) })\n" +
+            '  }\n\n' +
+            "  diag('root-resolved', { root: resolvedRoot.root, reason: resolvedRoot.reason, logDir })",
+        },
+      ],
+    },
+    {
+      name: 'M11',
+      desc: 'recover 失败的 migrate-journal-recover-FAILED 诊断被删（静默吞错）→ S5d 红',
+      scenario: scenarioSourceAssertions,
+      edits: [
+        {
+          from: "  } catch (error) {\n    diag('migrate-journal-recover-FAILED', { message: String(error?.message ?? error) })\n  }\n",
+          to: '  } catch (error) {\n    // 变异 M11：恢复失败静默吞掉，不留诊断\n  }\n',
+        },
+      ],
+    },
   ]
 
   let mutCounter = 0
@@ -873,6 +991,12 @@ async function runWorker() {
     }
     fs.writeFileSync(indexPath, src, 'utf8')
     return { mod: await import(pathToFileURL(indexPath).href + `?mut=${mutCounter}`), pkgDir: pkgMut }
+  }
+
+  /** 对变异副本的源码跑 S1–S8 静态断言（M9–M11 用：它们破坏的是源码纪律而非行为）。 */
+  function scenarioSourceAssertions(_mod, record, _env, pkgMut) {
+    const mutSrc = fs.readFileSync(path.join(pkgMut, 'index.js'), 'utf8')
+    sourceAssertions(record, mutSrc)
   }
 
   console.log('\n=== 变异自证（临时副本源码，每个变异至少让 1 条断言变红）===')

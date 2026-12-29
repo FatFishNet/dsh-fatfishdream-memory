@@ -1,5 +1,6 @@
 /**
- * A01 回归：四表同号 id 下强制显式 table、消除按 id 猜表、review/restore 修复。
+ * A01 + R06 回归：四表同号 id 下强制显式 table、消除按 id 猜表、review/restore 修复；
+ * `/memory` 命令 handler 最外层 try/catch 兜底（所有异常变 `{kind:'error', text}` 不抛）。
  *
  * ## 守的缺口
  *
@@ -18,7 +19,7 @@
  *
  * ## 变异自证
  *
- * 在系统临时目录复制源码副本，分别把 5 处 A01 防线改回旧行为，
+ * 在系统临时目录复制源码副本，分别把 5 处 A01 防线 + R06 的 handler try/catch 改回旧行为，
  * 断言每次至少红 1 条；finally 清理副本，不留 `.mutbak`。
  */
 import fs from 'node:fs'
@@ -128,7 +129,7 @@ function extractCommandHandlerExpr(src) {
 }
 
 /** 用真实 dbStore 实例装载真实源码里的函数与路由 */
-function buildRuntime(indexSrc, storeMod, dbStore) {
+function buildRuntime(indexSrc, storeMod, dbStore, opts = {}) {
   const dbStoreExists = () => true
   const parseId = new Function(`${extractFunctionDecl(indexSrc, 'parseId')}\nreturn parseId`)()
   const findTableById = new Function(
@@ -155,7 +156,9 @@ function buildRuntime(indexSrc, storeMod, dbStore) {
     res.body = payload
     return res
   }
-  const diag = () => {}
+  // R06：记下真实 handler 的 diag 调用，用来区分「handler 自己兜住」与「测试外壳捕获 THROW」
+  const diagCalls = []
+  const diag = (tag, detail) => diagCalls.push({ tag, detail })
   const route = (routePath) => {
     const expr = extractRouteHandlerExpr(indexSrc, routePath)
     const handler = new Function(
@@ -177,19 +180,40 @@ function buildRuntime(indexSrc, storeMod, dbStore) {
     }
   }
   const cmdExpr = extractCommandHandlerExpr(indexSrc)
+  // R17/A06：/memory append 成功写库后走 recordTurnLogWrite；夹具注入真实入口与 Map。
+  const SESSION_ID_MAX_LEN = Number(/const SESSION_ID_MAX_LEN = (\d+)/.exec(indexSrc)?.[1] ?? NaN)
+  const SESSION_STATE_LIMIT = Number(/const SESSION_STATE_LIMIT = (\d+)/.exec(indexSrc)?.[1] ?? NaN)
+  const isValidSessionId = new Function(
+    'SESSION_ID_MAX_LEN',
+    `${extractFunctionDecl(indexSrc, 'isValidSessionId')}\nreturn isValidSessionId`,
+  )(SESSION_ID_MAX_LEN)
+  const capSessionMap = new Function(
+    `${extractFunctionDecl(indexSrc, 'capSessionMap')}\nreturn capSessionMap`,
+  )()
+  const recordTurnLogWrite = new Function(
+    'diag',
+    `${extractFunctionDecl(indexSrc, 'recordTurnLogWrite')}\nreturn recordTurnLogWrite`,
+  )(diag)
   const command = new Function(
     'dbStoreExists', 'dbStore', 'findTableById', 'requireTableForMutation',
     'assertTable', 'localDay', 'store', 'healthLine', 'diag', 'parseId',
-    'migratingWindow', 'noteMigrateWindowWrite',
+    'migratingWindow', 'noteMigrateWindowWrite', 'recordTurnLogWrite',
+    'currentTurn', 'turnActivity', 'turnLogWrites',
+    'isValidSessionId', 'capSessionMap', 'SESSION_STATE_LIMIT',
     `return (${cmdExpr})`,
   )(
     dbStoreExists, dbStore, findTableById, requireTableForMutation,
-    storeMod.assertTable, () => '2026-12-27', { overview: async () => ({}) }, () => '', diag, parseId,
+    storeMod.assertTable, opts.localDay ?? (() => '2026-12-27'),
+    opts.store ?? { overview: async () => ({}) },
+    opts.healthLine ?? (() => ''), diag, parseId,
     false, () => false, // A03：窗口闸恒关 + 重放账 stub
+    recordTurnLogWrite, new Map(), new Map(), new Map(),
+    isValidSessionId, capSessionMap, SESSION_STATE_LIMIT,
   )
   return {
     findTableById,
     requireTableForMutation,
+    diagCalls,
     route,
     command: async (raw) => {
       try {
@@ -495,7 +519,113 @@ async function runSuite(indexSrc, storeMod) {
     store.close()
   }
 
+  // ---------- ⑨ R06 /memory handler 最外层 try/catch：异常不抛、diag 记账、不吞真实错误 ----------
+  {
+    // 非法表名（requireTableForMutation 抛错）
+    const { store } = makeFixture(storeMod)
+    const before = snapshot(store)
+    const rt = buildRuntime(indexSrc, storeMod, store)
+    const res = await rt.command('review bogus:1 retract')
+    checkHandledError(results, check, '/memory review 非法表名', res, rt.diagCalls, 'review', '未知的表：bogus')
+    check('/memory review 非法表名：四表零改动', snapshot(store) === before)
+    store.close()
+  }
+  {
+    // restore 不存在 id（restoreEntry 抛 NOT_FOUND）
+    const { store } = makeFixture(storeMod)
+    const before = snapshot(store)
+    const rt = buildRuntime(indexSrc, storeMod, store)
+    const res = await rt.command('review rules:999999 restore')
+    checkHandledError(results, check, '/memory review restore 不存在 id', res, rt.diagCalls, 'review', '条目不存在（restoreEntry 未更新任何行）')
+    check('/memory review restore 不存在 id：四表零改动', snapshot(store) === before)
+    store.close()
+  }
+  {
+    // retract 不存在 id（setReview 抛 NOT_FOUND，另一处内部真实错误）
+    const { store } = makeFixture(storeMod)
+    const rt = buildRuntime(indexSrc, storeMod, store)
+    const res = await rt.command('review rules:999999 retract')
+    checkHandledError(results, check, '/memory review retract 不存在 id（setReview）', res, rt.diagCalls, 'review', '条目不存在（setReview 未更新任何行）')
+    store.close()
+  }
+  {
+    // logs 走 review：A01 显式拒绝（本来就不抛），不得产生 FAILED 诊断
+    const { store } = makeFixture(storeMod)
+    const before = snapshot(store)
+    const rt = buildRuntime(indexSrc, storeMod, store)
+    const res = await rt.command('review logs:1 restore')
+    check('/memory review logs:1 restore 显式拒绝：error 不抛且零改动',
+      res.kind === 'error' && !String(res.text).startsWith('THROW:') &&
+      /logs 表没有 review/.test(String(res.text)) &&
+      rt.diagCalls.length === 0 && snapshot(store) === before,
+      `res=${JSON.stringify(res)} diag=${JSON.stringify(rt.diagCalls)}`)
+    store.close()
+  }
+
+  // ---------- ⑩ R06 正常子命令行为不变 ----------
+  {
+    const { store } = makeFixture(storeMod)
+    const state = {
+      version: 2,
+      lastConsolidate: null,
+      projects: { 'a01-proj': { name: 'a01-proj', cwd: '/tmp/a01-proj', dir: '/tmp/mem/a01-proj' } },
+    }
+    const fakeStore = {
+      overview: async () => ({
+        root: 'MOCK_ROOT',
+        totals: { projects: 1 },
+        projects: [{ key: 'a01-proj', dir: '/tmp/mem/a01-proj' }],
+        lastConsolidate: null,
+      }),
+      readState: async () => state,
+      writeState: async (s) => { Object.assign(state, s) },
+      resolveProjectKey: () => ({ key: 'a01-proj', scope: 'a01-proj' }),
+      serialize: async (fn) => fn(),
+    }
+    const rt = buildRuntime(indexSrc, storeMod, store, { store: fakeStore })
+    const st = await rt.command('status')
+    check('/memory status 行为不变（success + 统计行）',
+      st.kind === 'success' && st.text.includes('记忆库：') && st.text.includes('schema v6') &&
+      st.text.includes('共 4 条') && st.text.includes('按项目：'),
+      JSON.stringify(st))
+    const pj = await rt.command('projects')
+    check('/memory projects 行为不变（与 status 同统计口径）',
+      pj.kind === 'success' && pj.text.includes('记忆库：') && pj.text.includes('按项目：'),
+      JSON.stringify(pj))
+    const ap = await rt.command('append R06-APPEND-OK')
+    check('/memory append 行为不变（入库到本项目且返回已追加）',
+      ap.kind === 'success' && ap.text === '已追加到 a01-proj' &&
+      store.listEntries('logs', { limit: 10 }).rows.some((r) => r.text === 'R06-APPEND-OK'),
+      JSON.stringify(ap))
+    const se = await rt.command('search A01-LOGS-1')
+    check('/memory search 行为不变（命中本项目日志）',
+      se.kind === 'success' && se.text.includes('命中 1 条') && se.text.includes('A01-LOGS-1'),
+      JSON.stringify(se))
+    const co = await rt.command('consolidate')
+    check('/memory consolidate 行为不变（走 serialize 记录整理时间）',
+      co.kind === 'success' && co.text === '已记录整理时间。' && state.lastConsolidate === '2026-12-27',
+      JSON.stringify({ co, lastConsolidate: state.lastConsolidate }))
+    check('正常子命令不产生 memory-command-FAILED 诊断',
+      rt.diagCalls.filter((c) => c.tag === 'memory-command-FAILED').length === 0,
+      JSON.stringify(rt.diagCalls))
+    store.close()
+  }
+
   return results
+}
+
+/** R06：断言异常由 handler 自己兜住，而不是测试外壳捕获的 THROW */
+function checkHandledError(results, check, label, res, diagCalls, action, expectedMessage) {
+  const hit = diagCalls.some((c) =>
+    c.tag === 'memory-command-FAILED' &&
+    c.detail?.action === action &&
+    String(c.detail?.message ?? '').includes(expectedMessage))
+  check(`${label}：返回 error 且不抛（handler 内 diag + 真实错误信息）`,
+    res.kind === 'error' &&
+    !String(res.text).startsWith('THROW:') &&
+    String(res.text).startsWith(`命令执行失败：${expectedMessage}`) &&
+    hit,
+    `res=${JSON.stringify(res)} diag=${JSON.stringify(diagCalls.filter((c) => c.tag === 'memory-command-FAILED'))}`)
 }
 
 // ============================================================
@@ -579,6 +709,29 @@ const MUTATIONS = [
       const from = "SET status='active', review=NULL, review_note=NULL"
       if (!src.includes(from)) throw new Error('M5 未命中锚点')
       return src.replace(from, 'SET review=NULL, review_note=NULL')
+    },
+  },
+  {
+    id: 'M6',
+    label: '撤掉 /memory handler 最外层 try/catch（R06 修复前形态）',
+    file: 'index',
+    apply: (src) => {
+      const header = "              let action = ''\n              try {\n"
+      const catchBlock =
+        '              } catch (error) {\n' +
+        '                const message = String(error?.message ?? error)\n' +
+        "                diag('memory-command-FAILED', { action, message })\n" +
+        '                return { kind: \'error\', text: `命令执行失败：${message}` }\n' +
+        '              }\n'
+      const assign = '                action = words.shift()\n'
+      const count = (t) => src.split(t).length - 1
+      if (count(header) !== 1 || count(catchBlock) !== 1 || count(assign) !== 1) {
+        throw new Error(`M6 锚点不唯一/不命中：header=${count(header)} catch=${count(catchBlock)} assign=${count(assign)}`)
+      }
+      return src
+        .replace(header, '')
+        .replace(catchBlock, '')
+        .replace(assign, '                const action = words.shift()\n')
     },
   },
 ]

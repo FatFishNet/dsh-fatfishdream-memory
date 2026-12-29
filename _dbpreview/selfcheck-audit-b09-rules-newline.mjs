@@ -1,5 +1,5 @@
 /**
- * 代码审计修复清单 B09 回归：`locateRulesSection` 在 policy.md 无尾随换行时，
+ * 审计 B09 回归：`locateRulesSection` 在 policy.md 无尾随换行时，
  * 新插入的收尾语粘到最后一条规则上（`- 最后一条- 脚本执行成功后…`）。
  *
  * 覆盖真实实现（从 index.js 按符号抽函数体，不抄一份）：

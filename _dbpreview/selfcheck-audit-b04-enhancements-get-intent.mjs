@@ -1,33 +1,36 @@
 /**
- * 回归：B04 把 `/api/dsh-memory/enhancements` 纳入 DANGER_ROUTES 后，
- * 客户端「增强功能」页的 GET 读配置漏带 `x-dsh-memory-intent: 1`。
+ * 回归：B04 把 `/api/dsh-memory/enhancements` 纳入 DANGER_ROUTES，R12 把
+ * `checkDangerIntent` 改成**方法级**（写方法才要求意图头，GET/HEAD/OPTIONS 放行）。
  *
- * 服务端 `checkDangerIntent` 是按**路由**判的（不看 HTTP 方法），所以 GET 也会
- * 被要求意图头。客户端原来 `fetch(API_ENHANCEMENTS)` 不带任何头 → 403
- * (`missing-intent-header`) → `renderEnhance` 走 `enhanceDisabled` 早退，
- * 页签只剩错误提示、两个开关都看不到（`enhanceData` 实际已启用）。
+ * 历史（R12 前）：服务端按路由判（不看方法），GET 也要求意图头；客户端
+ * `fetch(API_ENHANCEMENTS)` 漏带头 → 403 → `renderEnhance` 早退，开关不见了。
  *
- * 修法：给增强页 GET 也加 `headers: { 'x-dsh-memory-intent': '1' }`
- * （与 `/scope/delete/status` 的 GET 同一处理）。
+ * R12 后：客户端继续带头（harmless 一致性约定），但**不能再把「客户端带头」
+ * 当成服务端会 403 的证据**。本脚本用真实 `index.js` 抽出的 `checkDangerIntent`
+ * 做三态断言：GET 无头 200 / POST 无头 403 / POST 有头 200；并守住硬约束：
+ * `POST /api/dsh-memory/heartbeat`（写用户 policy.md）无头仍必须 403。
  *
  * 本脚本用真实 `client.js` 在 VM 里加载（假 React hooks + 假 fetch，不启浏览器/
- * 服务、不碰真实记忆根），假 fetch 按服务端规则校验意图头：
+ * 服务、不碰真实记忆根），假 fetch 直接调用真实 `checkDangerIntent`：
  *   ① 切到「增强功能」页签确实发起 GET /enhancements；
- *   ② 该 GET 带 `x-dsh-memory-intent: 1`（大小写无关）；
+ *   ② 该 GET 带 `x-dsh-memory-intent: 1`（客户端一致性约定，非服务端 403 证据）；
  *   ③ 带对头时成功渲染两个开关（不再显示「需要请求头」/「接口不可用」）；
  *   ④ 开关状态按服务端 payload 渲染（开/关两类文案都在）；
  *   ⑤ 写开关仍走 `post()`，POST 也带意图头（写路径不回归）；
+ *   ⑦ 三态断言（真实 checkDangerIntent）：GET 无头放行(200) / POST 无头
+ *      拒绝(403) / POST 有头放行(200)；覆盖 `/enhancements` 与
+ *      `/scope/delete/status`；403 文案不含「不可逆」；
+ *   ⑧ 硬约束：`POST /api/dsh-memory/heartbeat` 无头仍 403、有头 200；
  *   ⑥ 静态扫描：client 里所有 `fetch(API_*)` 若路径在 DANGER_ROUTES 中，
- *      调用附近必须有 `x-dsh-memory-intent: '1'`（当前是 enhancements +
- *      scope/delete/status 的 GET），并自证扫描确实检查到了这些调用。
+ *      调用附近必须有 `x-dsh-memory-intent: '1'`（客户端约定，R12 后仅表示
+ *      前端继续带头，不表示服务端 GET 会 403），并自证扫描确实检查到了这些调用。
  *
  * 变异自证（系统临时目录源码副本，禁止改生产源码）：
- *   M1 去掉增强页 GET 的 headers（恢复旧实现）；
- *   M2 头值改成 '0'；
- *   M3 头名拼错；
- *   M4 去掉 scope/delete/status 第一处 GET 的头（验证静态扫描不是空转）。
+ *   客户端变异 M1–M4（M1 现在只破坏客户端一致性约定，服务端 GET 仍 200，
+ *   红来自 ②/⑥ 而非「服务端 403」）；服务端变异 M5–M7（去掉方法判定 /
+ *   豁免 heartbeat / 改回「不可逆」文案），必须分别让三态断言与硬约束断言变红。
  * 每个变异须让基线至少红 1 条并报红数；finally 清理副本，无 .mutbak；
- * 末尾断言生产 client.js SHA256 前后一致。
+ * 末尾断言生产 client.js / index.js SHA256 前后一致。
  */
 import fs from 'node:fs'
 import os from 'node:os'
@@ -42,12 +45,14 @@ const INDEX_PATH = path.join(HERE, '..', 'dsh-fatfishdream-memory', 'index.js')
 const REAL_SRC = fs.readFileSync(CLIENT_PATH, 'utf8')
 const INDEX_SRC = fs.readFileSync(INDEX_PATH, 'utf8')
 const REAL_SHA_BEFORE = crypto.createHash('sha256').update(REAL_SRC).digest('hex')
+const INDEX_SHA_BEFORE = crypto.createHash('sha256').update(INDEX_SRC).digest('hex')
 
 const API_STATE = '/api/dsh-memory/state'
 const API_ENTRIES = '/api/dsh-memory/entries'
 const API_ENHANCE = '/api/dsh-memory/enhancements'
 const API_SCOPE_LIST = '/api/dsh-memory/scope/list'
 const API_CLEANUP_STATUS = '/api/dsh-memory/scope/delete/status'
+const API_HEARTBEAT = '/api/dsh-memory/heartbeat'
 
 const tick = () => new Promise((resolve) => setImmediate(resolve))
 
@@ -124,6 +129,50 @@ function headerValue(headers, name) {
   return undefined
 }
 
+/**
+ * 从真实 index.js 抽出可执行的 checkDangerIntent（与 selfcheck-danger-routes.mjs
+ * 的 makeFactory 同一手法），假 fetch 与三态断言都打在这个真实函数上。
+ */
+function extractCheckDangerIntent(indexSrc) {
+  const routes = indexSrc.match(/const DANGER_ROUTES = new Set\(\[[\s\S]*?\]\)/)
+  const header = indexSrc.match(/const DANGER_HEADER = '[^']*'/)
+  const value = indexSrc.match(/const DANGER_HEADER_VALUE = '[^']*'/)
+  const m = indexSrc.match(/const checkDangerIntent = \([^)]*\) => \{/)
+  if (!routes || !header || !value || !m) return null
+  const start = m.index + m[0].length - 1
+  let depth = 0
+  let fn = null
+  for (let i = start; i < indexSrc.length; i++) {
+    if (indexSrc[i] === '{') depth++
+    else if (indexSrc[i] === '}') {
+      depth--
+      if (depth === 0) { fn = indexSrc.slice(m.index, i + 1); break }
+    }
+  }
+  if (!fn) return null
+  // eslint-disable-next-line no-new-func
+  return new Function(
+    `${routes[0]}\n${header[0]}\n${value[0]}\n${fn}\nreturn checkDangerIntent`,
+  )()
+}
+
+/** 403 文案是否按 R12 去掉「不可逆」（从 withSourceCheck 的函数体里抽） */
+function dangerMessageOk(indexSrc) {
+  const m = indexSrc.match(/const withSourceCheck = \([^)]*\) => \{/)
+  if (!m) return false
+  const start = m.index + m[0].length - 1
+  let depth = 0
+  let fn = null
+  for (let i = start; i < indexSrc.length; i++) {
+    if (indexSrc[i] === '{') depth++
+    else if (indexSrc[i] === '}') {
+      depth--
+      if (depth === 0) { fn = indexSrc.slice(m.index, i + 1); break }
+    }
+  }
+  return Boolean(fn && fn.includes('该接口要求请求头') && !fn.includes('不可逆'))
+}
+
 const ENHANCE_PAYLOAD = (overrides = {}) => ({
   ok: true,
   batchToolCalls: {
@@ -149,6 +198,8 @@ const ENHANCE_PAYLOAD = (overrides = {}) => ({
 /**
  * 静态扫描：client.js 里所有 `fetch(API_*)` 若目标路径在 index.js 的
  * DANGER_ROUTES 中，调用附近必须存在 `x-dsh-memory-intent: '1'`。
+ * R12 后这**只是客户端一致性约定**，不能再当作「服务端 GET 会 403」的证据；
+ * 服务端行为由三态断言直接打真实 checkDangerIntent 验证。
  * 同时返回被检查的调用数 / 危险路径，供测试自证扫描不是空转。
  */
 function auditDangerFetchHeaders(clientSrc, indexSrc) {
@@ -187,7 +238,7 @@ function auditDangerFetchHeaders(clientSrc, indexSrc) {
   return { problems, dangerousPaths, checkedCalls }
 }
 
-function createHarness(src) {
+function createHarness(src, checkDangerIntent) {
   let captured = null
   let current = null
   const fetchCalls = []
@@ -196,6 +247,18 @@ function createHarness(src) {
     const u = String(url)
     const method = String(opts.method || 'GET').toUpperCase()
     fetchCalls.push({ url: u, method, headers: opts.headers || {}, body: opts.body })
+    // 直接调用真实 index.js 抽出的 checkDangerIntent（方法级）
+    const danger = checkDangerIntent({ method, headers: opts.headers || {} }, u)
+    if (danger.ok !== true) {
+      return mkJsonResp(
+        {
+          ok: false,
+          error: '该接口要求请求头 x-dsh-memory-intent: 1',
+          reason: danger.reason,
+        },
+        { ok: false, status: danger.status },
+      )
+    }
     if (u === API_STATE) {
       return mkJsonResp({
         ok: true,
@@ -212,17 +275,6 @@ function createHarness(src) {
     if (u === API_SCOPE_LIST) return mkJsonResp({ ok: true, scopes: [] })
     if (u === API_CLEANUP_STATUS) return mkJsonResp({ ok: true, locked: true, scopes: [] })
     if (u === API_ENHANCE) {
-      // 模拟真实服务端 checkDangerIntent：按路由要求意图头（GET 也不例外）
-      if (headerValue(opts.headers, 'x-dsh-memory-intent') !== '1') {
-        return mkJsonResp(
-          {
-            ok: false,
-            error: '该操作不可逆，需要请求头 x-dsh-memory-intent: 1',
-            reason: 'missing-intent-header',
-          },
-          { ok: false, status: 403 },
-        )
-      }
       if (method === 'POST') {
         let body = {}
         try {
@@ -456,7 +508,7 @@ function createHarness(src) {
   return { MemoryPanel: registered.main, fetchCalls, makeRuntime }
 }
 
-async function runSuite(src) {
+async function runSuite(src, idxSrc) {
   const results = []
   const check = (name, ok, detail = '') => {
     results.push({ name, ok: !!ok, detail })
@@ -469,7 +521,11 @@ async function runSuite(src) {
     }
   }
 
-  const env = createHarness(src)
+  const checkDangerIntent = extractCheckDangerIntent(idxSrc)
+  check('能从真实 index.js 抽出可执行的 checkDangerIntent', typeof checkDangerIntent === 'function')
+  if (typeof checkDangerIntent !== 'function') return results
+
+  const env = createHarness(src, checkDangerIntent)
   const rt = env.makeRuntime(() => env.MemoryPanel({}))
   rt.flush()
   await settle(rt)
@@ -482,7 +538,7 @@ async function runSuite(src) {
   )
   check('① 切到「增强功能」页签确实发起 GET /enhancements', !!enhanceGet)
   check(
-    '② 增强页 GET 带 x-dsh-memory-intent: 1',
+    '② 增强页 GET 带 x-dsh-memory-intent: 1（客户端约定，非服务端 403 证据）',
     !!enhanceGet && headerValue(enhanceGet.headers, 'x-dsh-memory-intent') === '1',
     enhanceGet ? `实际 headers=${JSON.stringify(enhanceGet.headers)}` : '未找到 GET 请求',
   )
@@ -517,9 +573,9 @@ async function runSuite(src) {
     !!enhancePost && headerValue(enhancePost.headers, 'x-dsh-memory-intent') === '1',
   )
 
-  const audit = auditDangerFetchHeaders(src, INDEX_SRC)
+  const audit = auditDangerFetchHeaders(src, idxSrc)
   check(
-    '⑥ 静态扫描：DANGER_ROUTES 里的客户端 GET 调用都带意图头',
+    '⑥ 静态扫描：DANGER_ROUTES 里的客户端 GET 调用都带意图头（客户端约定）',
     audit.problems.length === 0,
     audit.problems.join(', '),
   )
@@ -531,11 +587,56 @@ async function runSuite(src) {
     `checkedCalls=${audit.checkedCalls}`,
   )
 
+  // ⑦ 三态断言：GET 无头 200 / POST 无头 403 / POST 有头 200
+  //    （直接调用真实 checkDangerIntent，不再依赖假 fetch 是否替客户端补头）
+  for (const p of [API_ENHANCE, API_CLEANUP_STATUS]) {
+    const getNoHeader = checkDangerIntent({ method: 'GET', headers: {} }, p)
+    check(
+      `⑦ ${p} GET 无头放行（200，不 403）`,
+      getNoHeader.ok === true,
+      JSON.stringify(getNoHeader),
+    )
+    const postNoHeader = checkDangerIntent({ method: 'POST', headers: {} }, p)
+    check(
+      `⑦ ${p} POST 无头拒绝（403 / missing-intent-header）`,
+      postNoHeader.ok === false && postNoHeader.status === 403 && postNoHeader.reason === 'missing-intent-header',
+      JSON.stringify(postNoHeader),
+    )
+    const postWithHeader = checkDangerIntent(
+      { method: 'POST', headers: { 'x-dsh-memory-intent': '1' } },
+      p,
+    )
+    check(
+      `⑦ ${p} POST 有头放行（200）`,
+      postWithHeader.ok === true,
+      JSON.stringify(postWithHeader),
+    )
+  }
+  check(
+    '⑦ 403 文案为「该接口要求请求头 x-dsh-memory-intent: 1」且不含「不可逆」',
+    dangerMessageOk(idxSrc),
+  )
+
+  // ⑧ 硬约束：POST /api/dsh-memory/heartbeat 写用户 policy.md，无头仍必须 403
+  const hbNoHeader = checkDangerIntent({ method: 'POST', headers: {} }, API_HEARTBEAT)
+  check(
+    '⑧ 硬约束：POST /api/dsh-memory/heartbeat 无头仍 403',
+    hbNoHeader.ok === false && hbNoHeader.status === 403 && hbNoHeader.reason === 'missing-intent-header',
+    JSON.stringify(hbNoHeader),
+  )
+  const hbWithHeader = checkDangerIntent(
+    { method: 'POST', headers: { 'x-dsh-memory-intent': '1' } },
+    API_HEARTBEAT,
+  )
+  check('⑧ POST /api/dsh-memory/heartbeat 有头放行（200）', hbWithHeader.ok === true, JSON.stringify(hbWithHeader))
+  const hbGetNoHeader = checkDangerIntent({ method: 'GET', headers: {} }, API_HEARTBEAT)
+  check('⑧ GET /api/dsh-memory/heartbeat 无头放行（只读分支）', hbGetNoHeader.ok === true, JSON.stringify(hbGetNoHeader))
+
   return results
 }
 
 console.log('=== B04 增强页 GET 意图头：行为回归 ===')
-const baseResults = await runSuite(REAL_SRC)
+const baseResults = await runSuite(REAL_SRC, INDEX_SRC)
 for (const r of baseResults) {
   console.log(`  ${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${!r.ok && r.detail ? '  ← ' + r.detail : ''}`)
 }
@@ -552,16 +653,23 @@ const CLEANUP_STATUS_GET_BLOCK =
   "              headers: { 'x-dsh-memory-intent': '1' },\n" +
   '            })'
 
+const REMOVE_METHOD_CHECK =
+  "      const method = String(req?.method ?? '').toUpperCase()\n" +
+  '      if (READ_METHODS.has(method)) return { ok: true }\n'
+
 const MUTATIONS = [
   {
-    name: "M1 去掉增强页 GET 的 headers（恢复 fetch(API_ENHANCEMENTS)）",
+    name: 'M1 去掉增强页 GET 的 headers（R12 后服务端 GET 仍 200；红来自客户端约定 ②/⑥）',
+    file: 'client',
     mutate(src) {
       if (!src.includes(GET_FETCH_BLOCK)) throw new Error('M1 锚点不存在')
       return src.replace(GET_FETCH_BLOCK, '            const r = await fetch(API_ENHANCEMENTS)')
     },
+    expect: '② 增强页 GET 带 x-dsh-memory-intent: 1',
   },
   {
     name: 'M2 头值改成 0',
+    file: 'client',
     mutate(src) {
       if (!src.includes(GET_FETCH_BLOCK)) throw new Error('M2 锚点不存在')
       return src.replace(
@@ -569,9 +677,11 @@ const MUTATIONS = [
         GET_FETCH_BLOCK.replace("'x-dsh-memory-intent': '1'", "'x-dsh-memory-intent': '0'"),
       )
     },
+    expect: '② 增强页 GET 带 x-dsh-memory-intent: 1',
   },
   {
     name: 'M3 头名拼错（x-dsh-memory-intents）',
+    file: 'client',
     mutate(src) {
       if (!src.includes(GET_FETCH_BLOCK)) throw new Error('M3 锚点不存在')
       return src.replace(
@@ -579,9 +689,11 @@ const MUTATIONS = [
         GET_FETCH_BLOCK.replace("'x-dsh-memory-intent'", "'x-dsh-memory-intents'"),
       )
     },
+    expect: '② 增强页 GET 带 x-dsh-memory-intent: 1',
   },
   {
     name: 'M4 去掉 scope/delete/status 第一处 GET 的头',
+    file: 'client',
     mutate(src) {
       if (!src.includes(CLEANUP_STATUS_GET_BLOCK)) throw new Error('M4 锚点不存在')
       return src.replace(
@@ -589,6 +701,39 @@ const MUTATIONS = [
         '            const r = await fetch(API_SCOPE_DELETE_STATUS)',
       )
     },
+    expect: '⑥ 静态扫描：DANGER_ROUTES 里的客户端 GET 调用都带意图头',
+  },
+  {
+    name: 'M5 index.js 去掉 checkDangerIntent 的方法判定（GET 也要求头 = 修复前）',
+    file: 'index',
+    mutate(src) {
+      if (!src.includes(REMOVE_METHOD_CHECK)) throw new Error('M5 锚点不存在')
+      return src.replace(REMOVE_METHOD_CHECK, '')
+    },
+    expect: '⑦ /api/dsh-memory/enhancements GET 无头放行（200，不 403）',
+  },
+  {
+    name: 'M6 index.js 豁免 heartbeat 的意图头（违反 §0.2 硬约束 3）',
+    file: 'index',
+    mutate(src) {
+      const anchor = '      if (!DANGER_ROUTES.has(path)) return { ok: true }\n'
+      if (!src.includes(anchor)) throw new Error('M6 锚点不存在')
+      return src.replace(
+        anchor,
+        anchor + "      if (path === '/api/dsh-memory/heartbeat') return { ok: true } // ← 变异：豁免 heartbeat\n",
+      )
+    },
+    expect: '⑧ 硬约束：POST /api/dsh-memory/heartbeat 无头仍 403',
+  },
+  {
+    name: 'M7 index.js 403 文案改回「该操作不可逆」',
+    file: 'index',
+    mutate(src) {
+      const from = 'error: `该接口要求请求头 ${DANGER_HEADER}: ${DANGER_HEADER_VALUE}`'
+      if (!src.includes(from)) throw new Error('M7 锚点不存在')
+      return src.replace(from, 'error: `该操作不可逆，需要请求头 ${DANGER_HEADER}: ${DANGER_HEADER_VALUE}`')
+    },
+    expect: '⑦ 403 文案为「该接口要求请求头 x-dsh-memory-intent: 1」且不含「不可逆」',
   },
 ]
 
@@ -600,28 +745,30 @@ try {
   for (const m of MUTATIONS) {
     let mutated
     try {
-      mutated = m.mutate(REAL_SRC)
+      mutated = m.mutate(m.file === 'index' ? INDEX_SRC : REAL_SRC)
     } catch (error) {
       mutFail++
       console.log(`  FAIL  ${m.name}  ← ${error?.message ?? error}`)
       continue
     }
-    if (mutated === REAL_SRC) {
+    if (mutated === (m.file === 'index' ? INDEX_SRC : REAL_SRC)) {
       mutFail++
       console.log(`  FAIL  ${m.name}  ← 变异后源码无变化`)
       continue
     }
-    const mutPath = path.join(tmp, 'client.js')
+    const mutPath = path.join(tmp, m.file === 'index' ? 'index.js' : 'client.js')
     fs.writeFileSync(mutPath, mutated, 'utf8')
-    const mutSrc = fs.readFileSync(mutPath, 'utf8')
-    const results = await runSuite(mutSrc)
+    const results = await runSuite(
+      m.file === 'index' ? REAL_SRC : fs.readFileSync(mutPath, 'utf8'),
+      m.file === 'index' ? fs.readFileSync(mutPath, 'utf8') : INDEX_SRC,
+    )
     const red = results.filter((r) => !r.ok)
-    const ok = red.length >= 1
+    const ok = red.length >= 1 && red.some((r) => r.name.includes(m.expect))
     if (ok) mutPass++
     else mutFail++
     console.log(
       `  ${ok ? 'PASS' : 'FAIL'}  ${m.name}：红 ${red.length} 条 / ${results.length} 条断言` +
-        (red.length ? `（例：${red[0].name}）` : '  ← 变异存活'),
+        (red.length ? `（例：${red.find((r) => r.name.includes(m.expect))?.name ?? red[0].name}）` : '  ← 变异存活'),
     )
   }
   const leftovers = fs.readdirSync(tmp).filter((f) => f.endsWith('.mutbak'))
@@ -642,6 +789,13 @@ const realShaAfter = crypto
 const shaOk = realShaAfter === REAL_SHA_BEFORE
 if (!shaOk) mutFail++
 console.log(`  ${shaOk ? 'PASS' : 'FAIL'}  生产 client.js 哈希测试前后一致`)
+const indexShaAfter = crypto
+  .createHash('sha256')
+  .update(fs.readFileSync(INDEX_PATH, 'utf8'))
+  .digest('hex')
+const indexShaOk = indexShaAfter === INDEX_SHA_BEFORE
+if (!indexShaOk) mutFail++
+console.log(`  ${indexShaOk ? 'PASS' : 'FAIL'}  生产 index.js 哈希测试前后一致`)
 
 console.log(
   `\n汇总：基线 ${basePass} 通过 / ${baseFail} 失败；变异 ${mutPass} 通过 / ${mutFail} 失败（共 ${MUTATIONS.length} 个变异）`,

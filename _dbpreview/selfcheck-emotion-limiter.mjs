@@ -93,8 +93,9 @@ const NEEDED_CONSTS = [
   'NEGATIONS', 'NON_NEGATION_PHRASES', 'DIMINISHERS', 'INTENSIFIERS',
   'POST_LIMITERS', 'ADVERSATIVES', 'MENTION_MARKERS',
   'META_DISCUSSION_MARKERS', 'WEAK_CUES', 'NON_EMOTION_COMPOUNDS',
-  // 反讽判定链（looksIronic）依赖的三组词表
+  // 反讽判定链（looksIronic）依赖的词表（含 R05 礼貌语反讽 + 解决标记豁免）
   'IRONY_MARKERS', 'NEGATIVE_CONTEXT', 'POSITIVE_SURFACE',
+  'POLITE_SARCASM_WORDS', 'RESOLUTION_MARKERS',
 ]
 const NEEDED_FNS = [
   'modifierBefore', 'limiterAfter', 'capScore', 'negatedBefore',

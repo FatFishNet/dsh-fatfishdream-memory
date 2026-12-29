@@ -6,6 +6,8 @@
  *     仍向 archive 写一条带正确 role 的占位记录；
  *   - 占位只读 block.type 计数，**绝不**把附件本体 / base64 / 附件 id / 文件名写进 text；
  *   - 普通文本路径行为不变：文本原样归档、不附加占位、混合（文本+附件）只归档一次且仍是原文；
+ *   - user 侧补与 assistant 侧同款 `/^[\p{P}\s]+$/u` 纯标点判据：纯标点无线程附件不归档，
+ *     纯标点+附件归档为带 role=user 的占位（不把纯标点文本当正文），\p{S}（emoji）不误拦；
  *   - assistant 原有去重键、scope、turn/step、state 损坏降级与「纯标点不归档」都保持；
  *   - 占位不进入 emotion 分析输入，也不计入 assistant 的按轮心跳快照。
  *
@@ -497,8 +499,53 @@ async function runSuite(sourceText) {
       sid = 'c33-user-punct'
       await env.user(aSession(sid), uEvent(4, 1, [{ type: 'text', text: '。' }]))
       rows = rowsOf(sid)
-      eq('user 纯标点无线程附件：仍按原文归档（user 侧原有语义不变）',
-        rows.length === 1 && rows[0]?.text === '。' && !isPlaceholderText(rows[0]?.text),
+      eq('user 纯标点无线程附件：不归档（与 assistant 侧同款判据）',
+        rows.length === 0,
+        JSON.stringify(rows.map((r) => r.text)))
+    }
+    {
+      env = makeEnv()
+      sid = 'c33-user-punct-image'
+      await env.user(
+        aSession(sid),
+        uEvent(4, 2, [{ type: 'text', text: '。！？' }, imgBlock(USER_IMG_SECRET)]),
+      )
+      rows = rowsOf(sid)
+      row = rows[0]
+      eq('user 纯标点+图片：归档为带 role=user 的占位（不把纯标点当正文）',
+        rows.length === 1 && row?.role === 'user' &&
+          isPlaceholderText(row?.text) && row?.text.includes('图片×1') &&
+          !String(row?.text).includes('。！？') &&
+          secretNeedles.every((n) => !String(row.text).includes(n)),
+        JSON.stringify(rows.map((r) => r.text)))
+      const d = diagNamed(env.st, 'archive-user')
+      eq('user 纯标点+图片：diagnostic 标 placeholder=true，情绪输入仍是原文标点',
+        d.length === 1 && d[0]?.placeholder === true &&
+          env.st.analyzed.length === 1 && env.st.analyzed[0] === '。！？',
+        `d=${JSON.stringify(d)} analyzed=${JSON.stringify(env.st.analyzed)}`)
+    }
+    {
+      env = makeEnv()
+      sid = 'c33-user-punct-file'
+      await env.user(
+        aSession(sid),
+        uEvent(4, 3, [{ type: 'text', text: '  ……！！？？、；：\n' }, fileBlock(FILE_SECRET)]),
+      )
+      rows = rowsOf(sid)
+      eq('user 标点/符号串+文件：归档占位且含「文件×1」、不带标点正文与附件本体',
+        rows.length === 1 && rows[0]?.role === 'user' &&
+          isPlaceholderText(rows[0]?.text) && rows[0].text.includes('文件×1') &&
+          !String(rows[0].text).includes('……！！？？、；：') &&
+          secretNeedles.every((n) => !String(rows[0].text).includes(n)),
+        JSON.stringify(rows.map((r) => r.text)))
+    }
+    {
+      env = makeEnv()
+      sid = 'c33-user-symbol-emoji'
+      await env.user(aSession(sid), uEvent(4, 4, [{ type: 'text', text: '😀😀' }]))
+      rows = rowsOf(sid)
+      eq('user 纯 emoji（\\p{S}，assistant 侧刻意不拦）：仍按原文归档',
+        rows.length === 1 && rows[0]?.text === '😀😀',
         JSON.stringify(rows.map((r) => r.text)))
     }
     {
@@ -569,8 +616,8 @@ const MUTATIONS = [
   {
     id: 'M5',
     label: 'user 混排把占位附加到原文（同一条混排出现占位）',
-    from: `const archiveText = text.trim() !== '' ? text : archivePlaceholder`,
-    to: `const archiveText = text.trim() !== '' ? text + (archivePlaceholder ? '\\n' + archivePlaceholder : '') : archivePlaceholder`,
+    from: `const archiveText = textIsArchivable ? text : archivePlaceholder`,
+    to: `const archiveText = textIsArchivable ? text + (archivePlaceholder ? '\\n' + archivePlaceholder : '') : archivePlaceholder`,
   },
   {
     id: 'M6',
@@ -596,6 +643,14 @@ const MUTATIONS = [
     label: 'file 类型被忽略（只认 image）',
     from: `if (type !== 'image' && type !== 'file' && type !== 'attachment') continue`,
     to: `if (type !== 'image') continue`,
+  },
+  {
+    id: 'M10',
+    label: 'user 侧恢复旧判据（只判 trim 为空）→ 纯标点不再走占位/拦截',
+    from: `      const textIsArchivable = text.trim() !== '' && !/^[\\p{P}\\s]+$/u.test(text)
+      const archiveText = textIsArchivable ? text : archivePlaceholder`,
+    to: `      const textIsArchivable = text.trim() !== ''
+      const archiveText = textIsArchivable ? text : archivePlaceholder`,
   },
 ]
 

@@ -10,6 +10,19 @@ import fs from 'node:fs'
 const map = fs.readFileSync('docs/项目地图.md', 'utf8')
 const mapLines = map.split('\n')
 
+// ★ 2026-12-29：§0 是修订日志（历史叙述），里面的行号是「当时」的值；
+// AGENTS 硬约束 21 与 verify-anchor-pairs 已明确豁免。这里只查活引用，
+// 避免代码行数变化后历史记录被误报为落空。
+const SEC0 = (() => {
+  const start = mapLines.findIndex((l) => /^##\s+0\./.test(l))
+  if (start < 0) return { start: -1, end: -1 }
+  let end = mapLines.length - 1
+  for (let i = start + 1; i < mapLines.length; i++) {
+    if (/^##\s+/.test(mapLines[i])) { end = i - 1; break }
+  }
+  return { start, end }
+})()
+
 const SRC = {
   index: 'dsh-fatfishdream-memory/index.js',
   client: 'dsh-fatfishdream-memory/client.js',
@@ -39,6 +52,7 @@ function ownerOf(lineNo) {
 
 const rows = []
 mapLines.forEach((line, i) => {
+  if (i >= SEC0.start && i <= SEC0.end) return
   for (const m of line.matchAll(/\bL(\d{3,5})\b/g)) {
     rows.push({ n: +m[1], mapLine: i + 1, owner: ownerOf(i + 1) })
   }

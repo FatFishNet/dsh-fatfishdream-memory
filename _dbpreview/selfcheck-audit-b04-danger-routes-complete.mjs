@@ -27,16 +27,27 @@
  *      · DANGER_ROUTES 每一项都能在真实路由表里找到（防改名/拼错挂空）；
  *      · 没有方法白名单的路由必须全部在只读允许清单里
  *        （新路由必须显式分类，防止写路由绕过方法白名单检测）。
+ *      · R12：从真实 index.js 抽出 checkDangerIntent / withSourceCheck，
+ *        验证 GET/HEAD/OPTIONS 对 DANGER_ROUTES 内所有路由缺头也放行（不 403），
+ *        写方法（POST/PUT/PATCH/DELETE）缺头仍 403，且 403 文案去掉「不可逆」；
+ *      · R12：`/scope/delete/status` 补了只读方法白名单（GET/HEAD/OPTIONS，
+ *        写方法 405），且仍在只读允许清单覆盖范围内。
+ *      · 2026-12-29 审计修复（复查记录 §3.1「恒真/空过断言」）：只读允许清单
+ *        逐条对回真实路由表 —— 每条都必须真实注册且不被识别为写路由。
+ *        原「清单.has('/scope/delete/status')」查的是测试自己的常量，恒真，已替换。
  *
- * 注意：`DANGER_ROUTES` 允许包含只读但需要闸门的例外
- * （`/scope/delete/status` 是锁态可见性的一部分），所以只做
+ * 注意：`DANGER_ROUTES` 仍包含 `/scope/delete/status`（锁态可见性的一部分，
+ * 写方法仍受闸门约束），只读检查只做
  * 「写路由 ⊆ 集合」单向覆盖 + 「集合每项都是真实路由」反向存在性检查。
  *
  * ## 变异自证
  *
  * 在系统临时目录的副本上逐个做变异（M1…）：把六条新入列路由逐条剥掉、
  * 把 `/log` 误加进集合、新增未登记的 POST 写路由、新增无方法白名单的路由、
- * 把集合里的路径写错一字、把被保护路由改名。每个变异必须至少让一条断言变红，
+ * 把集合里的路径写错一字、把被保护路由改名、把 checkDangerIntent 改回按 path
+ * 全方法要求意图头、改回「不可逆」403 文案、撤掉 `/scope/delete/status` 方法白名单。
+ * 把 `/scope/delete/status` 改成接受 POST（只读分类与真实源码漂移）。
+ * 每个变异必须至少让一条断言变红，
  * 且红的是预期断言。结束时清理临时目录、校验生产文件哈希未变、无 `.mutbak`。
  */
 import crypto from 'node:crypto'
@@ -84,7 +95,8 @@ const NAMED_WRITE_ROUTES = [
  * 分类断言会红 —— 迫使新增路由显式说明自己是只读还是写路由。
  *
  * `/scope/delete/status` 也在 DANGER_ROUTES 里（锁态可见性要求），但它是只读的，
- * 所以这里同时列入只读允许清单。
+ * 所以这里同时列入只读允许清单（R12 给它补了方法白名单后仍保留在清单里，
+ * 作为「只读允许路由」的显式分类证据）。
  */
 const READ_ONLY_ROUTES = new Set([
   '/api/dsh-memory/state',
@@ -156,6 +168,46 @@ function extractDangerRoutes(indexSrc) {
     // eslint-disable-next-line no-new-func
     const value = new Function(`${m[0]}\nreturn DANGER_ROUTES`)()
     return value instanceof Set ? value : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 按开括号配对抽出 `const name = (...) => { ... }` 完整函数文本。
+ * 与 `selfcheck-danger-routes.mjs` 的 extractFn 同形。
+ */
+function extractFn(indexSrc, pattern) {
+  const m = indexSrc.match(pattern)
+  if (!m) return null
+  const start = m.index + m[0].length - 1
+  let depth = 0
+  for (let i = start; i < indexSrc.length; i++) {
+    if (indexSrc[i] === '{') depth++
+    else if (indexSrc[i] === '}') {
+      depth--
+      if (depth === 0) return indexSrc.slice(m.index, i + 1)
+    }
+  }
+  return null
+}
+
+/**
+ * 从真实 index.js 抽出可执行的 checkDangerIntent（与 selfcheck-danger-routes.mjs
+ * 的 makeFactory 同一手法：清单字面量 + 两个头常量 + 函数体）。
+ * 抽不出返回 null（红出来，不让断言空转）。
+ */
+function extractCheckDangerIntent(indexSrc) {
+  const routes = indexSrc.match(/const DANGER_ROUTES = new Set\(\[[\s\S]*?\]\)/)
+  const header = indexSrc.match(/const DANGER_HEADER = '[^']*'/)
+  const value = indexSrc.match(/const DANGER_HEADER_VALUE = '[^']*'/)
+  const fn = extractFn(indexSrc, /const checkDangerIntent = \([^)]*\) => \{/)
+  if (!routes || !header || !value || !fn) return null
+  try {
+    // eslint-disable-next-line no-new-func
+    return new Function(
+      `${routes[0]}\n${header[0]}\n${value[0]}\n${fn}\nreturn checkDangerIntent`,
+    )()
   } catch {
     return null
   }
@@ -271,6 +323,77 @@ function evaluate(indexSrc, emit) {
     '★ 无方法白名单的路由必须全部在只读允许清单里（新路由必须显式分类）',
     unknownUnguarded.length === 0,
     `未分类的无白名单路由：${unknownUnguarded.join(', ')}`,
+  )
+  // 2026-12-29 审计修复（复查记录 §3.1「恒真/空过断言」）：这里原来写的是
+  // `READ_ONLY_ROUTES.has('/api/dsh-memory/scope/delete/status')` —— 断言对象是
+  // 测试自己的常量，恒真。现在把整份只读允许清单逐条对回真实路由表：每条都
+  // 必须真实注册，且不被识别为写路由 —— 清单与生产源码漂移即红（M15 自证）。
+  const readOnlyProblems = []
+  for (const p of READ_ONLY_ROUTES) {
+    const e = entries.find((x) => x.path === p)
+    if (!e) {
+      readOnlyProblems.push(`${p}：真实路由表里找不到`)
+      continue
+    }
+    if (acceptsWriteMethod(e.text)) {
+      readOnlyProblems.push(`${p}：真实 handler 被识别为写路由，不该归入只读清单`)
+    }
+  }
+  emit(
+    '★ 只读允许清单逐条对得上真实源码（都真实注册且都不接受写方法）',
+    readOnlyProblems.length === 0,
+    readOnlyProblems.join(' | '),
+  )
+
+  // ---- R12：方法级意图头 + /scope/delete/status 方法白名单 + 403 文案 ----
+  const statusEntry = entries.find((e) => e.path === '/api/dsh-memory/scope/delete/status')
+  const statusText = statusEntry ? stripComments(statusEntry.text) : ''
+  emit(
+    '★ /scope/delete/status 有只读方法白名单（GET/HEAD/OPTIONS，写方法 405）',
+    statusEntry !== undefined &&
+      /req\.method/.test(statusText) &&
+      /'GET'/.test(statusText) &&
+      /'HEAD'/.test(statusText) &&
+      /'OPTIONS'/.test(statusText) &&
+      /json\(res,\s*405/.test(statusText),
+    statusEntry === undefined ? '路由不存在' : 'handler 里没看到 GET/HEAD/OPTIONS 白名单与 405',
+  )
+
+  const check = extractCheckDangerIntent(indexSrc)
+  emit('能从真实源码抽出可执行的 checkDangerIntent', typeof check === 'function')
+  if (typeof check === 'function') {
+    for (const p of set) {
+      for (const method of ['GET', 'HEAD', 'OPTIONS']) {
+        const verdict = check({ method, headers: {} }, p)
+        emit(
+          `★ ${method} 无意图头放行（不 403）：${p}`,
+          verdict.ok === true,
+          JSON.stringify(verdict),
+        )
+      }
+      const denied = check({ method: 'POST', headers: {} }, p)
+      emit(
+        `★ POST 无意图头拒绝（403）：${p}`,
+        denied.ok === false && denied.status === 403 && denied.reason === 'missing-intent-header',
+        JSON.stringify(denied),
+      )
+      const allowed = check({ method: 'POST', headers: { 'x-dsh-memory-intent': '1' } }, p)
+      emit(
+        `POST 带意图头放行：${p}`,
+        allowed.ok === true,
+        JSON.stringify(allowed),
+      )
+    }
+  }
+
+  const withSource = extractFn(indexSrc, /const withSourceCheck = \([^)]*\) => \{/)
+  const withSourceText = withSource ? stripComments(withSource) : ''
+  emit(
+    '★ 403 文案为「该接口要求请求头」且不含「不可逆」',
+    withSourceText.includes('该接口要求请求头') &&
+      withSourceText.includes('DANGER_HEADER') &&
+      !withSourceText.includes('不可逆'),
+    withSource === null ? '抽不出 withSourceCheck' : '',
   )
 }
 
@@ -418,6 +541,46 @@ console.log('\n=== 2. 变异自证：临时副本上改坏，断言必须变红 
         },
       ],
       expect: '★ DANGER_ROUTES 每一项都是真实注册的路由',
+    },
+    {
+      label: 'M12 checkDangerIntent 去掉方法判定（GET 也要求意图头 = 修复前）',
+      edits: [
+        {
+          from: "      const method = String(req?.method ?? '').toUpperCase()\n      if (READ_METHODS.has(method)) return { ok: true }\n",
+          to: '',
+        },
+      ],
+      expect: '★ GET 无意图头放行（不 403）：/api/dsh-memory/enhancements',
+    },
+    {
+      label: 'M13 403 文案改回「该操作不可逆」',
+      edits: [
+        {
+          from: 'error: `该接口要求请求头 ${DANGER_HEADER}: ${DANGER_HEADER_VALUE}`',
+          to: 'error: `该操作不可逆，需要请求头 ${DANGER_HEADER}: ${DANGER_HEADER_VALUE}`',
+        },
+      ],
+      expect: '★ 403 文案为「该接口要求请求头」且不含「不可逆」',
+    },
+    {
+      label: 'M14 撤掉 /scope/delete/status 的只读方法白名单（= 修复前）',
+      edits: [
+        {
+          from: "            if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {\n              return json(res, 405, { ok: false, error: '只接受 GET / HEAD / OPTIONS（只读查询删除状态）' })\n            }\n",
+          to: '',
+        },
+      ],
+      expect: '★ /scope/delete/status 有只读方法白名单（GET/HEAD/OPTIONS，写方法 405）',
+    },
+    {
+      label: 'M15 /scope/delete/status 改成接受 POST（只读分类与真实源码漂移）',
+      edits: [
+        {
+          from: "            if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {\n              return json(res, 405, { ok: false, error: '只接受 GET / HEAD / OPTIONS（只读查询删除状态）' })\n            }\n",
+          to: "            if (!['GET', 'HEAD', 'OPTIONS', 'POST'].includes(req.method)) {\n              return json(res, 405, { ok: false, error: '只接受 GET / HEAD / OPTIONS（只读查询删除状态）' })\n            }\n            if (req.method !== 'POST') return json(res, 405, { ok: false })\n",
+        },
+      ],
+      expect: '★ 只读允许清单逐条对得上真实源码',
     },
   ]
 

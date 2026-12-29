@@ -4,6 +4,46 @@
 > 记录的是「那次修的是哪一处」，不是「现在在哪一行」—— 请**按符号名搜**定位。
 > 本文件是历史记录，按规矩不改写已发布的段落。
 
+## 1.4.8（2026-12-30）
+
+> **本版是 2026-12-27～30 的全量代码审计（A/B/C 系列）与两批复查（R 系列）修复；没有新增功能、页签或开关。**
+> **schema 仍是 v6，没有迁移，升级无需任何操作。** 无新增路由（仍 27 条）；`engines.dsh` 仍为 `>=0.3.0-rc.0`；健康自检正常 13 项（显式 root 被忽略时条件追加第 14 项 `config:root-ignored`）。DSH 0.4.0-rc.2 已实测（四层确认通过、health 13/13）。
+
+### 安全与边界
+
+- 标记通道两端统一为行首严格 `<!--mem-log`（客户端去缩进、不再吞 `mem-fact/note/fix`），服务端保持 5 捕获组；流式参数名前缀、双 `-->` 与 CRLF 判定一致（A14/C16/R15）。
+- 危险路由改方法级意图头：写方法需 `x-dsh-memory-intent: 1`，GET/HEAD/OPTIONS 放行，`POST /heartbeat` 仍强制；`/scope/delete/status` 补只读白名单；修复增强页 GET 403 回归（B04/R12）。
+- `resolveRealPath` / `assertNoPathLinks` 拒绝符号链接与 junction；`migrateRoot` 目标禁止落在已登记工作区；`moveProject` 在文件系统/state 变更前拒绝 UNC `\\` / `//`；`resolveRoot` 拒绝 Windows 相对路径与 `~foo`（B08/B11/C25/R16）。
+- 目录权限紧急授权从 AU Modify 收窄为只授当前用户 F，不授 AU/BU/WD；`canRead` 改真读、SDDL `hasLooseAcl`、`verify===null` 记 DEGRADED，失败回读/重试/快照回滚并透传 detail（B07/C35/R19/R09）。
+- 写路由请求体 `retryable` 错误分类（A04）；scope 名与已登记项目校验（A05）；`/log` 增加会话格式与生命周期门、`isValidSessionId` 接受裸 UUID（C26/R02）；backfill 改内部 nonce + `x-dsh-memory-backfill` 头（C26/D07）。
+
+### 数据一致性、迁移与记账
+
+- `migrateRoot` 增加 `.dsh-migrate-journal.json` 迁移日志、启动时 `recoverMigrateJournal` 重放、窗口内 409 守卫与心跳串行队列（A03）；`.dsh-migrate-in-progress` 哨兵支持失败后半成品目录按 `source` 安全重试（B2）。
+- `state.json` 损坏改为显式 diag 降级，不再被吞成「无数据」；注入返回最小声明段，标记兜底跳过 `appendLog` 防 `__global__` 污染（A07/R03）。
+- FTS 同步对历史脏行自愈并记录 `fts-orphan-skipped`（A09/C18/R17-B12）；`openMemoryDb` 初始化失败先关闭句柄、VACUUM 失败 `onWarn`（R10/R17-B12）；事务统一收敛到 `beginTransaction` / `commitTransaction` / `rollbackTransaction`（复查批）。
+- 写入记账统一 `recordTurnLogWrite`（A06/R17-A06），`/memory append` 亦接入；`countHeartbeat` 统计同一行非重叠出现次数（C31）；`turnTextSnapshots` / `collectTurnTexts` 按真实 seq 取本轮文本，会话 Map 统一清理并设容量上限（B14/B17/B19）。
+- 情绪判据：`不太` 入 `DIMINISHERS`、礼貌语移出反讽信号，新增 `POLITE_SARCASM_WORDS` / `POLITE_SINCERE_WORDS` 与否定感知的 `RESOLUTION_MARKERS` 豁免；修 `stripNoise` 同形引号偶数配对误删真实情绪词（R05/R18-C30）。
+- 附件/图片消息在 `archive` 写入带 `role` 的占位而非丢弃（C33/D05）；启动期「指针根 ≠ 配置根」记录 `root-pointer-config-mismatch` 并在 `/state` 暴露 `pointerRoot`（R11）；`/entries` 与 `/scope/list` 对 `profile` / `emotion` / `archive` 的列表契约收敛为 `[]`（C21）。
+
+### 接口与行为变化
+
+- `/root/move` 配置写失败不再回滚：返回 `200`、`ok:true`、`configWritten:false`、`needsRestart:true` 与四要素 `warning`，界面以警告样式提示（D-R01/D-R01b）。
+- `/state` 新增 `heartbeatMaxBytes`（C06）、`pointerRoot`（R11）、`rootIgnoredReason`（R16）；显式 root 被忽略时健康检查条件追加失败项 `config:root-ignored`（R16）。
+- 6 个只读路由在库不可用时统一返回 `503`（B16/R07）；`/entry/topic` 单条不存在返回 404、批量零部分写入（B03）；`/memory` handler 最外层补 try/catch（R06）。
+- `/search` 显式拒绝 `topic` 参数（只要传了就返回 400，结果里的 `topic` 字段仅用于展示）。
+
+### 客户端（client.js）
+
+- 修复请求竞态与过期响应覆盖（请求号 + `payload.table` + busy 锁行，A10）。
+- 非流水页截断提示与计数（C01）、删除后页码钳制（C02）、scope 选择失效回退默认（C03）、`loadInfo` 三态与旧响应防闪回（C05）、操作提示不被 `load()` 清掉（C11）、确认态随预览/武装失效重置（C09）。
+- 心跳按 UTF-8 字节限额（`TextEncoder` + `/state.heartbeatMaxBytes`，C06）；根目录占位符由 `overview().dirName` 派生（C07）；卸载清理 `DOMContentLoaded` 监听（C12）；码点预算截断与 `summary` 兜底对齐 SQLite（C20）。
+
+### 回归与文档
+
+- 测试脚本 **125 → 182**（净增 57：56 个 `selfcheck-audit-*` + `faultinject-migrate-sentinel`）；15 个既有 `faultinject-*` 改为 `os.tmpdir()` 临时副本模式；47 个变异锚点全匹配，全量回归 `TOTAL=182 FAIL=0`。
+- `docs/项目地图.md` 升 v61；`docs/TESTING.md` / `TESTING-INDEX.md` 同步；`docs-dsh-api/v0.4.0-rc.2` 归档 353 文件（rc.1 仅存历史记录）。
+
 ## 1.4.7（2026-12-24）
 
 > **本版新增增强功能第二组「禁止等待子代理（wait_agent）」，并修复并发写入、改名状态同步、文件缓存与空查询等一批静默缺陷。**

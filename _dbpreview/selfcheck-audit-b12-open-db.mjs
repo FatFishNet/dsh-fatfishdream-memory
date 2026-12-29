@@ -275,6 +275,21 @@ try {
         /不阻止启动/.test(vWarn.detail?.note ?? ''),
       JSON.stringify(vWarn?.detail ?? null),
     )
+    check(
+      // C18 复查修复（2026-12-29）：/api/dsh-memory/vacuum 在 DANGER_ROUTES，
+      // POST 除了 confirm:true 还必须带请求头 x-dsh-memory-intent: 1 ——
+      // 提示只写前者会让照做的人仍然 403，断言两条要求都必须在 note 里。
+      'vacuum-FAILED 告警文案提示可手动调用 /api/dsh-memory/vacuum（POST confirm:true + x-dsh-memory-intent: 1）回收（D-R17）',
+      !!vWarn &&
+        /可手动调用\s*`?\/api\/dsh-memory\/vacuum`?\s*（\s*POST\s+`?confirm:true`?/.test(JSON.stringify(vWarn.detail ?? {})) &&
+        /x-dsh-memory-intent:\s*`?1`?\s*）\s*回收/.test(JSON.stringify(vWarn.detail ?? {})),
+      JSON.stringify(vWarn?.detail ?? null),
+    )
+    check(
+      'VACUUM 失败不自动重试（仅尝试 1 次）',
+      vacuumAttempts === 1,
+      `实际 ${vacuumAttempts} 次`,
+    )
     if (db) {
       check('迁移已提交（user_version 到最新）', db.prepare('PRAGMA user_version').get().user_version === SCHEMA_VERSION)
       check('v5 删表迁移生效（entries 已不存在）', db.prepare("SELECT COUNT(*) c FROM sqlite_master WHERE name='entries'").get().c === 0)
@@ -365,6 +380,95 @@ try {
       roDb.close()
       check('只读库清理临时库无残留', removeDbFiles(pRo).length === 0)
     }
+  }
+
+  console.log(`\n=== 6. R17-B12：onWarn 抛错绝不能关掉健康库 ===`)
+  {
+    // 6a) WAL 降级告警路径上 onWarn 抛错：外层 try 绝不能因此 close 健康库
+    const fakeMode = { get: () => ({ journal_mode: 'delete' }) }
+    const walHook = {
+      prepare: (_, sql) => {
+        if (norm(sql) === 'PRAGMA JOURNAL_MODE = WAL') return fakeMode
+      },
+    }
+    const p1 = freshPath('warn-throw-wal')
+    let closes = 0
+    let calls = 0
+    let threw = null
+    let db = null
+    try {
+      db = openMemoryDb(
+        instrument({ ...walHook, onClose: () => { closes++ } }),
+        p1,
+        () => { calls++; throw new Error('injected onWarn crash') },
+      )
+    } catch (e) {
+      threw = e
+    }
+    check('onWarn 抛错时 openMemoryDb 不抛错（WAL 降级路径）', threw === null, String(threw?.message ?? threw ?? ''))
+    check('onWarn 确实被调用过（不是空转测试）', calls >= 1, `实际 ${calls} 次`)
+    check('onWarn 抛错未触发 db.close()', closes === 0, `实际 ${closes} 次`)
+    if (db) {
+      check('返回的库仍可用：建表/写入/读回', (() => {
+        db.exec('CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)')
+        db.exec("INSERT INTO t(v) VALUES('alive')")
+        return db.prepare('SELECT v FROM t').get()?.v === 'alive'
+      })())
+      db.close()
+      check('可正常 close 并清理临时库', removeDbFiles(p1).length === 0)
+    } else {
+      removeDbFiles(p1)
+    }
+
+    // 6b) VACUUM 失败告警路径上 onWarn 抛错：迁移已提交，健康库同样不能被关掉
+    const p2 = freshPath('warn-throw-vacuum')
+    makeV4Db(p2)
+    let vCloses = 0
+    let vCalls = 0
+    let vacuumAttempts = 0
+    let vThrew = null
+    let vDb = null
+    try {
+      vDb = openMemoryDb(
+        instrument({
+          exec: (_, sql) => {
+            if (norm(sql) === 'VACUUM') {
+              vacuumAttempts++
+              throw new Error('injected vacuum error')
+            }
+          },
+          onClose: () => { vCloses++ },
+        }),
+        p2,
+        () => { vCalls++; throw new Error('injected onWarn crash') },
+      )
+    } catch (e) {
+      vThrew = e
+    }
+    check('onWarn 抛错时 openMemoryDb 不抛错（VACUUM 失败路径）', vThrew === null, String(vThrew?.message ?? vThrew ?? ''))
+    check('VACUUM 路径确实触发了告警（不是空转测试）', vacuumAttempts === 1 && vCalls >= 1, `VACUUM ${vacuumAttempts} 次 / onWarn ${vCalls} 次`)
+    check('VACUUM 路径 onWarn 抛错未触发 db.close()', vCloses === 0, `实际 ${vCloses} 次`)
+    if (vDb) {
+      check('迁移已提交且连接可用', vDb.prepare('PRAGMA user_version').get().user_version === SCHEMA_VERSION)
+      vDb.close()
+      check('VACUUM 路径清理临时库无残留', removeDbFiles(p2).length === 0)
+    } else {
+      removeDbFiles(p2)
+    }
+
+    // 6c) 反向对照：不抛错的 onWarn 行为不变
+    const p3 = freshPath('warn-ok')
+    const okWarns = []
+    let okCloses = 0
+    const db3 = openMemoryDb(
+      instrument({ ...walHook, onClose: () => { okCloses++ } }),
+      p3,
+      (level, detail) => okWarns.push({ level, detail }),
+    )
+    check('对照：不抛错的 onWarn 仍收到 journal-mode-NOT-WAL', okWarns.some((w) => w.level === 'journal-mode-NOT-WAL'), JSON.stringify(okWarns))
+    check('对照：不抛错的 onWarn 路径不 close', okCloses === 0, `实际 ${okCloses} 次`)
+    db3.close()
+    check('对照：清理临时库无残留', removeDbFiles(p3).length === 0)
   }
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })

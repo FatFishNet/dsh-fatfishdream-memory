@@ -162,6 +162,8 @@ function extractArray(masked, src, name) {
 const SID_A = 'session-1c419e4d-a1d2-4402-b411-6640da935f99'
 const SID_B = 'session-00000000-0000-4000-8000-000000000002'
 const SID_FAKE = 'session-11111111-2222-4333-8444-555555555555'
+const SID_BARE = '00a50807-4b1c-4f8a-9e21-3c7d5e1a2b34'
+const SID_BARE_FAKE = '11111111-2222-4333-8444-555555555555'
 const TEST_NONCE = 'c26-test-nonce-0123456789abcdef'
 
 /**
@@ -222,8 +224,13 @@ async function runSuite(sourceText) {
     'currentTurn', 'readHeartbeat', 'countHeartbeat', 'isHeartbeatLast',
     'classifyLogRouteError', 'validateLogScopeName', 'isValidSessionId',
     'isInternalBackfillRequest', 'capSessionMap', 'SESSION_STATE_LIMIT', 'BACKFILL_NONCE',
+    '__c26RecordSpy',
   ]
-  const makeLog = new Function(...LOG_PARAMS, `"use strict";\n${helperExpr}\nreturn (${logHandlerExpr})`)
+  // 用真实 recordTurnLogWrite 声明做一层可观测包装，只统计调用，不改其行为
+  const makeLog = new Function(...LOG_PARAMS, `"use strict";\n${helperExpr}
+const __c26OrigRecord = recordTurnLogWrite
+recordTurnLogWrite = (...__c26Args) => { __c26RecordSpy(...__c26Args); return __c26OrigRecord(...__c26Args) }
+return (${logHandlerExpr})`)
   const makeBackfill = new Function(
     'diag', 'generateBackfillText', 'resolveLocalBaseUrl', 'fetch', 'AbortSignal',
     'BACKFILL_POST_TIMEOUT_MS', 'Date', 'validateLogScopeName',
@@ -259,6 +266,7 @@ async function runSuite(sourceText) {
       headers = {},
       bodyExtra = {},
       dbStoreExists = true,
+      recordSpy = () => {},
     } = opts
     // 模拟 agent/pre-step：真实会话的生命周期 Map 里有它；伪造 sid 没有。
     if (sid !== null && known) {
@@ -299,13 +307,14 @@ async function runSuite(sourceText) {
       capSessionMap,
       SESSION_STATE_LIMIT,
       TEST_NONCE,
+      recordSpy,
     )
     await handler({ method: 'POST', headers }, {})
     return out
   }
 
   // ============================================================
-  // S1：isValidSessionId 格式 / 长度边界（真实 DSH 形态 session-<uuid>）
+  // S1：isValidSessionId 格式 / 长度边界（session-<uuid> 与 DSH 子代理裸 <uuid>）
   // ============================================================
   {
     const valid44 = SID_A
@@ -315,10 +324,16 @@ async function runSuite(sourceText) {
     eq('S1：长度 43（截断）非法', isValidSessionId(valid44.slice(0, 43)) === false, '')
     eq('S1：长度 45（超长 1 位）非法', isValidSessionId(valid44 + 'a') === false, '')
     eq('S1：超长 200+ 非法', isValidSessionId('session-' + 'a'.repeat(200)) === false, '')
-    eq('S1：非 session- 前缀非法', isValidSessionId('sess-1c419e4d-a1d2-4402-b411-6640da935f99') === false, '')
+    eq('S1：sess- 前缀仍非法', isValidSessionId('sess-1c419e4d-a1d2-4402-b411-6640da935f99') === false, '')
+    eq('S1：DSH 子代理裸 UUID（长度 36）合法', SID_BARE.length === 36 && isValidSessionId(SID_BARE) === true,
+      `len=${SID_BARE.length}`)
+    eq('S1：裸 UUID 长度 37（超长 1 位）非法', isValidSessionId(SID_BARE + 'a') === false, '')
+    eq('S1：裸 UUID 长度 35（截断）非法', isValidSessionId(SID_BARE.slice(0, 35)) === false, '')
     eq('S1：非十六进制字符非法', isValidSessionId('session-12345678-1234-4123-8123-123456789abz') === false, '')
+    eq('S1：裸 UUID 非十六进制字符非法', isValidSessionId('00a50807-4b1c-4f8a-9e21-3c7d5e1a2b3z') === false, '')
     eq('S1：带空白/控制字符非法', isValidSessionId(valid44 + '\n') === false &&
-      isValidSessionId(' ' + valid44) === false, '')
+      isValidSessionId(' ' + valid44) === false &&
+      isValidSessionId(SID_BARE + '\n') === false && isValidSessionId('\t' + SID_BARE) === false, '')
     eq('S1：路径穿越形态非法', isValidSessionId('../../etc/passwd') === false, '')
     eq('S1：非字符串非法', isValidSessionId(null) === false && isValidSessionId(42) === false &&
       isValidSessionId({}) === false, '')
@@ -391,9 +406,13 @@ async function runSuite(sourceText) {
   // ============================================================
   {
     const st = fresh()
-    const r1 = await callLog(st, { sid: SID_A, known: true, turn: 11 })
+    const spy = []
+    const r1 = await callLog(st, { sid: SID_A, known: true, turn: 11, recordSpy: (...a) => spy.push(a) })
     eq('S4：真实会话 /log → 200',
       r1.status === 200 && st.appendCalls.length === 1, `status=${r1.status}`)
+    eq('S4：真实会话 → recordTurnLogWrite 被调用 1 次（sid/turn/via=log）',
+      spy.length === 1 && spy[0][0] === SID_A && spy[0][1] === 11 && spy[0][2]?.via === 'log',
+      JSON.stringify(spy))
     eq('S4：真实会话 → logRouteHits=1',
       st.logRouteHits.get(SID_A) === 1, String(st.logRouteHits.get(SID_A)))
     eq('S4：真实会话 → turnLogWrites={turn:11,writes:1}',
@@ -413,6 +432,59 @@ async function runSuite(sourceText) {
       r2.status === 200 && st.turnLogWrites.get(SID_A)?.writes === 2 &&
       st.logRouteHits.get(SID_A) === 2,
       JSON.stringify({ writes: st.turnLogWrites.get(SID_A), hits: st.logRouteHits.get(SID_A) }))
+  }
+
+  // ============================================================
+  // S4b：真实子代理裸 UUID（currentTurn 有键）→ 正常记账
+  // ============================================================
+  {
+    const st = fresh()
+    const spy = []
+    const r1 = await callLog(st, { sid: SID_BARE, known: true, turn: 21, recordSpy: (...a) => spy.push(a) })
+    eq('S4b：真实子代理裸 UUID /log → 200 落库',
+      r1.status === 200 && st.appendCalls.length === 1, `status=${r1.status}`)
+    eq('S4b：真实子代理裸 UUID → recordTurnLogWrite 被调用（sid/turn/via=log）',
+      spy.length === 1 && spy[0][0] === SID_BARE && spy[0][1] === 21 && spy[0][2]?.via === 'log',
+      JSON.stringify(spy))
+    eq('S4b：真实子代理裸 UUID → turnWrites 递增为 1 / logRouteHits=1 / wroteLog=true',
+      st.turnLogWrites.get(SID_BARE)?.turn === 21 && st.turnLogWrites.get(SID_BARE)?.writes === 1 &&
+      st.logRouteHits.get(SID_BARE) === 1 && st.turnActivity.get(SID_BARE)?.wroteLog === true,
+      JSON.stringify({
+        writes: st.turnLogWrites.get(SID_BARE), hits: st.logRouteHits.get(SID_BARE),
+        activity: st.turnActivity.get(SID_BARE),
+      }))
+    eq('S4b：真实子代理裸 UUID → 响应 turn=21 / turnWrites=1',
+      r1.payload?.turn === 21 && r1.payload?.turnWrites === 1,
+      JSON.stringify({ turn: r1.payload?.turn, turnWrites: r1.payload?.turnWrites }))
+    eq('S4b：真实子代理裸 UUID 不输出 log-sid-rejected',
+      diagsNamed(st, 'log-sid-rejected').length === 0, JSON.stringify(namesOf(st)))
+
+    const r2 = await callLog(st, { sid: SID_BARE, known: true, turn: 21, recordSpy: (...a) => spy.push(a) })
+    eq('S4b：同轮第二次 → recordTurnLogWrite 累计 2 次 / turnWrites=2',
+      r2.status === 200 && spy.length === 2 && st.turnLogWrites.get(SID_BARE)?.writes === 2,
+      JSON.stringify({ spy: spy.length, writes: st.turnLogWrites.get(SID_BARE) }))
+  }
+
+  // ============================================================
+  // S3b：伪造裸 UUID（无生命周期 Map 键）→ 拒绝记账，写入照常落库
+  // ============================================================
+  {
+    const st = fresh()
+    const spy = []
+    const out = await callLog(st, { sid: SID_BARE_FAKE, known: false, recordSpy: (...a) => spy.push(a) })
+    eq('S3b：伪造裸 UUID → 200 落库（硬约束 15）',
+      out.status === 200 && st.appendCalls.length === 1, `status=${out.status}`)
+    const rej = diagsNamed(st, 'log-sid-rejected')
+    eq('S3b：伪造裸 UUID → log-sid-rejected / reason=unknown-session',
+      rej.length === 1 && rej[0]?.reason === 'unknown-session' &&
+      rej[0]?.sid === SID_BARE_FAKE.slice(0, 12), JSON.stringify(rej))
+    eq('S3b：伪造裸 UUID → recordTurnLogWrite 未调用、四个 Map 一个键都没有',
+      spy.length === 0 && st.turnActivity.size === 0 && st.logRouteHits.size === 0 &&
+      st.turnLogWrites.size === 0 && st.currentTurn.size === 0,
+      JSON.stringify({ spy: spy.length, sizes: mapSizes(st) }))
+    eq('S3b：伪造裸 UUID → 响应无 turn / turnWrites',
+      out.payload?.turn === null && out.payload?.turnWrites === null,
+      JSON.stringify({ turn: out.payload?.turn, turnWrites: out.payload?.turnWrites }))
   }
 
   // ============================================================
@@ -590,8 +662,14 @@ const MUTANTS = [
   {
     id: 'M1',
     label: 'isValidSessionId 放宽成恒真（不校验格式/长度）',
-    from: "  return /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sid)",
+    from: "  return /^(?:session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sid)",
     to: '  return true',
+  },
+  {
+    id: 'M1b',
+    label: 'isValidSessionId 退回只认 session- 前缀（拒绝子代理裸 UUID）',
+    from: "  return /^(?:session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sid)",
+    to: "  return /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sid)",
   },
   {
     id: 'M2',

@@ -1,16 +1,16 @@
 /**
- * B16 回归（行为级 + 变异自证）：库不可用时 6 个只读接口必须明确 503。
+ * B16 回归（行为级 + 变异自证）：库不可用时 7 个只读接口必须明确 503。
  *
  * ## 问题
  *
- * `/entries`、`/entry`、`/archive`、`/persona-check`、`/search` 在 dbStore
- * 不可用时返回 200 `{ok:false}`，`/scope/list` 更返回 200 `{ok:true,scopes:[]}`。
+ * `/entries`、`/entry`、`/archive`、`/persona-check`、`/search`、`/stats-breakdown`
+ * 在 dbStore 不可用时返回 200 `{ok:false}`，`/scope/list` 更返回 200 `{ok:true,scopes:[]}`。
  * 调用方只看 HTTP 状态或只看空列表，就会误判成「没有这段记忆」。
  *
  * ## 修法（本脚本守的契约）
  *
- *   · dbStore 不可用时上述 6 个只读接口统一返回 **503** + `{ok:false,error}`，
- *     error 以「记忆库不可用」开头并带上 dbStoreError 原因；
+ *   · dbStore 不可用时上述 7 个只读接口统一返回 **503** + `{ok:false,error}`，
+ *     error 以「记忆库不可用」开头（除 `/stats-breakdown` 外带上 dbStoreError 原因）；
  *   · `/scope/list` 不再伪装 `ok:true` / 空列表；
  *   · `/search` 的 topic 400 检查保持在 dbStoreExists() 之前（请求参数本身非法仍 400）；
  *   · dbStore 正常时各路由的状态码、响应形状与原有 400 校验保持不变。
@@ -19,7 +19,7 @@
  *
  * 父进程在系统临时目录复制 index.js 做变异，并把整套行为断言放进子进程；
  * 子进程退出后父进程才能干净删除临时目录（Windows 上 SQLite 句柄随进程释放）。
- * 每个变异 M1…M8 都必须让至少一条断言变红（并命中预期断言），否则失败。
+ * 每个变异 M1…M9 都必须让至少一条断言变红（并命中预期断言），否则失败。
  *
  * ## 安全边界
  *
@@ -49,9 +49,10 @@ const ROUTES = [
   '/api/dsh-memory/persona-check',
   '/api/dsh-memory/search',
   '/api/dsh-memory/scope/list',
+  '/api/dsh-memory/stats-breakdown',
 ]
 
-/** 公共文本：6 个只读路由里统一的 503 分支（各路由缩进相同） */
+/** 公共文本：6 个带 dbStoreError 原因的只读路由里统一的 503 分支（各路由缩进相同） */
 const BLOCK_503 = [
   '            if (!dbStoreExists()) {',
   '              return json(res, 503, {',
@@ -83,6 +84,8 @@ const OLD_200 = (error) =>
   `            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '${error}' })`
 
 const SEARCH_Q_LINE = "            const q = (url.searchParams.get('q') || '').trim()"
+const STATS_503 = "            if (!dbStoreExists()) return json(res, 503, { ok: false, error: '记忆库不可用' })"
+const STATS_200 = "            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '记忆库不可用' })"
 
 // 变异 M1–M3 需要把路由头部的 URL 解析行原样留在 from/to 里；抽成常量，
 // 避免 `http://` 出现在以 `to:` 开头的行上（verify-mutation-no-drive-path 的盘符判据会把它误读成 `p:/`）。
@@ -147,6 +150,13 @@ const MUTATIONS = [
     from: `${BLOCK_503}\n${SEARCH_Q_LINE}`,
     to: `${BLOCK_503_NO_DETAIL}\n${SEARCH_Q_LINE}`,
     expectRed: /D6 \/search 库不可用 → error 带 dbStoreError 原因/,
+  },
+  {
+    id: 'M9',
+    label: '/stats-breakdown 退回 200 ok:false（R07）',
+    from: STATS_503,
+    to: STATS_200,
+    expectRed: /D10 \/stats-breakdown 库不可用 → 503/,
   },
 ]
 
@@ -392,7 +402,13 @@ async function runChild() {
     normalBadRole.status === 400 && String(normalBadRole.payload?.error ?? '').includes('role 只能是'),
     `status=${normalBadRole.status} error=${normalBadRole.payload?.error}`)
 
-  // ---------- dbStore 不可用：6 个路由统一 503 + {ok:false,error} ----------
+  const statsNormal = await hit(normalRoutes, '/api/dsh-memory/stats-breakdown')
+  const statsNP = statsNormal.payload ?? {}
+  check('N12 /stats-breakdown 正常库 → 200 ok:true total 形状保持',
+    statsNormal.status === 200 && statsNP.ok === true && typeof statsNP.total === 'number',
+    JSON.stringify(statsNP).slice(0, 200))
+
+  // ---------- dbStore 不可用：7 个路由统一 503 + {ok:false,error} ----------
   const DOWN_ROOT = path.join(TMP, 'down-root')
   fs.mkdirSync(DOWN_ROOT, { recursive: true })
   fs.mkdirSync(path.join(DOWN_ROOT, 'memory.db')) // 让 SQLite 打不开 → dbStore 保持 undefined
@@ -427,6 +443,16 @@ async function runChild() {
   await checkDown('D4', '/persona-check', '/api/dsh-memory/persona-check')
   await checkDown('D5', '/scope/list', '/api/dsh-memory/scope/list', { noScopes: true })
   await checkDown('D6', '/search', `/api/dsh-memory/search?${searchQs}`)
+
+  // /stats-breakdown 的 503 分支不带 dbStoreError 原因，单独按 R07 口径断言
+  const statsDown = await hit(downRoutes, '/api/dsh-memory/stats-breakdown')
+  const statsP = statsDown.payload ?? {}
+  check('D10 /stats-breakdown 库不可用 → 503',
+    statsDown.status === 503,
+    `status=${statsDown.status} body=${JSON.stringify(statsP).slice(0, 200)}`)
+  check('D10 /stats-breakdown 库不可用 → ok:false 且有可读 error',
+    statsP.ok === false && String(statsP.error ?? '') === '记忆库不可用',
+    JSON.stringify(statsP).slice(0, 200))
 
   // /search 的 topic 400 检查必须在最前（库不可用时仍先 400，且不返回 hits）
   const downTopic = await hit(

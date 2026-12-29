@@ -9,6 +9,11 @@
  *      单独判反讽（吐槽 0.8）；且 NEGATIVE_CONTEXT + POSITIVE_SURFACE 里的
  *      「谢谢」会让「报错修好了，谢谢」误判反讽。现在常规礼貌语不再单独触发，
  *      `报错修好了，谢谢` 这类真诚道谢不判吐槽；明确反讽仍要能识别。
+ *      R05 补回「礼貌语 + 负面语境 + 无解决标记 → 反讽」（信号 3），2026-12-29
+ *      复查收窄：信号 3 只由评价型礼貌语（真贴心/真周到）触发；道谢/体恤型
+ *      （谢谢啊/谢了啊/辛苦了呢/真是辛苦）不再因负面语境自动判反讽，要判反讽
+ *      必须另有 IRONY_MARKERS 明确标记（如「可真谢谢啊，又崩了」）。
+ *      解决标记豁免带否定感知：「需求还没完成」不算已解决，「需求完成了」算。
  *   3. 转折加成必须在 capScore 之前：弱信号词（基础强度 < STRONG_THRESHOLD）
  *      无论怎么修饰都封顶在 0.61。「不行，但是很有意思」曾因 ×1.4 在
  *      capScore 之后执行，变成 strong 0.854。
@@ -94,6 +99,10 @@ const NEEDED_FNS = [
 function buildAnalyzer(src) {
   const parts = []
   for (const name of NEEDED_CONSTS) parts.push(sliceConst(src, name))
+  // R05 新增词表：未落地时留空，让断言报红而不是装配失败
+  for (const name of ['POLITE_SARCASM_WORDS', 'POLITE_SINCERE_WORDS', 'RESOLUTION_MARKERS']) {
+    try { parts.push(sliceConst(src, name)) } catch { /* R05 未落地 */ }
+  }
   for (const name of NEEDED_FNS) parts.push(sliceFunction(src, `function ${name}(`))
   parts.push(sliceFunction(src, 'function analyzeEmotion('))
   const code = `${parts.join('\n\n')}\nreturn analyzeEmotion`
@@ -105,6 +114,10 @@ function extractConstValue(src, name) {
   const code = `${sliceConst(src, name)}\nreturn ${name}`
   // eslint-disable-next-line no-new-func
   return new Function(code)()
+}
+
+function tryExtractConstValue(src, name) {
+  try { return extractConstValue(src, name) } catch { return null }
 }
 
 /**
@@ -146,6 +159,8 @@ function coreAssertions(src) {
   const rThanks = analyzeEmotion('谢谢啊')
   eq('「谢谢啊」不判反讽', rThanks.ironic === false, show(rThanks))
   eq('「谢谢啊」不记成吐槽', !rThanks.hits.some((h) => h.cls === '吐槽'), show(rThanks))
+  eq('「谢谢啊」单独保持正面（不判反讽、不记吐槽）',
+    rThanks.ironic === false && !rThanks.hits.some((h) => h.cls === '吐槽'), show(rThanks))
 
   const rThanksYou = analyzeEmotion('谢谢你啊')
   const friendly = hitOf(rThanksYou, '友善')
@@ -158,6 +173,45 @@ function coreAssertions(src) {
     rFixed.ironic === false, show(rFixed))
   eq('「报错修好了，谢谢」不记成吐槽',
     !rFixed.hits.some((h) => h.cls === '吐槽'), show(rFixed))
+
+  // R05：礼貌反讽信号 3 + 解决标记豁免（A13 原始回归不得回退）
+  const rPoliteSarcasm = analyzeEmotion('周六又加班，真贴心')
+  eq('R05「周六又加班，真贴心」判反讽（礼貌语 + 负面语境，无解决标记）',
+    rPoliteSarcasm.ironic === true &&
+    hitOf(rPoliteSarcasm, '吐槽') !== undefined, show(rPoliteSarcasm))
+
+  const rPoliteResolved = analyzeEmotion('又报错了，真贴心，帮我改好了')
+  eq('R05「又报错了，真贴心，帮我改好了」不反讽不记吐槽（负面语境 + 解决标记「好了」）',
+    rPoliteResolved.ironic === false &&
+    !rPoliteResolved.hits.some((h) => h.cls === '吐槽'), show(rPoliteResolved))
+
+  // R05 复查收窄（2026-12-29）：道谢/体恤型礼貌语 + 负面语境不再自动判反讽；
+  // 解决标记豁免带否定感知（还没完成 ≠ 完成）。
+  for (const text of [
+    '周六辛苦了呢，早点休息',
+    '辛苦了呢，凌晨还在帮我改',
+    '凌晨还在帮我改，谢谢啊',
+    '周六又加班，需求完成了，真贴心',
+    '周六又加班，真贴心，现在没问题',
+  ]) {
+    const rSincere = analyzeEmotion(text)
+    eq(`R05 收窄「${text}」不判反讽且不记吐槽`,
+      rSincere.ironic === false && !rSincere.hits.some((h) => h.cls === '吐槽'), show(rSincere))
+  }
+  for (const text of [
+    '周六又加班，需求还没完成，真贴心',
+    '可真谢谢啊，又崩了',
+  ]) {
+    const rSarcasm = analyzeEmotion(text)
+    eq(`R05「${text}」判反讽且记吐槽`,
+      rSarcasm.ironic === true && hitOf(rSarcasm, '吐槽') !== undefined, show(rSarcasm))
+  }
+
+  const rFixedPolite = analyzeEmotion('报错修好了，谢谢啊')
+  eq('「报错修好了，谢谢」/「报错修好了，谢谢啊」不判反讽（RESOLUTION_MARKERS 豁免真正在起作用）',
+    rFixed.ironic === false && rFixedPolite.ironic === false &&
+    !rFixedPolite.hits.some((h) => h.cls === '吐槽'),
+    `bare: ${show(rFixed)} | polite: ${show(rFixedPolite)}`)
 
   const rOvertime = analyzeEmotion('今天加班到半夜，辛苦了')
   eq('「加班到半夜，辛苦了」不判反讽', rOvertime.ironic === false, show(rOvertime))
@@ -173,6 +227,15 @@ function coreAssertions(src) {
   const rIronic2 = analyzeEmotion('又崩了，真棒')
   eq('负面语境 + 非礼貌正面字面词仍判反讽', rIronic2.ironic === true, show(rIronic2))
 
+  for (const [marker, text] of [
+    ['倒是', '倒是挺会安排的'],
+    ['呵呵', '呵呵，又崩了'],
+    ['好得很', '这服务真是好得很'],
+  ]) {
+    const rMarker = analyzeEmotion(text)
+    eq(`明确反讽标记「${marker}」仍判反讽`, rMarker.ironic === true, show(rMarker))
+  }
+
   const ironyMarkers = extractConstValue(src, 'IRONY_MARKERS')
   eq('IRONY_MARKERS 不含常规礼貌语',
     !['谢谢啊', '谢了啊', '真贴心', '真周到', '辛苦了呢', '真是辛苦']
@@ -185,6 +248,26 @@ function coreAssertions(src) {
   eq('POSITIVE_SURFACE 不含谢谢/感谢/辛苦/贴心/周到（礼貌语不作反讽证据）',
     !['谢谢', '感谢', '辛苦', '贴心', '周到'].some((word) => positiveSurface.includes(word)),
     JSON.stringify(positiveSurface))
+
+  const politeSarcasmWords = tryExtractConstValue(src, 'POLITE_SARCASM_WORDS')
+  eq('POLITE_SARCASM_WORDS 收窄为评价型礼貌语（真贴心/真周到）且不含道谢/体恤词',
+    Array.isArray(politeSarcasmWords) &&
+    ['真贴心', '真周到'].every((word) => politeSarcasmWords.includes(word)) &&
+    !['谢谢啊', '谢了啊', '辛苦了呢', '真是辛苦']
+      .some((word) => politeSarcasmWords.includes(word)),
+    politeSarcasmWords === null ? '源码缺少 const POLITE_SARCASM_WORDS' : JSON.stringify(politeSarcasmWords))
+  const politeSincereWords = tryExtractConstValue(src, 'POLITE_SINCERE_WORDS')
+  eq('POLITE_SINCERE_WORDS 收齐 4 个道谢/体恤词（说明与断言用，不参与触发）',
+    Array.isArray(politeSincereWords) &&
+    ['谢谢啊', '谢了啊', '辛苦了呢', '真是辛苦']
+      .every((word) => politeSincereWords.includes(word)),
+    politeSincereWords === null ? '源码缺少 const POLITE_SINCERE_WORDS' : JSON.stringify(politeSincereWords))
+  const resolutionMarkers = tryExtractConstValue(src, 'RESOLUTION_MARKERS')
+  eq('RESOLUTION_MARKERS 收齐 8 个解决标记',
+    Array.isArray(resolutionMarkers) &&
+    ['修好了', '搞定', '解决了', '成功', '完成', '好了', '没问题', '已经好']
+      .every((word) => resolutionMarkers.includes(word)),
+    resolutionMarkers === null ? '源码缺少 const RESOLUTION_MARKERS' : JSON.stringify(resolutionMarkers))
 
   // ---- ③ 转折加成在 capScore 之前 ----
   const rAdv = analyzeEmotion('不行，但是很有意思')
@@ -293,6 +376,27 @@ const MUTATIONS = [
   const hits = [...best.values()].sort((left, right) => right.score - left.score)`,
       },
     ],
+  },
+  {
+    name: 'M8 信号 3 删掉 RESOLUTION_MARKERS 豁免判据',
+    edits: [{
+      from: "  if (POLITE_SARCASM_WORDS.some((word) => text.includes(word)) &&\n      hasNegativeContext &&\n      !hasResolved) return true",
+      to: "  if (POLITE_SARCASM_WORDS.some((word) => text.includes(word)) &&\n      hasNegativeContext) return true",
+    }],
+  },
+  {
+    name: 'M9 解决标记退回 includes（去掉否定感知）',
+    edits: [{
+      from: '      !hasResolved) return true',
+      to: '      !RESOLUTION_MARKERS.some((word) => text.includes(word))) return true',
+    }],
+  },
+  {
+    name: 'M10 把道谢/体恤类放回信号 3 触发列表',
+    edits: [{
+      from: "const POLITE_SARCASM_WORDS = [\n  '真贴心', '真周到',\n]",
+      to: "const POLITE_SARCASM_WORDS = [\n  '真贴心', '真周到', '谢谢啊', '谢了啊', '辛苦了呢', '真是辛苦',\n]",
+    }],
   },
 ]
 

@@ -43,6 +43,8 @@ import { fileURLToPath } from 'node:url'
 // 放本地模块而不是依赖包：插件仍保持零第三方依赖。
 import { createDbStore } from './db-store.mjs'
 import { PERSONA_FORBIDDEN } from './db-store.mjs'
+// ★ R03：仅 journal 重放与 __testWindow.writeLog 持有的内部 legacy 能力（Symbol）
+import { LEGACY_LOG_SCOPE } from './db-store.mjs'
 // 表名白名单（2026-11-16 第 7 条）：table 会从 HTTP body 传进来并拼进 SQL，
 // 路由层提前校验一次，错误信息才能说清「哪个路由、收到什么值」。
 import { assertTable } from './db-store.mjs'
@@ -111,6 +113,44 @@ export const name = 'dsh-fatfishdream-memory'
 
 /** 只硬依赖 systemPrompt。其余服务可选，缺失即退化。 */
 export const inject = ['systemPrompt']
+
+/**
+ * R18-B01：健康自检用的**独立**预期路由清单。
+ *
+ * 原先 `expectedRoutes` 直接由 `routes.map(...)` 派生，与被测对象同源：
+ * 路由表漏了一条，预期清单也跟着少一条，健康检查照样「全部就位」。
+ * 这里手写一份独立清单，健康自检拿 `registeredRoutes` 与它精确比对，
+ * 路由表多一条 / 少一条都会红。新增或删除路由时必须同步这份清单。
+ */
+const EXPECTED_ROUTE_PATHS = [
+  '/api/dsh-memory/state',
+  '/api/dsh-memory/entries',
+  '/api/dsh-memory/entry',
+  '/api/dsh-memory/archive',
+  '/api/dsh-memory/stats-breakdown',
+  '/api/dsh-memory/entry/update',
+  '/api/dsh-memory/entry/create',
+  '/api/dsh-memory/log',
+  '/api/dsh-memory/purge',
+  '/api/dsh-memory/vacuum',
+  '/api/dsh-memory/heartbeat',
+  '/api/dsh-memory/entry/delete',
+  '/api/dsh-memory/entry/topic',
+  '/api/dsh-memory/entry/status',
+  '/api/dsh-memory/entry/upgrade-global',
+  '/api/dsh-memory/persona-check',
+  '/api/dsh-memory/client-report',
+  '/api/dsh-memory/search',
+  '/api/dsh-memory/root/move',
+  '/api/dsh-memory/project/move',
+  '/api/dsh-memory/scope/rename',
+  '/api/dsh-memory/scope/list',
+  '/api/dsh-memory/enhancements',
+  '/api/dsh-memory/scope/delete/unlock',
+  '/api/dsh-memory/scope/delete/status',
+  '/api/dsh-memory/scope/delete/arm',
+  '/api/dsh-memory/scope/delete/delete',
+]
 
 /**
  * 生产者自有的消息 source.kind。
@@ -679,6 +719,8 @@ function replayMigrateItems(dbStore, items) {
         }
         dbStore.appendLog(item.payload.scope, item.payload.text, {
           ...(item.payload.opts ?? {}),
+          // ★ R03：历史账本可能含合法时期写下的 __global__ 流水，显式走 legacy 通道
+          allowLegacyScope: LEGACY_LOG_SCOPE,
           ...(sid !== null ? { id: sid } : {}),
         })
       } else if (item.kind === 'emotion') {
@@ -1019,6 +1061,9 @@ function systemFallbackRoot() {
  */
 function resolveRoot(rawRoot, log) {
   const explicit = String(rawRoot ?? '').trim()
+  // R16（B08）：显式 root 非法被丢弃时记录原因，只读透传到 /state，
+  // 避免用户只看到「记忆空了」却不知道配置被忽略。合法配置 / auto 恒为 null。
+  let rootIgnoredReason = null
 
   // ⚠️ 2026-11-17 防护：配置里写了 Windows 盘符路径，但当前不是 Windows。
   //
@@ -1061,12 +1106,18 @@ function resolveRoot(rawRoot, log) {
     ((IS_WINDOWS && !isExactTilde && !isAbsolute(explicit)) ||
       (!IS_WINDOWS && explicit.startsWith('~') && !isExactTilde))
   if (rejectInvalidExplicit) {
+    rootIgnoredReason =
+      `配置里的记忆根目录不是受支持的绝对路径（${explicit}）：已忽略它并改用自动选址，` +
+      `相对路径或 ~foo 这类写法会被 resolve() 解析进当前工作区，违反「记忆不能在工作区」的安全边界。`
     log?.(
       `[dsh-memory] 配置里的记忆根目录不是受支持的绝对路径（${explicit}），已忽略它并改用自动选址 —— ` +
         `相对路径或 ~foo 这类写法会被 resolve() 解析进当前工作区，违反「记忆不能在工作区」的安全边界。` +
         `请改成绝对路径、'~'、'~/...'、'~\\...' 或 'auto'。`,
     )
   } else if (rejectOnPosix) {
+    rootIgnoredReason =
+      `配置里的记忆根目录不是当前系统可用的绝对路径（${explicit}），当前系统不是 Windows：` +
+      `已忽略它并改用自动选址，否则会把这个路径当相对路径解析进当前工作区。`
     log?.(
       `[dsh-memory] 配置里的记忆根目录不是当前系统可用的绝对路径（${explicit}），` +
         `当前系统不是 Windows。已忽略它并改用自动选址 —— ` +
@@ -1082,7 +1133,7 @@ function resolveRoot(rawRoot, log) {
       )
     }
     writePointer(resolved)
-    return { root: resolved, reason: 'configured' }
+    return { root: resolved, reason: 'configured', rootIgnoredReason }
   }
 
   // 2. 指针：上次实际使用的目录
@@ -1090,7 +1141,7 @@ function resolveRoot(rawRoot, log) {
   if (pointer !== undefined) {
     const candidate = resolve(pointer.root)
     if (syncPathExists(join(candidate, 'state.json')) || syncPathExists(join(candidate, 'memory.db'))) {
-      return { root: candidate, reason: 'pointer', savedAt: pointer.savedAt }
+      return { root: candidate, reason: 'pointer', savedAt: pointer.savedAt, rootIgnoredReason }
     }
     // 指针指向的路径已不可用（盘离线/目录被删），继续往下探测，不报错。
     log?.(`[dsh-memory] 记录的记忆目录已不可用（${pointer.root}），改从磁盘探测`)
@@ -1102,7 +1153,7 @@ function resolveRoot(rawRoot, log) {
     const candidate = join(drive.root, MEMORY_DIR_NAME)
     if (syncPathExists(join(candidate, 'state.json')) || syncPathExists(join(candidate, 'memory.db'))) {
       writePointer(candidate)
-      return { root: candidate, reason: `discovered-on-${drive.letter}` }
+      return { root: candidate, reason: `discovered-on-${drive.letter}`, rootIgnoredReason }
     }
   }
   // 系统盘上的两个历史位置都要认，否则老用户的记忆会凭空消失。
@@ -1113,15 +1164,15 @@ function resolveRoot(rawRoot, log) {
   for (const candidate of systemCandidates) {
     if (syncPathExists(join(candidate, 'state.json')) || syncPathExists(join(candidate, 'memory.db'))) {
       writePointer(candidate)
-      return { root: candidate, reason: 'discovered-on-system' }
+      return { root: candidate, reason: 'discovered-on-system', rootIgnoredReason }
     }
   }
 
   // 4. 首次安装
   const chosen =
     drives.length > 0
-      ? { root: join(drives[0].root, MEMORY_DIR_NAME), reason: `first-install-on-${drives[0].letter}` }
-      : { root: systemFallbackRoot(), reason: 'first-install-system-fallback' }
+      ? { root: join(drives[0].root, MEMORY_DIR_NAME), reason: `first-install-on-${drives[0].letter}`, rootIgnoredReason }
+      : { root: systemFallbackRoot(), reason: 'first-install-system-fallback', rootIgnoredReason }
   writePointer(chosen.root)
   if (drives.length === 0) {
     log?.(
@@ -1273,6 +1324,26 @@ function isSafeSlug(slug) {
   return typeof slug === 'string' && slug !== '' && !/[\\/:*?"<>|]/.test(slug) && slug !== '.' && slug !== '..'
 }
 
+/**
+ * C25（2026-12-28）：UNC / 网络共享路径判据与共享拒绝。
+ *
+ * Windows 下与 `/root/move` 的 UNC 守卫同口径：只拒 `\\` / `//` 开头的 UNC；
+ * 单个 `\server\share` 是当前盘根路径，不拒。
+ * R16：UNC 是 Windows 网络共享语义；POSIX 下 `//server/share` 是合法的
+ * 本地绝对路径形态，不能按 UNC 拒绝项目/根目录迁移。平台可由第二参数注入以便测试。
+ * 必须在任何文件系统 / state 变更前调用，防止把项目目录搬到网络共享。
+ */
+function isUncPath(value, platform = process.platform) {
+  if (platform === 'win32') {
+    return typeof value === 'string' && (value.startsWith('\\\\') || value.startsWith('//'))
+  }
+  return false
+}
+
+function assertNotUncPath(value, platform = process.platform) {
+  if (isUncPath(value, platform)) throw new Error('不支持 UNC / 网络共享路径（\\\\ 或 // 开头）')
+}
+
 function isInside(root, target) {
   const rel = relativePath(root, target)
   // ⚠️ 判越界不能只看 rel 是否以两个点开头：`..backup`、`..config` 这类
@@ -1335,7 +1406,7 @@ function assertNoPathLinks(input) {
       if (!error || (error.code !== 'ENOENT' && error.code !== 'ENOTDIR')) return
     }
     if (isLink) {
-      throw new Error(`目标路径包含 junction / 符号链接，拒绝迁移：${cur}`)
+      throw new Error(`目标路径包含 junction / 符号链接，拒绝迁移：链接祖先路径 ${cur}。请改用不含 junction / 符号链接的真实路径`)
     }
     const parent = dirname(cur)
     if (parent === cur) return
@@ -1385,7 +1456,9 @@ function countHeartbeat(text, heartbeat) {
   for (const line of text.split('\n')) {
     const t = line.trim()
     if (t === '' || t.startsWith('|') || t.startsWith('>')) continue
-    if (t.includes(heartbeat)) count += 1
+    // C31：JSDoc 写的是「出现次数」，不是「含收尾语的行数」。
+    // 同一行出现两次时按行 +1 会把 duplicated 漏报成 ok；用 split 数非重叠出现次数。
+    count += t.split(heartbeat).length - 1
   }
   return count
 }
@@ -1843,15 +1916,15 @@ export function validateScopeName(scope) {
 /**
  * C26：`/log` 的 `sessionId` 合法性校验（纯函数）。
  *
- * 真实 DSH 会话 id 形如 `session-1c419e4d-a1d2-4402-b411-6640da935f99`
- * （`session-` + UUID，长度固定 44；见 `docs/DECISIONS.md` 2026-11-14 附近
- * 的实测记录）。这里只做格式与长度闸门，**不**把它当真实会话的充分条件：
- * 请求体可伪造任何 uuid，是否真实由 `/log` 的会话生命周期 Map 判定。
+ * 真实 DSH 会话 id 为 `session-<uuid>` 或子代理裸 `<uuid>`（前缀可选，2026-12-28 实测；
+ * 见 `docs/DECISIONS.md` 2026-11-14 附近记录），长度上限 44 不变，字符集/连字符位置严格；
+ * 这里只做格式闸门，格式合法 ≠ 真实会话：是否真实由 `/log` 的会话生命周期 Map 判定，
+ * 请求体可伪造任何 uuid，不能把格式合法当真实会话的充分条件。
  */
 const SESSION_ID_MAX_LEN = 44
 function isValidSessionId(sid) {
   if (typeof sid !== 'string' || sid === '' || sid.length > SESSION_ID_MAX_LEN) return false
-  return /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sid)
+  return /^(?:session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sid)
 }
 
 /**
@@ -1927,7 +2000,7 @@ const WORKSPACE_LOG_PS1 = `\uFEFFparam(
 )
 # 由 dsh-fatfishdream-memory 插件生成。删掉没关系，下次在该工作区对话时会重建。⚠️ 本文件必须是 UTF-8 **带 BOM**：Windows PowerShell 5.1 对无 BOM 的 .ps1 按 ANSI 解码，中文注释会被解成乱码、直接 ParserError（2026-12-13 实测），别用「无 BOM 另存」修它。
 if (-not $env:DSH_WEB_URL) { Write-Error 'DSH_WEB_URL 未设置：不在 DSH 会话里？'; exit 1 }
-$body = @{ text = $Text; cwd = (Get-Location).Path; sessionId = $env:DSH_SESSION_ID }
+$body = @{ text = $Text; cwd = (Split-Path -Parent $PSScriptRoot); sessionId = $env:DSH_SESSION_ID }
 if ($Topic) { $body.topic = $Topic }
 try {
     $r = Invoke-RestMethod -Method Post "$env:DSH_WEB_URL/api/dsh-memory/log" -ContentType 'application/json; charset=utf-8' -Body ([System.Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json)))  # ★ 2026-12-13：必须发 UTF-8 **字节**。Windows PowerShell 5.1 传字符串 body 会按 ANSI 编码（本机 $OutputEncoding=us-ascii），中文全变 ?，中文 topic 还会因白名单匹配不上被 400 拒收；传 byte[] 就绕开这条隐式转换，5.1 / 7.x 行为一致。
@@ -3205,6 +3278,26 @@ const POSITIVE_SURFACE = [
 // A13：谢谢/感谢/辛苦/贴心/周到 不再作为反讽的「正面字面词」证据。
 // 否则「报错修好了，谢谢」会因 负面语境「报错」+ 正面「谢谢」被误判反讽。
 
+// R05（2026-12-29 复查收窄）：礼貌语拆成两类。
+// 评价型（真贴心/真周到）：放在负面语境里几乎总是反讽，进 POLITE_SARCASM_WORDS 触发信号 3。
+// 道谢/体恤型（谢谢啊/谢了啊/辛苦了呢/真是辛苦）：「周六辛苦了呢，早点休息」
+// 这类真诚体恤会因负面语境词（周六/凌晨）被翻成反讽，不再进触发列表；
+// 要判反讽必须另有 IRONY_MARKERS 的明确标记（如「可真谢谢啊，又崩了」）。
+// POLITE_SINCERE_WORDS 只作说明与断言用（selfcheck-audit-a13），looksIronic 不引用它。
+const POLITE_SARCASM_WORDS = [
+  '真贴心', '真周到',
+]
+
+const POLITE_SINCERE_WORDS = [
+  '谢谢啊', '谢了啊', '辛苦了呢', '真是辛苦',
+]
+
+/** R05：问题已解决的标记，出现时豁免礼貌语反讽判定（保住真诚道谢）。
+ * 豁免带否定感知：marker 前紧邻否定词的该次出现不算已解决，见 looksIronic。 */
+const RESOLUTION_MARKERS = [
+  '修好了', '搞定', '解决了', '成功', '完成', '好了', '没问题', '已经好',
+]
+
 /**
  * 反讽检测（规则版，只覆盖字面特征明显的 case）。
  *
@@ -3216,9 +3309,11 @@ const POSITIVE_SURFACE = [
  * 存的是组合形式（「很开心」「你真棒」），命中不了。若要求先有 positiveHits
  * 才判反讽，就会出现「明明有反讽标记却检测不到」的盲区。
  *
- * 规则能识别两种可观察信号，任一成立即判反讽：
+ * 规则能识别三种可观察信号，任一成立即判反讽：
  *   1. 句中出现反讽标记词（可真 / 倒是 / 呵呵 / 好得很）
  *   2. 句中出现负面语境词（周六 / 加班 / 又崩了）且同时有正面字面词
+ *   3. 句中出现评价型礼貌语（真贴心 / 真周到）且同时有负面语境词、
+ *      无否定感知的解决标记（R05，2026-12-29 收窄）
  *
  * 更深的反讽（客套、压抑、委婉否定）需要语义理解，规则做不到 ——
  * 那部分交给对话中的模型判断，不在这里硬猜。
@@ -3235,7 +3330,31 @@ function looksIronic(text) {
   // 不复用情绪词典，避免受「组合词 vs 裸词」的影响。
   const hasNegativeContext = NEGATIVE_CONTEXT.some((word) => text.includes(word))
   if (!hasNegativeContext) return false
-  return POSITIVE_SURFACE.some((word) => text.includes(word))
+  if (POSITIVE_SURFACE.some((word) => text.includes(word))) return true
+
+  // 信号 3（R05）：评价型礼貌语（真贴心/真周到）+ 负面语境 + 无解决标记 → 反讽。
+  // 2026-12-29 收窄：道谢/体恤型礼貌语（谢谢啊/辛苦了呢…）不再进触发列表，
+  // 真诚体恤不再因「周六/凌晨」这类负面语境词被翻成反讽（见 POLITE_SINCERE_WORDS 注释）。
+  // 解决标记判据带否定感知：「需求还没完成」虽含「完成」但不豁免 ——
+  // 同一 marker 可出现多次，只要有一次未被否定就算已解决。
+  const hasResolved = (() => {
+    // 否定词按长词优先排列（避免「没」抢在「没有/还没」之前命中）；
+    // 只检查 marker 起始位置之前的 4 个字符 —— 「没问题」自带的「没」不算否定。
+    const RESOLUTION_NEGATION_RE = /(?:还没|没有|尚未|并未|并不|不算|谈不上|没|未|不|别)$/
+    for (const marker of RESOLUTION_MARKERS) {
+      let at = text.indexOf(marker)
+      while (at >= 0) {
+        const before = text.slice(Math.max(0, at - 4), at)
+        if (!RESOLUTION_NEGATION_RE.test(before)) return true
+        at = text.indexOf(marker, at + marker.length)
+      }
+    }
+    return false
+  })()
+  if (POLITE_SARCASM_WORDS.some((word) => text.includes(word)) &&
+      hasNegativeContext &&
+      !hasResolved) return true
+  return false
 }
 
 /**
@@ -3253,12 +3372,29 @@ function looksIronic(text) {
  * 不再用 `[^\n]{1,40}` 贪婪正则跨引号配对。旧实现里长引文（>40 字）自己
  * 配不上对时，它的收尾引号会被当成下一对的开头，把夹在中间的真实情绪词
  * （如长引文之后的「好开心」）连同短引号一起当「被讨论的词」删掉。
+ * R18-C30 补：同形引号遇到**前导未闭合引号**时纯奇偶配对会整体错位，
+ * 比较从第 1 / 第 2 个引号开始的可剥离配对数，只有后者严格更多才放弃
+ * 前导引号，从第一个「能配对」的引号开始。
+ * 2026-12-29 复查修正：该启发式只在引号总数为奇数（确实可能存在前导
+ * 未闭合 + 后续完整配对）时启用；偶数引号时 score(1) 更高可能只是把
+ * 两段正常长引文之间的短词误配成引号内容（如 `"长"好开心"长"`），
+ * 必须保持从第 1 个引号开始的正常配对。
  * 配对后的改写规则与旧语义一致：只改写单行、1..40 字（按码点）的内容；
  * 长引文、含换行、空引号原样保留；未闭合的引号也原样保留。
  */
 function stripNoise(text) {
   const fence = String.fromCharCode(96, 96, 96)
   const tick = String.fromCharCode(96)
+  // 剥离判据（紧跟元指称标记，或很短且像术语）；配对对齐与改写共用同一口径。
+  const isStrippable = (inner, after) => {
+    const spanLength = [...inner].length
+    if (spanLength < 1 || spanLength > 40 || inner.includes('\n')) return false
+    const trimmed = inner.trim()
+    return (
+      MENTION_MARKERS.some((marker) => after.includes(marker)) ||
+      (trimmed.length <= 6 && !/[\s，。！？、；：,.!?;:]/u.test(trimmed))
+    )
+  }
   let out = text
     .split(fence).filter((_, index) => index % 2 === 0).join(' ')
     .split(tick).filter((_, index) => index % 2 === 0).join(' ')
@@ -3273,18 +3409,32 @@ function stripNoise(text) {
     ['\u2018', '\u2019'],
   ]
   for (const [open, close] of quotePairs) {
-    // 先线性扫描出这一组配对。同形引号（"）按出现顺序两两成对；
+    // 先线性扫描出这一组配对。同形引号（"）默认按出现顺序两两成对；
+    // 若句首有未闭合引号导致奇偶错位，改从第一个「能配对」的引号开始；
     // 异形引号用栈处理嵌套，只保留最外层配对，内层引号随外层内容原样保留。
     const pairs = []
     if (open === close) {
-      let openAt = -1
+      const positions = []
       for (let i = 0; i < out.length; i += 1) {
-        if (out[i] !== open) continue
-        if (openAt === -1) openAt = i
-        else {
-          pairs.push([openAt, i])
-          openAt = -1
+        if (out[i] === open) positions.push(i)
+      }
+      const score = (start) => {
+        let n = 0
+        for (let i = start; i + 1 < positions.length; i += 2) {
+          const inner = out.slice(positions[i] + open.length, positions[i + 1])
+          const after = out.slice(positions[i + 1] + close.length, positions[i + 1] + close.length + 8)
+          if (isStrippable(inner, after)) n += 1
         }
+        return n
+      }
+      // 平局维持原有从左到右口径（尾部未闭合引号仍留在末尾）；
+      // 只有「从第 2 个开始」严格更多，才判定首引号是前导未闭合引号。
+      // R18-C30 复查：偶数引号时不存在「前导未闭合 + 后面完整配对」的
+      // 唯一奇偶错位（score(1) 更高可能只是两段长引文夹短词），不偏移。
+      const startAt =
+        positions.length >= 3 && positions.length % 2 === 1 && score(1) > score(0) ? 1 : 0
+      for (let i = startAt; i + 1 < positions.length; i += 2) {
+        pairs.push([positions[i], positions[i + 1]])
       }
     } else {
       const stack = []
@@ -3308,10 +3458,7 @@ function stripNoise(text) {
       if (spanLength >= 1 && spanLength <= 40 && !inner.includes('\n')) {
         const after = out.slice(closeAt + close.length, closeAt + close.length + 8)
         const trimmed = inner.trim()
-        // 紧跟元指称标记 → 是在讨论这个词
-        if (MENTION_MARKERS.some((marker) => after.includes(marker))) rebuilt += ' '
-        // 很短且像术语（无空格无标点）→ 也按被讨论处理
-        else if (trimmed.length <= 6 && !/[\s，。！？、；：,.!?;:]/u.test(trimmed)) rebuilt += ' '
+        if (isStrippable(inner, after)) rebuilt += ' '
         // 否则保留内容参与判定
         else rebuilt += ` ${trimmed} `
       } else {
@@ -3587,6 +3734,11 @@ export function createStore(config) {
   // 它不是运行时可变状态：迁移根目录（migrateRoot）不改变「当初怎么选中的」，
   // 所以这里用普通变量而非跟随 setRoot 更新。
   let rootReason = config.rootReason ?? null
+  // R11：启动期快照的指针根，同样只供 /state 与诊断使用；
+  // 不随 resolveRoot 回写指针或迁移改变，语义与 rootReason 一致。
+  let pointerRoot = config.pointerRoot ?? null
+  // R16：非法显式 root 被忽略的原因（只读快照，供 /state 暴露）。
+  const rootIgnoredReason = config.rootIgnoredReason ?? null
 
   /**
    * 上一次 `ensureLayout` 的权限收窄结果（2026-12-04）。
@@ -3600,6 +3752,15 @@ export function createStore(config) {
    * 只作诊断，**任何地方都不能据此失败**。
    */
   let lastPermsReport = []
+
+  /**
+   * 上一次 `ensureLayout` 中 `securePathPerms` 的「重试/回读成功」事件。
+   *
+   * 与 `lastPermsReport` 同一个模式：`createStore` 里不能直接 `diag()`，
+   * 把日志回调收到的 `dir-perms-applied`（带 `recovered`）收集起来，
+   * 由 `apply` 侧写 `dir-perms-recovered`。只记成功恢复，不刷正常成功。
+   */
+  let lastPermsRecovered = []
 
   /**
    * 上一次 `ensureLayout` 是否**用模板重建了缺失的 `policy.md`**（2026-12-14，待办 J2）。
@@ -4033,10 +4194,16 @@ export function createStore(config) {
     //    这条规矩有回归脚本守着：`selfcheck-pointer-corrupt.mjs` 会扫
     //    createStore 函数体里的裸 `diag(`。
     const permsReport = []
+    const permsRecovered = []
+    const permsLog = (target) => (stage, detail) => {
+      if (stage === 'dir-perms-applied' && detail?.recovered) {
+        permsRecovered.push({ target, stage, detail: { ...detail } })
+      }
+    }
     try {
-      const perms = await securePathPerms(root)
+      const perms = await securePathPerms(root, { log: permsLog('root') })
       if (perms.status !== 'applied' && perms.status !== 'already') {
-        permsReport.push({ target: 'root', status: perms.status, reason: perms.reason ?? null })
+        permsReport.push({ target: 'root', status: perms.status, reason: perms.reason ?? null, detail: perms.detail ?? null })
       }
       // ★ 数据库文件单独收一次。
       //   为什么目录收了还要收文件：目录收窄挡的是「新建文件时的继承」，
@@ -4055,17 +4222,17 @@ export function createStore(config) {
         })
       for (const f of dbFiles) {
         try {
-          const r = await securePathPerms(f)
+          const r = await securePathPerms(f, { log: permsLog(f) })
           if (r.status !== 'applied' && r.status !== 'already') {
-            permsReport.push({ target: f, status: r.status, reason: r.reason ?? null })
+            permsReport.push({ target: f, status: r.status, reason: r.reason ?? null, detail: r.detail ?? null })
           }
         } catch (error) {
-          permsReport.push({ target: f, status: 'degraded', reason: String(error?.message ?? error) })
+          permsReport.push({ target: f, status: 'degraded', reason: String(error?.message ?? error), detail: null })
         }
       }
     } catch (error) {
       // 兜底：securePathPerms 自己已经全吞了，这里是最后一道
-      permsReport.push({ target: 'root', status: 'crashed', reason: String(error?.message ?? error) })
+      permsReport.push({ target: 'root', status: 'crashed', reason: String(error?.message ?? error), detail: null })
     }
 
     // 唯一需要预建的文件：policy.md（行为规则，不进数据库）
@@ -4127,6 +4294,7 @@ export function createStore(config) {
     // 那会让「无需动作」变成「有返回但没字段」，静默改变契约。
     // 权限结果放模块级 `lastPermsReport`，由 apply 读走 —— 不混进这个返回值。
     lastPermsReport = permsReport
+    lastPermsRecovered = permsRecovered
     return policySync
   }
 
@@ -4558,15 +4726,28 @@ export function createStore(config) {
   /**
    * C27（硬约束 14 / D04 A）：找出包含 target 的**已登记工作区**。
    *
-   * 登记口径 = `state.projects[*].cwd`（registerProject 写入的 `resolve(cwd)`）。
+   * 登记口径 = `state.projects[*].cwd`（registerProject 写入的 `resolve(cwd)`）
+   * 与项目自定义 `state.projects[*].dir`（moveProject 只写绝对路径；相对值只可能
+   * 来自手改 / 旧 state，按 `resolve(dir)` 即**进程 cwd** 解释 —— 与 migrateRoot
+   * 对 entry.dir 的实际搬移口径一致（resolveRealPath(dir) / copyTree 都按 cwd），
+   * 见下方行内注释）。
+   * R16：只保护 cwd 会让单独搬过家的项目目录（自定义 dir）成为边界缺口，
+   * 根目录可被迁移进这些项目工作区，拆掉硬约束 14 的沙箱防线。
+   * R16-C27 复查（2026-12-29）：项目**默认数据目录** `<root>/<key>`
+   * （defaultProjectDir 写入的 dir）不算工作区 —— 它本来就在当前记忆根内部，
+   * 目标落进它时应由 migrateRoot 的根内守卫报「新位置不能是当前记忆目录的
+   * 子目录」，而不是这里报工作区错误。只跳过「词法与 realpath 都等于该 key
+   * 默认位置」的 dir：根内非默认位置的自定义 dir 与 junction 别名仍是候选
+   * （落进根内自定义 dir 由根内检查拒绝，junction 指向的工作区仍受保护）。
    * 命中条件含**相等**（目标就是工作区）与**嵌套**（工作区子目录）。
    * 除词法比较外再做一遍 realpath 比较：外部 junction / 符号链接指进工作区时，
    * 词法上看不出越界，必须拿解析后的路径判断（与 B11 的路径守卫同口径）。
    * resolveRealPath 在 realpath 失败（断链 / 权限 / 盘离线）时退回 resolve 的词法
-   * 结果，不会把合法目标误拒；state 里坏掉的 cwd（非字符串 / 空 / 相对路径）直接
-   * 跳过，避免一份脏 state 让所有迁移都失败。
+   * 结果，不会把合法目标误拒；state 里坏掉的 cwd / dir（非字符串 / 空 / 非法相对值）
+   * 直接跳过，避免一份脏 state 让所有迁移都失败。
+   * ⚠️ 未登记的工作区与无法解析的损坏登记条目仍会「空过」——该风险需在清单/文档写明。
    *
-   * @returns {{key: string, cwd: string} | null}
+   * @returns {{key: string, cwd: string, dir: string} | null}
    */
   function findRegisteredWorkspaceContaining(target, state) {
     const projects =
@@ -4576,9 +4757,38 @@ export function createStore(config) {
     const targetReal = resolveRealPath(target)
     for (const [key, entry] of Object.entries(projects)) {
       const cwd = typeof entry?.cwd === 'string' ? entry.cwd.trim() : ''
-      if (cwd === '' || !isAbsolute(cwd)) continue
-      if (isInside(cwd, target) || isInside(resolveRealPath(cwd), targetReal)) {
-        return { key, cwd }
+      const rawDir = typeof entry?.dir === 'string' ? entry.dir.trim() : ''
+      const candidates = []
+      if (cwd !== '' && isAbsolute(cwd)) candidates.push(cwd)
+      if (rawDir !== '') {
+        try {
+          // C27 相对 dir 口径（2026-12-29 复查修复，复查记录 §3.1）：moveProject
+          // 只写绝对路径，state 里的相对 dir 只可能来自手改 / 旧 state。
+          // migrateRoot 对 entry.dir 的**事实解析是进程 cwd**（resolveRealPath(dir)
+          // → resolve(dir) 按 cwd、copyTree 直接 readdir 该相对路径），所以守卫
+          // 必须保护「迁移实际会搬的那条路径」—— 这里同样按 cwd 解析（resolve
+          // 对绝对值就是归一化），而不是按 root 拼。两种解释差一个目录时，按
+          // root 解释会漏保护真正被搬走的目录，又误拒恰好落在错误解释里的
+          // 合法目标（C27 与 migrateRoot 必须对同一 state 判定一致，回归见
+          // selfcheck-audit-c27-root-move-workspace.mjs 场景 H / M9）。
+          const dir = resolve(rawDir)
+          // R16-C27 复查（2026-12-29）：项目**默认数据目录** `<root>/<key>`
+          // 不是「工作区」——它本来就在当前记忆根内部，目标落进它时应由
+          // migrateRoot 的根内守卫报「新位置不能是当前记忆目录的子目录」，
+          // 而不是 C27 报工作区错误。只跳过「词法与 realpath 都等于该 key
+          // 默认位置」的 dir：根内非默认位置的自定义 dir 与 junction 别名
+          // 仍按工作区候选保护，不放宽 C27 边界。
+          const defaultDir = resolve(root, key)
+          const isDefaultDataDir = dir === defaultDir && resolveRealPath(dir) === defaultDir
+          if (!isDefaultDataDir && !candidates.includes(dir)) candidates.push(dir)
+        } catch {
+          // state 里的 dir 损坏时跳过这一条，避免把合法目标误拒
+        }
+      }
+      for (const candidate of candidates) {
+        if (isInside(candidate, target) || isInside(resolveRealPath(candidate), targetReal)) {
+          return { key, cwd, dir: candidate }
+        }
       }
     }
     return null
@@ -4593,7 +4803,7 @@ export function createStore(config) {
     const hit = findRegisteredWorkspaceContaining(target, await readState())
     if (hit === null) return
     const error = new Error(
-      `目标落在已登记工作区内部（${hit.key}：${hit.cwd}），拒绝迁移：` +
+      `目标落在已登记工作区内部（${hit.key}：${hit.dir ?? hit.cwd}），拒绝迁移：` +
         `记忆根目录必须留在工作区之外（硬约束 14）。请换一个不在任何工作区内的路径。`,
     )
     error.code = 'TARGET_IN_REGISTERED_WORKSPACE'
@@ -4748,6 +4958,12 @@ export function createStore(config) {
     // 只记录**没达到预期**的那一项（同一个根下多个文件失败时留最后一条，
     // 因为日志只要让人知道「这地方有问题」就够，不必逐文件罗列）。
     let migratedPermsNote = null
+    const migratedPermsRecovered = []
+    const migratedPermsLog = (target) => (stage, detail) => {
+      if (stage === 'dir-perms-applied' && detail?.recovered) {
+        migratedPermsRecovered.push({ target, stage, detail: { ...detail } })
+      }
+    }
     // ⚠️ 2026-11-28 删（待办 W）：这里原本有个 `let dbCopied = false`，
     // 全文只在 L3310 附近被赋过一次 true，**从未被读取**，也没进返回值。
     // 死变量留着最坏的不是浪费一行：它让人以为「调用方能知道库有没有搬过去」，
@@ -4944,24 +5160,24 @@ export function createStore(config) {
     //    权限是加固，不是迁移的前提；为了收权限把一次成功的迁移回滚掉，
     //    那是拿数据可用性换一个次要属性。
     try {
-      const perms = await securePathPerms(nextRoot)
+      const perms = await securePathPerms(nextRoot, { log: migratedPermsLog('root') })
       if (perms.status !== 'applied' && perms.status !== 'already') {
-        migratedPermsNote = { target: 'root', status: perms.status, reason: perms.reason ?? null }
+        migratedPermsNote = { target: 'root', status: perms.status, reason: perms.reason ?? null, detail: perms.detail ?? null }
       }
       for (const f of ['memory.db', 'memory.db-wal', 'memory.db-shm']) {
         const p = join(nextRoot, f)
         try {
           if (!statSync(p).isFile()) continue
-          const r = await securePathPerms(p)
+          const r = await securePathPerms(p, { log: migratedPermsLog(p) })
           if (r.status !== 'applied' && r.status !== 'already') {
-            migratedPermsNote = { target: f, status: r.status, reason: r.reason ?? null }
+            migratedPermsNote = { target: f, status: r.status, reason: r.reason ?? null, detail: r.detail ?? null }
           }
         } catch {
           // 文件不存在 / 读不了都跳过 —— 迁移后可能还没有库
         }
       }
     } catch (error) {
-      migratedPermsNote = { target: 'root', status: 'crashed', reason: String(error?.message ?? error) }
+      migratedPermsNote = { target: 'root', status: 'crashed', reason: String(error?.message ?? error), detail: null }
     }
 
     // 迁移已经成功（指针已落盘）：只删哨兵这一个文件 —— 单文件 unlink，
@@ -4990,6 +5206,8 @@ export function createStore(config) {
       // 新根目录的权限收窄结果（2026-12-04）。null = 一切正常。
       // 调用方应把它记进日志 —— createStore 里没有 logger（见 apply 侧）。
       permsNote: migratedPermsNote,
+      // R09 复查：重试/回读成功事件，调用方记 root-migrate-perms-recovered。
+      permsRecovered: migratedPermsRecovered,
       warning: isSystemDriveTarget(nextRoot)
         ? `已迁到系统盘（${nextRoot}）。建议改用非系统盘：${PREFERRED_DRIVE}:\\${MEMORY_DIR_NAME}`
         : undefined,
@@ -5012,9 +5230,15 @@ export function createStore(config) {
       // 校验形同虚设，"随便什么" 也会被当成合法目标并真的执行搬迁。
       // 必须先校验**用户传进来的原始值**，再 resolve。
       const rawDir = String(nextDirRaw ?? '').trim()
+      // C25：共享 UNC 拒绝（纵深防御，防止其它调用方绕过 /project/move 路由）。
+      // 必须在 isAbsolute / resolve / readState / 任何文件操作之前。
+      assertNotUncPath(rawDir)
       if (rawDir === '' || !isAbsolute(rawDir)) throw new Error('需要绝对路径')
       const nextDir = resolve(rawDir)
       const state = await readState()
+      // C25：key 必须与 state.projects 精确匹配；不存在的键直接报错，
+      // 避免 projectDir 退回 <root>/<key> 复制出幽灵条目。
+      if (!Object.hasOwn(state?.projects ?? {}, key)) throw new Error(`项目未登记：${key}`)
       const current = projectDir(key, state)
       if (resolve(current) === nextDir) return { key, dir: nextDir, moved: 0 }
       // B11-GUARD-START
@@ -5064,11 +5288,6 @@ export function createStore(config) {
     get root() {
       return root
     },
-    // B05（2026-12-28）：根目录回滚出口。
-    // `/root/move` 在 migrateRoot / rebindDbStore 成功后写配置失败时，需要把
-    // store 的内存 root / paths 切回旧根（源根一直完好）；不导出就只能重建
-    // store，那会丢掉已有闭包状态。只有该路由的回滚路径调用。
-    setRoot,
     // resolveRoot 实际走的选址级别（configured / pointer / discovered-on-X /
     // first-install-X）。/state 会把它暴露给自检脚本与设置页。
     //
@@ -5079,6 +5298,12 @@ export function createStore(config) {
     // 等于那个盲区从来没被覆盖过。
     get rootReason() {
       return rootReason
+    },
+    get pointerRoot() {
+      return pointerRoot
+    },
+    get rootIgnoredReason() {
+      return rootIgnoredReason
     },
     get paths() {
       return paths
@@ -5115,6 +5340,8 @@ export function createStore(config) {
     // 权限收窄的诊断出口（2026-12-04）：只读快照，供 apply 记日志与回归脚本核对。
     // 空数组 = 全部到位。
     permsReport: () => lastPermsReport.slice(),
+    // R09 复查：重试/回读成功的权限收窄事件（只含 recovered），由 apply 记日志。
+    permsRecovered: () => lastPermsRecovered.slice(),
     // ★ 2026-12-14（J2）：`policy.md` 缺失后被模板重建的诊断出口。
     //
     //   `ensurePolicyFile()` 是**唯一**会置位它的地方；`apply` 在两处读走并记日志
@@ -5160,7 +5387,8 @@ export function createStore(config) {
       note: (kind, payload) => noteMigrateWindowWrite(kind, payload),
       /** 窗口内的三类写，走**和真实路径一样**的 store 方法 */
       writeLog: (db, scope, text, opts = {}) => {
-        const r = db.appendLog(scope, text, opts)
+        // ★ R03：测试钩子的历史写入可带 __global__，显式走 legacy 通道
+        const r = db.appendLog(scope, text, { ...opts, allowLegacyScope: LEGACY_LOG_SCOPE })
         noteMigrateWindowWrite('log', { scope, text, opts }, r?.id)
       },
       writeArchive: (db, p) => {
@@ -5402,9 +5630,10 @@ export function apply(ctx, rawConfig = {}) {
   let injectedPrompt = false
   let registeredCommand = false
   const registeredRoutes = []
-  // B01：预期路由清单在 webServer 注入时按实际 routes 表动态生成（随运行环境/功能变化），
-  // 不写死路径；健康自检用它和 registeredRoutes 精确比对。
-  let expectedRoutes = []
+  // B01（R18）：预期路由清单是模块级独立常量 EXPECTED_ROUTE_PATHS，
+  // 不再从 routes 表派生；健康自检用它和 registeredRoutes 精确比对，
+  // 路由表漏一条/多一条都会被抓到。
+  let expectedRoutes = [...EXPECTED_ROUTE_PATHS]
   let routeTableReady = false
   /** 注册失败的原因，供自检报告 */
   const registrationErrors = []
@@ -5467,9 +5696,22 @@ export function apply(ctx, rawConfig = {}) {
   // 装配晚了等于整段启动路径的指针故障都不留痕 —— 那正是我们要修的那个洞。
   setPointerLog((stage, detail) => diag(stage, detail))
 
+  // R11：启动期「指针根 ≠ 配置根」可观测性（只加诊断，不改选址优先级）。
+  // ⚠️ 必须在 resolveRoot 之前读指针：显式配置分支会 writePointer(resolved)
+  // 回写指针，等 resolveRoot 返回再读就永远只能看到最终 root，A03 崩溃窗口
+  // 现场（指针已切新根、配置还指旧根）会被彻底抹掉。
+  const startupPointer = readPointer()
+  const startupPointerRoot = startupPointer ? resolve(startupPointer.root) : null
+  const rawConfigRoot = String(config.root ?? '').trim()
+  const configRoot =
+    rawConfigRoot !== '' && rawConfigRoot.toLowerCase() !== 'auto' ? rawConfigRoot : null
+  // 启动期快照供 /state 暴露（只读，不随指针回写或迁移改变，语义同 rootReason）。
+  config.pointerRoot = startupPointerRoot
+
   const resolvedRoot = resolveRoot(config.root, (m) => logger.warn?.(m))
   config.root = resolvedRoot.root
   config.rootReason = resolvedRoot.reason
+  config.rootIgnoredReason = resolvedRoot.rootIgnoredReason ?? null
   // ⚠️ 2026-11-28：`serialize` 的重入留痕回调。
   // 为什么经 config 注入：`createStore` 是**模块级导出**（测试直接 import），
   // 拿不到 apply 闭包里的 `diag`。dbStore 当年也是这么解决的
@@ -5534,16 +5776,32 @@ export function apply(ctx, rawConfig = {}) {
       )
       // 立即打开一次，验证 schema 可读、版本兼容
       dbStore.open()
-      dbStoreError = undefined
-      diag('db-ready', { path: dbPath })
-      return true
     } catch (error) {
+      // R10 复查：判失败前先关掉已打开的句柄，避免 Windows 上占住
+      // memory.db / -wal / -shm；close 自身失败也不能盖住原始错误。
+      try {
+        dbStore?.close?.()
+      } catch {
+        // 尽力关闭，失败忽略
+      }
       dbStoreError = String(error?.message ?? error)
       dbStore = undefined
       logger.warn?.(`[dsh-memory] 记忆库不可用（文件式记忆已移除，不会回退）：${dbStoreError}`)
       diag('db-FAILED', { path: dbPath, message: dbStoreError })
       return false
     }
+    try {
+      const normalized = dbStore.normalizeGlobalRuleKinds?.() ?? 0
+      if (normalized > 0) diag('global-rule-kind-normalized', { count: normalized })
+    } catch (error) {
+      // R10 复查：一次性历史数据归一失败只记诊断/告警，不否定已打开的库。
+      const message = String(error?.message ?? error)
+      diag('global-rule-kind-normalize-FAILED', { message })
+      logger.warn?.(`[dsh-memory] 全局规则 kind 归一失败（库仍可用）：${message}`)
+    }
+    dbStoreError = undefined
+    diag('db-ready', { path: dbPath })
+    return true
   }
 
   initDbStore()
@@ -5611,6 +5869,22 @@ export function apply(ctx, rawConfig = {}) {
 
   diag('root-resolved', { root: resolvedRoot.root, reason: resolvedRoot.reason, logDir })
 
+  // R11：显式配置压过指针时，如果两者不一致就留痕 + 告警，不再静默回退旧根。
+  // 不自动修复、不写指针、不改 resolveRoot 的选址顺序（是否调整优先级另行决策）。
+  if (startupPointerRoot !== null && !sameRootPath(startupPointerRoot, resolvedRoot.root)) {
+    diag('root-pointer-config-mismatch', {
+      configRoot,
+      pointerRoot: startupPointerRoot,
+      root: resolvedRoot.root,
+    })
+    logger.warn?.(
+      `[dsh-memory] 启动期发现记忆根指针与配置不一致：` +
+        `配置根=${configRoot ?? 'auto'}，指针根=${startupPointerRoot}，` +
+        `实际使用=${resolvedRoot.root}（按配置优先；指针已回写为实际使用根，本告警引用的是启动前快照）。` +
+        `若刚迁移过根目录且配置未写成功，请手动把配置里的 root 改成启动前指针根后重启。`,
+    )
+  }
+
   // A03（2026-12-28）：上次迁移若在切指针后、关窗前崩溃，把目标根里的 journal
   // 补进当前库。幂等键（旧库行 id）保证重复启动不会重复写入；没有 journal 时什么都不做。
   try {
@@ -5657,8 +5931,17 @@ export function apply(ctx, rawConfig = {}) {
         diag('dir-perms-degraded', { items: permIssues })
         logger.warn?.(
           `[dsh-memory] 记忆目录权限未能完全收窄（不影响使用）：` +
-            permIssues.map((x) => `${x.status}${x.reason ? '/' + x.reason : ''}`).join(', '),
+            permIssues.map((x) =>
+              `${x.status}${x.reason ? '/' + x.reason : ''}` +
+              `${x.detail?.rollback ? '/rollback=' + x.detail.rollback : ''}` +
+              `${x.detail?.restored !== undefined ? '/restored=' + x.detail.restored : ''}`,
+            ).join(', '),
         )
+      }
+      // R09 复查：重试/回读成功（APPLIED + detail）也要进生产日志，不刷正常成功。
+      const permRecovered = store.permsRecovered?.() ?? []
+      if (permRecovered.length > 0) {
+        diag('dir-perms-recovered', { items: permRecovered })
       }
       // ★ 2026-12-14（J2）：`policy.md` 缺失后被**模板**重建了 → 必须留痕。
       //
@@ -5960,7 +6243,14 @@ export function apply(ctx, rawConfig = {}) {
             `## ⚠️ 记忆注入失败\n` +
             `${message}\n` +
             `本轮没有注入任何记忆结论 —— 这不代表记忆丢了，是本次注入路径异常。\n` +
-            `请检查 DSH 日志里的 [inject-FAILED]。`
+            `请检查 DSH 日志里的 [inject-FAILED]。\n\n` +
+            // R18-A07：损坏态也要留下 usageLines 的写流水指引，
+            // 否则当轮模型完全不知道怎么把这一轮记进库（硬约束 15）。
+            `## 写流水（降级指引，来自 usageLines）\n` +
+            `回复前执行 \`& .\\.dsh-fatfishdream-memory\\log.ps1 "一句话结论"\`；` +
+            `cwd 必须是**已登记**项目的目录；` +
+            `脚本不存在时才退回 POST $env:DSH_WEB_URL/api/dsh-memory/log（cwd / sessionId 必带）；` +
+            `**绝不能** write / edit / pwsh 碰 memory.db。`
           )
         }
       },
@@ -6194,11 +6484,12 @@ export function apply(ctx, rawConfig = {}) {
           // 跑过之后才有。新工作区的**第一轮**可能还看不到它。
           // 所以长命令必须留着 —— 但明确标注为「没有脚本时才用」，
           // 避免模型在两条路之间犹豫（犹豫也是一种决策成本）。
-          `**写流水**（一个动作）：回复用户之前调用一次 → ` +
-            `pwsh 里执行 \`& .\\.dsh-fatfishdream-memory\\log.ps1 "一句话结论"\`。` +
-            `括号里那句是**唯一要想的事**（正文 ≤150 字，最多 5 行）；` +
-            `cwd / sessionId / topic / summary 全部由脚本和服务端补，不用你操心。` +
-            `**脚本不存在时**（新工作区首次对话可能还没生成）才退回长命令：` +
+            `**写流水**（一个动作）：回复用户之前调用一次 → ` +
+              `pwsh 里执行 \`& .\\.dsh-fatfishdream-memory\\log.ps1 "一句话结论"\`。` +
+              `括号里那句是**唯一要想的事**（正文 ≤150 字，最多 5 行）；` +
+              `cwd / sessionId / topic / summary 全部由脚本和服务端补，不用你操心。` +
+              `cwd 必须是**已登记**项目的目录（未登记会被拒绝）。` +
+              `**脚本不存在时**（新工作区首次对话可能还没生成）才退回长命令：` +
             `\`Invoke-RestMethod -Method Post "$env:DSH_WEB_URL/api/dsh-memory/log" -ContentType 'application/json; charset=utf-8' -Body ([System.Text.Encoding]::UTF8.GetBytes((@{text='本轮正文';cwd=(Get-Location).Path;sessionId=$env:DSH_SESSION_ID} | ConvertTo-Json)))\`` +
             `（**省掉 cwd 会写错项目，省掉 sessionId 会被误判成没写**，这两个必带）。` +
             `写什么：**对话本身就是有意义的事情**。`,
@@ -6502,7 +6793,9 @@ export function apply(ctx, rawConfig = {}) {
   //    行首严格 `^<!--mem-log`（无缩进、只认 mem-log），正文用 tempered 写法
   //    `(?:(?!^<!--mem-log)[\s\S])*?` —— 未闭合的第一条遇到下一条行首标记即停，
   //    不会跨行惰性吞掉第二条的参数与 `-->`。5 个捕获组与参数顺序不变。
-  const MEM_MARKER_RE = /^<!--(mem-log)(?:[ \t]+topic=([^\n]*?))?(?:[ \t]+summary=([^\n]*?))?(?:[ \t]+keywords=([^\n]*?))?[ \t]*(?:\n|-->)((?:(?!^<!--mem-log)[\s\S])*?)-->/gm
+  //    2026-12-29 R15 复查修复：开标签换行改 `(?:\r?\n|-->)` —— CRLF 下参数不再把 `\r`
+  //    吞进捕获组、无参数 CRLF 开标签也能解析；5 个捕获组与客户端完整擦除区间同步。
+  const MEM_MARKER_RE = /^<!--(mem-log)(?:[ \t]+topic=([^\n]*?))?(?:[ \t]+summary=([^\n]*?))?(?:[ \t]+keywords=([^\n]*?))?[ \t]*(?:\r?\n|-->)((?:(?!^<!--mem-log)[\s\S])*?)-->/gm
 
   /**
    * 清洗 topic：只保留合法分类名，其余一律丢掉。
@@ -7045,6 +7338,16 @@ export function apply(ctx, rawConfig = {}) {
           }
           // topic / summary / keywords 都来自标记参数；没写就是 NULL。
           // 传进去之后这条流水才会出现在注入的「记忆索引」里。
+          // ★ R03 / D-R03：projectKey 为空 / 非字符串 / __global__ 时**跳过 appendLog**，
+          //   不落全局也不造未登记假 scope；原文仍在 archive（scope:null 允许），
+          //   不调 recordTurnLogWrite，本轮交给 turn/end 补记（R04④ 延迟解析 scope）。
+          if (typeof projectKey !== 'string' || projectKey.trim() === '' || projectKey === '__global__') {
+            diag('mem-write-skipped', { kind, reason: 'scope-unavailable' })
+            markerDropped.push({ reason: 'scope-unavailable' })
+            continue
+          }
+          // 纵深防御：存储层同一把守卫（旧夹具的 dbStore mock 可不带此方法）
+          dbStore.requireLogScope?.(projectKey)
           const r = dbStore.appendLog(projectKey, finalText, { topic, summary, keywords })
           // A03：窗口内这条已落旧库，记账（sourceId 作幂等键）等切库/启动后补进新库。
           noteMigrateWindowWrite(
@@ -7599,9 +7902,12 @@ export function apply(ctx, rawConfig = {}) {
         .filter((block) => block?.type === 'text')
         .map((block) => block.text ?? '')
         .join('\n')
-      // C33（D05）：没有文本时若含图片/附件，用带 role 的占位归档（不存附件本体）。
+      // C33（D05）：没有可归档文本时若含图片/附件，用带 role 的占位归档（不存附件本体）。
       const archivePlaceholder = attachmentArchivePlaceholder(message.content)
-      const archiveText = text.trim() !== '' ? text : archivePlaceholder
+      // 与 assistant 侧同款纯标点判据：只用标点/空白填充的消息不算正文，
+      // 无附件则不归档，有附件则归档为附件占位（\p{S}/emoji 刻意不拦）。
+      const textIsArchivable = text.trim() !== '' && !/^[\p{P}\s]+$/u.test(text)
+      const archiveText = textIsArchivable ? text : archivePlaceholder
 
       // ---- 原始归档（v4）：一条不落 ----
       // 放在情绪形态闸门**之前**：被闸门拦下的（超长、提示词形态）也照样留档，
@@ -9055,10 +9361,39 @@ export function apply(ctx, rawConfig = {}) {
       diag('policy-recreate-failed', { message: String(error?.message ?? error) })
     }
 
-    // 以下保持原样：登记项目与「隔天整理」提醒只在 startup 跑。
+    // ★ R04③（D-R04b）：四个 source（startup / resume / clear / compact）都登记项目。
+    // 两道闸门：header.cwd 必须是非空字符串 **且** 是存在的目录；
+    // registerProject 保持「只在 state.projects[key] === undefined 时写」，绝不覆盖已有映射。
+    // 一条 diag 记录 cwd 命中 / 跳过，便于验证 §4 假设（cwd 是可选字段）。
+    const headerCwd = agent?.session?.header?.cwd
+    if (typeof headerCwd === 'string' && headerCwd.trim() !== '' && (await isDirectoryPath(headerCwd))) {
+      try {
+        const resolved = await store.registerProject(headerCwd)
+        diag('agent-created-register-project', {
+          source,
+          cwd: headerCwd,
+          hit: true,
+          key: resolved?.key ?? null,
+        })
+      } catch (error) {
+        diag('agent-created-register-project-FAILED', {
+          source,
+          cwd: headerCwd,
+          message: String(error?.message ?? error),
+        })
+      }
+    } else {
+      diag('agent-created-register-project', {
+        source,
+        cwd: headerCwd ?? null,
+        hit: false,
+        skipped: true,
+        reason: typeof headerCwd === 'string' && headerCwd.trim() !== '' ? 'not-directory' : 'missing-cwd',
+      })
+    }
+    // 「隔天整理」提醒仍只在 startup 触发。
     if (source !== 'startup') return
     try {
-      const resolved = await store.registerProject(agent?.session?.header?.cwd)
       // 2026-11-13 起不再预建任何项目文件：唯一存储是 memory.db，
       // 建项目目录只会留下没有内容的空壳，
       // 让人以为还有文件在参与工作。这段逻辑已随 .md 存储一并移除。
@@ -9142,9 +9477,13 @@ export function apply(ctx, rawConfig = {}) {
             description: '查看、追加、检索记忆',
             input: { hint: 'status | append <内容> | search <关键词> | projects | emotions | consolidate' },
             async handler(invocation) {
-              const words = invocation.rawInput.trim().split(/\s+/)
-              const action = words.shift()
-              const cwd = invocation.agent?.session?.header?.cwd
+              // R06：命令 handler 最外层兜底，任何子命令抛错都不许中断会话。
+              // action 在 try 之前先声明，catch 里才能记下是哪个子命令失败的。
+              let action = ''
+              try {
+                const words = invocation.rawInput.trim().split(/\s+/)
+                action = words.shift()
+                const cwd = invocation.agent?.session?.header?.cwd
               if (!action) {
                 return { kind: 'error', text: '用法：/memory status | append | search | projects | emotions | consolidate' }
               }
@@ -9201,13 +9540,54 @@ export function apply(ctx, rawConfig = {}) {
                   }
                   const st = await store.readState()
                   const rj = store.resolveProjectKey(cwd, st)
-                  const r = dbStore.appendLog(rj?.scope, content)
+                  // ★ R03：rj?.scope 无效时不写库，明确报错（不落 __global__）
+                  const scope = rj?.scope
+                  if (typeof scope !== 'string' || scope.trim() === '' || scope === '__global__') {
+                    return { kind: 'error', text: '无法确定项目 scope，未追加' }
+                  }
+                  dbStore.requireLogScope?.(scope)
+                  const r = dbStore.appendLog(scope, content)
                   // A03：窗口内已落旧库 → 记重放账（sourceId 作幂等键）。
                   noteMigrateWindowWrite(
                     'log',
                     { scope: r.project, text: content, opts: {} },
                     r.id,
                   )
+                  // ★ R17/A06：/memory append 成功写库后与标记通道、/log 共用唯一记账入口。
+                  //   sid 取自真实调用上下文 invocation.agent.session.id（与 pre-step /
+                  //   tools/result 的键同源）；只对格式合法且生命周期 Map 见过的真实会话
+                  //   落账（与 C26 同口径），未知/伪造 sid 不建任何 Map 键、不伪造记账；
+                  //   无 sid 交由 recordTurnLogWrite 打 log-no-sid（同样不建键）。
+                  //   不递增 logRouteHits —— 它不是 /log 路由调用。
+                  const sid = invocation.agent?.session?.id === undefined
+                    ? undefined : String(invocation.agent.session.id)
+                  if (typeof sid === 'string' && sid !== '') {
+                    const sidFormatBad = !isValidSessionId(sid)
+                    const sidKnown = !sidFormatBad &&
+                      (currentTurn.has(sid) || turnLogWrites.has(sid) || turnActivity.has(sid))
+                    if (sidKnown) {
+                      recordTurnLogWrite(sid, currentTurn.get(sid), {
+                        via: 'memory-append',
+                        count: 1,
+                        logId: r.id,
+                      })
+                      capSessionMap(turnActivity, SESSION_STATE_LIMIT)
+                      capSessionMap(turnLogWrites, SESSION_STATE_LIMIT)
+                    } else {
+                      diag('log-sid-rejected', {
+                        id: r.id,
+                        sid: sid.slice(0, 12),
+                        sidLen: sid.length,
+                        reason: sidFormatBad ? 'invalid-format' : 'unknown-session',
+                      })
+                    }
+                  } else {
+                    recordTurnLogWrite(sid, currentTurn.get(sid), {
+                      via: 'memory-append',
+                      count: 1,
+                      logId: r.id,
+                    })
+                  }
                   return { kind: 'success', text: `已追加到 ${r.project}` }
                 } catch (error) {
                   return { kind: 'error', text: `未追加：${error?.message ?? error}` }
@@ -9398,6 +9778,11 @@ export function apply(ctx, rawConfig = {}) {
                 })
               }
               return { kind: 'error', text: `未知动作：${action}` }
+              } catch (error) {
+                const message = String(error?.message ?? error)
+                diag('memory-command-FAILED', { action, message })
+                return { kind: 'error', text: `命令执行失败：${message}` }
+              }
             },
           })
           // B01：只有 register 成功之后才置位，抛错时不会误报 OK。
@@ -9642,10 +10027,18 @@ export function apply(ctx, rawConfig = {}) {
 
     /**
      * 危险路由的额外闸门。
+     *
+     * R12（2026-12-29）改为**方法级**：只有写方法才要求意图头，
+     * `GET`/`HEAD`/`OPTIONS` 直接放行；`method` 缺失时保守按写方法处理，
+     * 防止绕过闸门。硬约束：`POST /api/dsh-memory/heartbeat` 写用户 `policy.md`，
+     * 仍走下面的写方法校验，不得豁免。
      * @returns {{ok: true} | {ok: false, status: 403, reason: string}}
      */
     const checkDangerIntent = (req, path) => {
       if (!DANGER_ROUTES.has(path)) return { ok: true }
+      const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+      const method = String(req?.method ?? '').toUpperCase()
+      if (READ_METHODS.has(method)) return { ok: true }
       const raw = req?.headers?.[DANGER_HEADER] ?? req?.headers?.['X-DSH-Memory-Intent']
       // 允许数组（Node 对重复头会聚成数组）
       const value = Array.isArray(raw) ? raw[0] : raw
@@ -9693,7 +10086,7 @@ export function apply(ctx, rawConfig = {}) {
             })
             json(res, danger.status, {
               ok: false,
-              error: `该操作不可逆，需要请求头 ${DANGER_HEADER}: ${DANGER_HEADER_VALUE}`,
+              error: `该接口要求请求头 ${DANGER_HEADER}: ${DANGER_HEADER_VALUE}`,
               reason: danger.reason,
             })
             return
@@ -9741,9 +10134,17 @@ export function apply(ctx, rawConfig = {}) {
     //
     // ⚠️ 解锁接口与 `/purge` 同级：**挡不住本机任意进程**，只防同源页面误触。
     //    这是用户知情后的取舍（便利优先），不要再「优化」回「平时攻击面为零」的说法。
-    const scopeDeleteGate = createUnlockGate({ initial: isScopeDeleteEnabled(process.env) })
     // 每个插件实例一份令牌库（进程内，重启即失效 —— 这是对的）
     const scopeDeleteTokens = createTokenStore({})
+    // 审计 C24：任何关锁跃迁（手动 lock / 超时自动锁）都必须作废旧令牌。
+    // 回调挂在解锁门内部，因此超时自动锁无需任何请求「先观测到」也会清干净。
+    const scopeDeleteGate = createUnlockGate({
+      initial: isScopeDeleteEnabled(process.env),
+      onLock: ({ reason }) => {
+        scopeDeleteTokens.clear()
+        diag('scope-delete-tokens-cleared', { reason })
+      },
+    })
     // 并发锁：同一时刻只允许一个删除任务
     let scopeDeleteBusy = false
 
@@ -9760,17 +10161,21 @@ export function apply(ctx, rawConfig = {}) {
         unlockTtlMs: SCOPE_DELETE_UNLOCK_TTL_MS,
       }
       if (!dbStoreExists()) return { ...unlockedInfo, scopes: [] }
-      const scopes = dbStore.listScopesWithData() // 不列 __global__（全局规则另有「规则与偏好」页管理）
+      // R17-B02：一次查询、一个只读事务内拿全 scope 列表与每 scope 的计数 + min/max id
+      // （不列 __global__，全局规则另有「规则与偏好」页管理）。原来先 listScopesWithData()
+      // 再逐 scope snapshotScope() 是 1+3N 次 autocommit 读，并发写入夹在中间会让
+      // status 的列表与指纹跨快照混用；现在与 arm / delete 的 snapshotScope() 同口径同快照。
+      const scopes = dbStore.listScopesWithSnapshot()
       const st = await store.readState()
       const projects = st.projects ?? {}
       const out = scopes.map((sc) => {
         const proj = collectProjectsForScope(projects, sc.scope)
-        // B02：status 的指纹必须与 arm / delete 同源。三者都用 snapshotScope() 的三表快照
-        // （含 minId/maxId）作为 ranges —— listScopesWithData() 的 tables 是「计数对象」
-        // （{rules: n, logs: n, archive: n}），直接当 ranges 传会让 span() 读不到
+        // B02：status 的指纹必须与 arm / delete 同源。三者都用 snapshotScope() 同形的
+        // 三表快照（含 minId/maxId）作为 ranges —— listScopesWithData() 的 tables 是
+        // 「计数对象」（{rules: n, logs: n, archive: n}），直接当 ranges 传会让 span() 读不到
         // minId/maxId（全是 undefined → [null, null]），status 与 arm 的指纹永远对不上。
         // 响应里的 tables / total 仍保持计数形状（GUI 契约不变），只是数据取自同一份快照。
-        const snap = dbStore.snapshotScope(sc.scope)
+        const snap = sc.snapshot
         const counts = {
           rules: snap.tables.rules.all,
           logs: snap.tables.logs.all,
@@ -9789,7 +10194,7 @@ export function apply(ctx, rawConfig = {}) {
             rules: counts.rules,
             logs: counts.logs,
             archive: counts.archive,
-            ranges: snap.tables,
+            ranges: sc.snapshot.tables,
           }),
         }
       })
@@ -9815,12 +10220,14 @@ export function apply(ctx, rawConfig = {}) {
             const wantsLock = LOCK_TRUTHY.has(body.lock) || body.action === 'lock'
             if (wantsLock) {
               scopeDeleteGate.lock()
-              // 2026-12-12 修（审计 L-3）：关锁时必须一并作废已签发的令牌，
-              // 否则「关闭 → 再开启」后旧令牌不用重新武装就能用。
-              scopeDeleteTokens.clear()
+              // 2026-12-12 修（审计 L-3）+ C24：scopeDeleteGate.lock() 的 onLock
+              // 回调已一并作废已签发的令牌（与超时自动锁同一条善后路径）。
               diag('scope-delete-locked', { manual: true, tokensCleared: true })
               return json(res, 200, { ok: true, locked: true })
             }
+            // C24：每次 unlock 都从干净的令牌库起步 —— 即使旧解锁窗口尚未超时
+            // （延长窗口式 re-unlock），之前签发的令牌也不能继续可用。
+            scopeDeleteTokens.clear()
             const expiresAt = scopeDeleteGate.unlock()
             diag('scope-delete-unlocked', { expiresAt, ttlMs: SCOPE_DELETE_UNLOCK_TTL_MS })
             json(res, 200, {
@@ -9838,8 +10245,12 @@ export function apply(ctx, rawConfig = {}) {
       {
         kind: 'exact',
         path: '/api/dsh-memory/scope/delete/status',
-        handler: async (_req, res) => {
+        handler: async (req, res) => {
           try {
+            // R12：补只读方法白名单，写方法按同文件路由惯例回 405
+            if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+              return json(res, 405, { ok: false, error: '只接受 GET / HEAD / OPTIONS（只读查询删除状态）' })
+            }
             json(res, 200, await buildScopeDeleteStatus())
           } catch (error) {
             json(res, 500, { ok: false, error: String(error?.message ?? error) })
@@ -9859,6 +10270,11 @@ export function apply(ctx, rawConfig = {}) {
               return json(res, 403, { ok: false, error: '删除功能未开启，请先在页签点【开启删除功能】', reason: 'locked' })
             }
             const body = await readBody(req)
+            // R08（C24）：syncExpiry 是懒结算，前置 isUnlocked() 与 readBody 之间
+            // 解锁可能已到期。在 arm 之前再查一次：锁定则 403 且不签发令牌。
+            if (!scopeDeleteGate.isUnlocked()) {
+              return json(res, 403, { ok: false, error: '删除功能未开启，请先在页签点【开启删除功能】', reason: 'locked' })
+            }
             const scope = typeof body.scope === 'string' ? body.scope.trim() : ''
             const before = dbStore.snapshotScope(scope)
             const archive = before.tables.archive.all
@@ -9930,6 +10346,13 @@ export function apply(ctx, rawConfig = {}) {
             const body = await readBody(req)
             // readBody 期间窗口可能才打开 —— 在真正的库写之前再查一次（同步段）。
             if (rejectWhileMigrating(res)) return
+            // R08（C24）：readBody 期间解锁也可能已到期（syncExpiry 懒结算）。
+            // 在令牌检查 / consume / deleteScope 之前再查一次 gate：锁定则 403、
+            // 不消耗令牌（这次检查会触发 onLock('timeout') 顺手清令牌）。
+            // scopeDeleteBusy 已占位，外层 finally 照常复位。
+            if (!scopeDeleteGate.isUnlocked()) {
+              return json(res, 403, { ok: false, error: '删除功能未开启，请先在页签点【开启删除功能】', reason: 'locked' })
+            }
             const scope = typeof body.scope === 'string' ? body.scope.trim() : ''
             const before = dbStore.snapshotScope(scope)
             const archive = before.tables.archive.all
@@ -10139,6 +10562,8 @@ export function apply(ctx, rawConfig = {}) {
               // C06：客户端按字节校验收尾语输入，上限必须与服务端同一常量派生。
               heartbeatMaxBytes: HEARTBEAT_MAX_BYTES,
               rootReason: store.rootReason,
+              pointerRoot: store.pointerRoot,
+              rootIgnoredReason: store.rootIgnoredReason,
               onSystemDrive: store.isSystemDriveTarget(store.root),
               drives: store.candidateDrives(),
               // toolsEnabled 字段已移除：插件永久不注册工具。
@@ -10221,7 +10646,10 @@ export function apply(ctx, rawConfig = {}) {
             // scopes 跟着被查的表走：流水页要按项目筛，而 logs 与 rules 的
             // scope 集合并不一致（实测「proj-old」有流水没规则）。传错表会让
             // 下拉框漏掉真实存在的项目。
-            json(res, 200, { ok: true, table, entries: rows, total, scopes: dbStore.listScopes(table) })
+            // C21：只有 rules / logs 有 scope 列；profile / emotion 保持
+            // `scopes: []` 的响应形状（客户端兼容），不再返回 rules 的 scope。
+            const scopes = ['rules', 'logs'].includes(table) ? dbStore.listScopes(table) : []
+            json(res, 200, { ok: true, table, entries: rows, total, scopes })
           } catch (error) {
             json(res, 500, { ok: false, error: String(error?.message ?? error) })
           }
@@ -10325,7 +10753,7 @@ export function apply(ctx, rawConfig = {}) {
         path: '/api/dsh-memory/stats-breakdown',
         handler: async (req, res) => {
           try {
-            if (!dbStoreExists()) return json(res, 200, { ok: false, error: '记忆库不可用' })
+            if (!dbStoreExists()) return json(res, 503, { ok: false, error: '记忆库不可用' })
             const url = new URL(req.url, 'http://localhost')
             const fresh = url.searchParams.get('fresh') === '1'
             const b = dbStore.statsBreakdown(fresh ? { maxAgeMs: 0 } : undefined)
@@ -10357,6 +10785,10 @@ export function apply(ctx, rawConfig = {}) {
             }
             const text = typeof body.text === 'string' ? body.text.trim() : ''
             const hasReview = Object.hasOwn(body, 'review')
+            // R17-B03：reviewNote 只能在同时提供 review 时使用，不再静默忽略。
+            if (!hasReview && Object.hasOwn(body, 'reviewNote')) {
+              return json(res, 400, { ok: false, error: 'reviewNote 只能在同时提供 review 时使用' })
+            }
             if (!hasReview && text === '') {
               return json(res, 400, { ok: false, error: '没有可更新的字段（需要非空 text 或 review）' })
             }
@@ -10611,11 +11043,19 @@ export function apply(ctx, rawConfig = {}) {
               // ★ A05：resolveProjectKey 对**任何存在的目录**都会算 slugify(basename)，
               // 不要求已登记，所以必须单独查 state.projects[resolved.key] 是否存在。
               // 已登记时取 resolved.scope（保留改名项目 scope ≠ key 的映射）。
-              let state = { version: 2, lastConsolidate: null, projects: {} }
+              let state
               try {
                 state = readStateSync(store)
               } catch (error) {
                 diag('log-state-FAILED', { message: String(error?.message ?? error) })
+                // ★ R04②：state 暂时不可读是服务端故障，不是输入错 —— 返回 503 + retryable，
+                // 让 log.ps1 / 补记可以重试，而不是永久 400 丢弃（硬约束 15）。
+                return json(res, 503, {
+                  ok: false,
+                  retryable: true,
+                  error: 'state.json 暂时不可读，请稍后重试',
+                  scopeFrom,
+                })
               }
               const resolved = store.resolveProjectKey(cwd, state)
               if (!resolved?.key || !state?.projects?.[resolved.key]) {
@@ -10653,6 +11093,8 @@ export function apply(ctx, rawConfig = {}) {
             //    这正是「语法检查查不出」的那类问题，写的时候得盯着**数据依赖顺序**，
             //    不是盯着缩进。
 
+            // ★ R03：写库前守卫（纵深防御；正常输入已由 A05 在入口拒绝非法 scope）
+            dbStore.requireLogScope?.(scope)
             const r = dbStore.appendLog(scope, text, { topic: topicFinal, summary, keywords })
             // 待办 B：窗口内这条已落旧库，记账等切库后补进新库。
             noteMigrateWindowWrite('log', {
@@ -10718,7 +11160,7 @@ export function apply(ctx, rawConfig = {}) {
             //   补记写入（fromBackfill）不进本入口，也不推进 logRouteHits。
             //
             // ★ C26：只对「格式合法 + 本进程见过的真实会话」记账：
-            //   · sid 不符合 `session-<uuid>` 或超长 → 不建任何 Map 键、不记账；
+            //   · sid 不符合 `session-<uuid>` / 裸 `<uuid>`（前缀可选）或超长 → 不建任何 Map 键、不记账；
             //   · 格式合法但从没出现在生命周期维护的 Map 里 → 视为未知会话，不记账。
             //     `currentTurn` / `turnLogWrites` 只由 agent/pre-step、agent/turn-stopping
             //     写入，`turnActivity` 只由 tools/result（真实 agent.session.id）和
@@ -11128,6 +11570,11 @@ export function apply(ctx, rawConfig = {}) {
             diag('entry-topic', { id, table, to: r.to })
             json(res, 200, { ok: true, ...r, table })
           } catch (error) {
+            // R17-B03：批量预校验中不存在条目（setTopics 抛 code=NOT_FOUND）
+            // 统一映射为 404，响应形状与 /entry/update 对齐；批量仍零部分写入。
+            if (error?.code === 'NOT_FOUND') {
+              return json(res, 404, { ok: false, error: String(error?.message ?? error) })
+            }
             json(res, 400, { ok: false, error: String(error?.message ?? error) })
           }
         },
@@ -11389,8 +11836,10 @@ export function apply(ctx, rawConfig = {}) {
             // ⚠️ 2026-12-15 修：UNC / 网络共享路径必须在 `looksAbsolute` 之前拒绝。
             // Windows 下 `isAbsolute('\\\\server\\share')` 为 true，若不先拒，
             // 会继续传给 `migrateRoot` 去 mkdir —— 共享可写时会真的把数据迁过去。
-            // 只拒 `\\` / `//` 开头的 UNC；单个 `\server\share` 是当前盘根路径，不拒。
-            if (rawTarget.startsWith('\\\\') || rawTarget.startsWith('//')) {
+            // R16：复用共享的平台感知判据 `isUncPath` —— Windows 下只拒 `\\` / `//`
+            // 开头的 UNC（单个 `\server\share` 是当前盘根路径，不拒）；POSIX 下
+            // `//server/share` 是合法本地绝对路径形态，放行。
+            if (isUncPath(rawTarget)) {
               return json(res, 400, {
                 ok: false,
                 error: '不支持 UNC / 网络共享路径（\\\\ 或 // 开头）',
@@ -11503,88 +11952,56 @@ export function apply(ctx, rawConfig = {}) {
               diag('root-migrate-perms-degraded', result.permsNote)
               logger.warn?.(
                 `[dsh-memory] 迁移后的目录权限未能完全收窄（不影响使用）：` +
-                  `${result.permsNote.status}${result.permsNote.reason ? '/' + result.permsNote.reason : ''}`,
+                  `${result.permsNote.status}${result.permsNote.reason ? '/' + result.permsNote.reason : ''}` +
+                  `${result.permsNote.detail?.rollback ? '/rollback=' + result.permsNote.detail.rollback : ''}` +
+                  `${result.permsNote.detail?.restored !== undefined ? '/restored=' + result.permsNote.detail.restored : ''}`,
               )
+            }
+            // R09 复查：迁移后重试/回读成功也要进生产日志。
+            if ((result.permsRecovered?.length ?? 0) > 0) {
+              diag('root-migrate-perms-recovered', { items: result.permsRecovered })
             }
             const editor = ctx.get?.('configEditor')
             const entry = ctx.fiber?.entry
-            if (editor === undefined || entry === undefined) {
+            // ★ 2026-12-29（R01 / D-R01b）：配置写不进去时**不回滚**。
+            // migrateRoot / rebindDbStore 已把数据、内存 root、指针、日志落点切到新根；
+            // 若这时切回旧根，窗口内已落新根的写入会对当前运行不可见，
+            // 且旧文案诱导用户清理目标副本 —— 用户照做才会真丢数据。
+            // 两条失败路径（editor/entry 缺失、editor.edit 抛错）统一返回
+            // 200 + ok:true + configWritten:false + needsRestart:true + warning。
+            const configFailedResponse = (configMessage) => {
+              diag('root-move-config-failed', {
+                target: result.root,
+                sourceRoot,
+                rolledBack: false,
+                message: configMessage ?? '',
+              })
               return json(res, 200, {
                 ok: true,
+                configWritten: false,
+                needsRestart: true,
                 moved: result.moved,
                 logsCopied: result.logsCopied,
                 root: result.root,
+                sourceRoot,
                 dbRebound: dbOk,
                 // junction / 符号链接不会被复制，这里如实告诉前端
                 skippedEntries: result.skippedEntries ?? [],
-                // 数据库已切到新位置，但配置没写成 —— 重启后仍会读旧配置，
-                // 所以要提示手动改 cordis.patch.yml。
-                needsRestart: true,
                 warning:
-                  '已迁移数据并把数据库切到新位置，但无法写入配置；' +
-                  '请手动修改 cordis.patch.yml 的 root 后重启。',
+                  `数据与数据库连接已切到新根，当前运行继续使用新根；` +
+                  `但配置未写入${configMessage ? `（${configMessage}）` : ''}，` +
+                  `重启会回旧根，届时新根数据不可见。` +
+                  `请手动改 root：把 cordis.patch.yml 的 root 改成 ${result.root} 后重启。` +
+                  `⚠️ 不要删除目标目录，里面有迁移后写入的数据。`,
               })
+            }
+            if (editor === undefined || entry === undefined) {
+              return configFailedResponse('configEditor 或 entry 不可用')
             }
             try {
               await editor.edit(entry, (current) => ({ ...current, root: target }))
             } catch (configError) {
-              // B05（2026-12-28）：migrateRoot / rebindDbStore 已成功、只有配置没写成。
-              // 这时绝不能落进外层 catch —— 那句「你的记忆没有动」
-              // （sourceIntact:true）在 root / 指针 / dbStore 已切新根之后是假的。
-              // 目标根只是源根的一份快照，源根从未被改写：把内存 root、配置、
-              // 数据库连接、根目录指针与日志落点整体切回旧根，再如实报「未生效」。
-              const configMessage = String(configError?.message ?? configError)
-              let rollbackOk = false
-              let rollbackError = null
-              let restoredDbOk = false
-              try {
-                store.setRoot(sourceRoot)
-                restoredDbOk = rebindDbStore(sourceRoot)
-                writePointer(sourceRoot)
-                retargetLogs(sourceRoot)
-                rollbackOk =
-                  restoredDbOk && store.root === sourceRoot && readPointer()?.root === sourceRoot
-              } catch (rollbackFailure) {
-                rollbackError = String(rollbackFailure?.message ?? rollbackFailure)
-              }
-              diag('root-move-config-failed', {
-                target: result.root,
-                sourceRoot,
-                rolledBack: rollbackOk,
-                restoredDbOk,
-                rollbackError,
-                message: configMessage,
-              })
-              if (rollbackOk) {
-                return json(res, 500, {
-                  ok: false,
-                  code: 'ROOT_MOVE_CONFIG_WRITE_FAILED',
-                  rolledBack: true,
-                  root: sourceRoot,
-                  sourceRoot,
-                  dbRebound: false,
-                  error:
-                    `写入配置失败（${configMessage}），本次迁移未生效：\n` +
-                    `已把根目录、数据库连接与根目录指针全部回滚到原记忆目录，记忆仍完好可用。\n` +
-                    `  原目录：${sourceRoot}\n` +
-                    `目标位置留有一份本次迁移生成的副本（未删除）；确认不需要后可手动清理。`,
-                })
-              }
-              return json(res, 500, {
-                ok: false,
-                code: 'ROOT_MOVE_CONFIG_WRITE_FAILED_ROLLBACK_INCOMPLETE',
-                rolledBack: false,
-                root: store.root,
-                sourceRoot,
-                targetRoot: result.root,
-                dbRebound: restoredDbOk,
-                needsRestart: true,
-                error:
-                  `写入配置失败（${configMessage}），且自动回滚未完成` +
-                  `（${rollbackError ?? (restoredDbOk ? '根目录指针未切回' : '旧数据库未能重新打开')}）。\n` +
-                  `当前内存中的根目录是：${store.root}；目标目录：${result.root}。\n` +
-                  `请手动把 cordis.patch.yml 的 root 改成与之一致后重启，并检查原目录：${sourceRoot}`,
-              })
+              return configFailedResponse(String(configError?.message ?? configError))
             }
             json(res, 200, {
               ok: true,
@@ -11651,12 +12068,30 @@ export function apply(ctx, rawConfig = {}) {
               return json(res, 405, { ok: false, error: '只接受 POST（搬运项目目录）' })
             }
             const body = await readBody(req)
-            const project = typeof body.project === 'string' ? body.project : ''
+            const project = typeof body.project === 'string' ? body.project.trim() : ''
             const dir = typeof body.dir === 'string' ? body.dir : ''
-            if (project.trim() === '' || dir.trim() === '') {
+            if (project === '' || dir.trim() === '') {
               return json(res, 400, { ok: false, error: '需要 project 与 dir' })
             }
-            const result = await store.moveProject(slugify(project), dir)
+            // C25：UNC / 网络共享路径必须在任何文件系统 / state 变更前拒绝（与 /root/move 同口径）。
+            if (isUncPath(dir.trim())) {
+              return json(res, 400, {
+                ok: false,
+                code: 'UNC_PATH_UNSUPPORTED',
+                error: '不支持 UNC / 网络共享路径（\\\\ 或 // 开头）',
+              })
+            }
+            // C25：project 必须与 state.projects 精确匹配；不 slugify 改写键，
+            // 否则长 basename 生成的 hash 键、带空格 / 手改键会被搬错或静默建幽灵条目。
+            const state = await store.readState()
+            if (!Object.hasOwn(state?.projects ?? {}, project)) {
+              return json(res, 400, {
+                ok: false,
+                code: 'PROJECT_NOT_REGISTERED',
+                error: `项目未登记：${project}`,
+              })
+            }
+            const result = await store.moveProject(project, dir.trim())
             // 同 root/move：junction / 符号链接不会被复制，必须留痕
             if ((result.skippedEntries?.length ?? 0) > 0) {
               diag('project-move-skipped', { project: result.key, count: result.skippedEntries.length, paths: result.skippedEntries })
@@ -11987,9 +12422,9 @@ export function apply(ctx, rawConfig = {}) {
     // 解锁靠页签按钮（10 分钟），不再依赖环境变量；env 仍可作「启动即解锁」。
     routes.push(...scopeDeleteRoutes)
 
-    // B01：预期路由清单 = 本次 apply 实际构建出的 routes 表（按运行环境动态生成），
-    // 健康自检拿它和 registeredRoutes 精确比对，避免 `>= 3` 放过部分注册失败。
-    expectedRoutes = routes.map((route) => route.path)
+    // B01（R18）：预期清单来自独立常量 EXPECTED_ROUTE_PATHS（不取自 routes 表），
+    // 健康自检拿它和 registeredRoutes 精确比对；routes 表少一条/多一条都会红。
+    expectedRoutes = [...EXPECTED_ROUTE_PATHS]
     routeTableReady = true
 
     const disposers = routes.map((route) => {
@@ -12090,7 +12525,7 @@ export function apply(ctx, rawConfig = {}) {
         ok: registeredCommand === true && commandRegErr === undefined,
         detail: commandRegErr ?? '',
       })
-      // 预期路由清单来自本次 apply 的 routes 表（按运行环境动态生成），
+      // 预期路由清单是独立常量 EXPECTED_ROUTE_PATHS（R18-B01，不从 routes 表派生），
       // 与注册成功的 registeredRoutes 精确比对：少一条/多一条都判失败。
       const missingRoutes = expectedRoutes.filter((p) => !registeredRoutes.includes(p))
       const unexpectedRoutes = registeredRoutes.filter((p) => !expectedRoutes.includes(p))
@@ -12184,6 +12619,26 @@ export function apply(ctx, rawConfig = {}) {
             ? 'agents 服务注入未就绪（ctx.inject 回调未执行或 agents 不可用）'
             : ''),
       })
+
+      // 8. 配置根被忽略（R16 复查修复，2026-12-29）：显式 root 非法被安全守卫
+      //    丢弃时（B08，rootIgnoredReason 非空，插件已改用自动选址），把这个
+      //    原因顶到健康检查里。此前它只在 /state.rootIgnoredReason 躺着，没有任何
+      //    消费方（复查记录 §3.1「rootIgnoredReason 仅 /state 暴露无客户端/健康
+      //    检查消费」）—— 用户在面板上只看到「记忆在另一个目录」，看不出是
+      //    配置被忽略、为什么被忽略。
+      //    ⚠️ 条件性健康项：**只在非空时追加**，正常环境既不多项也不改 ok
+      //    （既有 13 项的名称与顺序不变，b01 的 total===13 断言不受影响）。
+      //    非空时 ok:false —— 「配置被忽略」是真异常，必须进 healthState.failed
+      //    才能随 healthLine 出现在 /memory status 与 GUI 面板上；原因全文放
+      //    detail（与 root:writable 留 message 同一条判据）。
+      //    回归：selfcheck-audit-b01-health-check-completeness.mjs 场景 E / M9。
+      if (store?.rootIgnoredReason) {
+        checks.push({
+          name: 'config:root-ignored',
+          ok: false,
+          detail: String(store.rootIgnoredReason),
+        })
+      }
 
       const failed = checks.filter((c) => !c.ok)
 
@@ -12833,6 +13288,40 @@ export function apply(ctx, rawConfig = {}) {
    */
   const runBackfillTask = async (task) => {
     const startedAt = Date.now()
+    // ★ R04④：state 不可读时 turn/end 入队的是 scopePending 任务，执行这一刻再解析 scope。
+    // 仍不可读 → retryable:true 走 scheduleBackfillRetry（上限 BACKFILL_RETRY_MAX=2、延迟 60s）；
+    // state 可读但未登记/非法 → 永久跳过（不造假 scope，A05 原口径不变）。
+    if (task?.scopePending === true) {
+      let state = null
+      try {
+        state = readStateSync(store)
+      } catch (error) {
+        diag('backfill-state-FAILED', { message: String(error?.message ?? error) })
+        return {
+          ok: false,
+          retryable: true,
+          detail: { reason: 'state-unreadable', key: task?.key },
+        }
+      }
+      const resolved = store.resolveProjectKey(task?.cwd, state)
+      const registered = resolved?.key !== undefined && state?.projects?.[resolved.key] !== undefined
+      const scope = registered ? resolved.scope : null
+      if (!registered || !validateLogScopeName(scope)) {
+        diag('backfill-skip-no-scope', {
+          key: task?.key,
+          turn: task?.turn,
+          sid: typeof task?.sessionId === 'string' ? task.sessionId.slice(0, 12) : null,
+          cwd: task?.cwd ?? null,
+          reason: !registered ? 'unregistered-cwd' : 'invalid-scope',
+        })
+        return {
+          ok: false,
+          retryable: false,
+          detail: { reason: 'no scope', key: task?.key },
+        }
+      }
+      task = { ...task, scope, scopePending: false }
+    }
     // ★ A05：没有合法 scope 的任务不 POST —— /log 已不再回落到 process.cwd()，
     // 这里提前拦住并留痕，避免把整轮补记静默丢弃（硬约束 15）。
     if (!validateLogScopeName(task?.scope)) {
@@ -13205,26 +13694,37 @@ export function apply(ctx, rawConfig = {}) {
         return
       }
 
-      // ★ A05：与 /log 同口径 —— 必须是「已登记项目的 cwd」且 scope 合法才入队。
-      // resolveProjectKey 对任何存在的目录都会算 slugify(basename)，不要求已登记，
-      // 所以这里单独查 state.projects[resolved.key]，否则补记会造出假 scope。
-      let state = { version: 2, lastConsolidate: null, projects: {} }
+      // ★ R04④：state 不可读时不要把本轮按 backfill-skip-no-scope 永久丢弃 ——
+      // 入队并标 scopePending:true + cwd，由 runBackfillTask 执行时再解析 scope。
+      // state 可读但未登记仍按永久跳过（不造假 scope，A05 原口径不变）。
+      let state = null
+      let stateUnreadable = false
       try {
         state = readStateSync(store)
       } catch (error) {
+        stateUnreadable = true
         diag('backfill-state-FAILED', { message: String(error?.message ?? error) })
       }
       const cwd = session?.header?.cwd ?? null
-      const resolved = store.resolveProjectKey(cwd, state)
-      const registered = resolved?.key !== undefined && state?.projects?.[resolved.key] !== undefined
-      const scope = registered ? resolved.scope : null
-      if (!registered || !validateLogScopeName(scope)) {
+      let scope = null
+      let scopePending = false
+      let skipReason = null
+      if (stateUnreadable) {
+        scopePending = true
+      } else {
+        const resolved = store.resolveProjectKey(cwd, state)
+        const registered = resolved?.key !== undefined && state?.projects?.[resolved.key] !== undefined
+        scope = registered ? resolved.scope : null
+        if (!registered) skipReason = 'unregistered-cwd'
+        else if (!validateLogScopeName(scope)) skipReason = 'invalid-scope'
+      }
+      if (skipReason !== null) {
         diag('backfill-skip-no-scope', {
           key: `${sid}:${turn}`,
           turn,
           sid: sid.slice(0, 12),
           cwd,
-          reason: !registered ? 'unregistered-cwd' : 'invalid-scope',
+          reason: skipReason,
         })
         return
       }
@@ -13233,6 +13733,7 @@ export function apply(ctx, rawConfig = {}) {
         sessionId: sid,
         turn,
         scope,
+        scopePending,
         cwd,
         topic: '开发日志',
         userText,

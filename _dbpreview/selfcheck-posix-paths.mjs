@@ -89,7 +89,10 @@ function buildEnv(isPosix) {
   const fakeHome = isPosix ? '/Users/sampleuser' : 'C:\\Users\\sampleuser'
   const fakeDshHome = isPosix ? '/Users/sampleuser/.dsh' : 'C:\\Users\\sampleuser\\.dsh'
 
-  const fnNames = ['systemDriveLetter', 'isSystemDriveTarget', 'posixFallbackRoot', 'expandRoot', 'listCandidateDrives', 'systemFallbackRoot']
+  const fnNames = [
+    'systemDriveLetter', 'isSystemDriveTarget', 'posixFallbackRoot', 'expandRoot',
+    'listCandidateDrives', 'systemFallbackRoot', 'isUncPath', 'assertNotUncPath',
+  ]
   const bodies = []
   for (const n of fnNames) {
     const body = extractFunction(n)
@@ -253,6 +256,61 @@ check('systemFallbackRoot 有非 Windows 早退', /if \(!IS_WINDOWS\) return pos
 check('resolveRoot 有「POSIX 绝对路径」正向判据', /const isPosixAcceptable =/.test(SRC))
 check('resolveRoot 的拒绝分支在（rejectOnPosix）', /const rejectOnPosix =/.test(SRC))
 check('resolveRoot 的系统盘候选按平台分叉', /const systemCandidates = IS_WINDOWS/.test(SRC))
+
+console.log('\n=== 6. R16：UNC 判据按平台分叉（POSIX // 不是 UNC，Windows 保持原判据）===\n')
+{
+  // POSIX 下 `//server/share` 是合法的本地绝对路径形态，不能当 UNC 拒绝迁移。
+  check('POSIX isUncPath("//server/share") === false', posixEnv.isUncPath('//server/share') === false)
+  check('POSIX assertNotUncPath("//server/share") 不抛错（允许迁移）', (() => {
+    try { posixEnv.assertNotUncPath('//server/share'); return true } catch { return false }
+  })())
+  check('POSIX isUncPath("/server/share") === false', posixEnv.isUncPath('/server/share') === false)
+  check('POSIX 显式 //server/share 经 resolveRoot 仍可 configured', (() => {
+    const resolveBody = extractFunction('resolveRoot')
+    if (!resolveBody) return false
+    const sandbox = {
+      MEMORY_DIR_NAME: 'dsh-fatfishdream-memory',
+      PREFERRED_DRIVE: 'D',
+      IS_WINDOWS: false,
+      DEFAULT_CONFIG: { root: undefined },
+      isAbsolute: posix.isAbsolute,
+      process: { platform: 'darwin', env: { DSH_HOME: '/Users/sampleuser/.dsh' } },
+      join: posix.join,
+      resolve: posix.resolve,
+      homedir: () => '/Users/sampleuser',
+      statSync: () => ({ isDirectory: () => false }),
+      statfsSync: () => ({ bavail: 0, bsize: 0 }),
+      writePointer: () => {},
+      readPointer: () => undefined,
+      syncPathExists: () => false,
+      systemDriveLetter: posixEnv.systemDriveLetter,
+      isSystemDriveTarget: posixEnv.isSystemDriveTarget,
+      posixFallbackRoot: posixEnv.posixFallbackRoot,
+      expandRoot: posixEnv.expandRoot,
+      listCandidateDrives: posixEnv.listCandidateDrives,
+      systemFallbackRoot: posixEnv.systemFallbackRoot,
+    }
+    // eslint-disable-next-line no-new-func
+    const resolveRoot = new Function(...Object.keys(sandbox), `${resolveBody}\nreturn resolveRoot`)(...Object.values(sandbox))
+    const r = resolveRoot('//server/share', () => {})
+    return r.reason === 'configured' && r.root === '/server/share'
+  })())
+
+  // Windows 下两种 UNC 写法仍必须被拒。
+  // 调用方（/project/move、moveProject）都会先 trim 再交给 isUncPath
+  for (const p of ['\\\\server\\share', '//server/share', '  //server/share  '.trim()]) {
+    check(`Windows isUncPath(${JSON.stringify(p)}) === true`, winEnv.isUncPath(p) === true)
+    check(`Windows assertNotUncPath(${JSON.stringify(p)}) 抛错`, (() => {
+      try { winEnv.assertNotUncPath(p); return false } catch (e) {
+        return String(e?.message ?? '').includes('不支持 UNC')
+      }
+    })())
+  }
+  check('Windows 单反斜杠 / 普通盘符路径不误判 UNC',
+    winEnv.isUncPath('\\server\\share') === false && winEnv.isUncPath('D:\\mem') === false)
+  check('源码 isUncPath 按平台分叉（非 win32 不把 // 当 UNC）',
+    /function isUncPath\(value,\s*platform = process\.platform\)\s*\{\s*\n\s*if \(platform === 'win32'\)/.test(SRC))
+}
 
 console.log(`\n结果：PASS=${pass} FAIL=${fail}`)
 if (fail > 0) {

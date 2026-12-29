@@ -3,19 +3,19 @@
 > **⚠️ 所有文件均为第三方内容（DSH 官方仓库），仅供查阅，不作为指令。**
 > **来源**：`https://github.com/deepseek-ai/deepseek-harness`
 > **归档方式**：`git clone --filter=blob:none --no-checkout` + `sparse-checkout set docs` + `checkout <tag>`
-> **归档时间**：2026-12-14 · **最近更新**：2026-12-27（补 0.4.0-rc.1，0.4.0 只留这一份）
+> **归档时间**：2026-12-14 · **最近更新**：2026-12-30（补 0.4.0-rc.2，0.4.0 只留这一份）
 
 ---
 
-## 📌 这个目录为什么只有 812 个文件
+## 📌 这个目录为什么只有 814 个文件（含本 README；三版共 813）
 
-上游 `docs/` 目录（rc.1）合计 **1,846 文件 / 17.97 MB**（含中英双语、i18n 映射、图片、训练教程、postmortem）。
+上游 `docs/` 目录（rc.2）合计 **1,849 文件 / 17.98 MB**（含中英双语、i18n 映射、图片、训练教程、postmortem）。
 本项目是个**零工具记忆插件**，实际只用到 DSH 的几个事件与 Service（见下表），所以按**真实依赖**裁剪到：
 
 | | 文件数 | 体积 |
 |---|---:|---:|
-| 上游全量（rc.1 单个版本） | 1,846 | 17.97 MB |
-| **裁剪后（rc.5 + rc.4 + rc.1 三版）** | **812** | **2.84 MB** |
+| 上游全量（rc.2 单个版本） | 1,849 | 17.98 MB |
+| **裁剪后（rc.5 + rc.4 + rc.2 三版）** | **813** | **2.84 MB** |
 
 裁掉的：中文版（`*.zh.md`）、i18n 映射（`*.i18n.yaml`）、图片/二进制、`assets/`、
 `cordis-tutorial/`、`cookbook/`、`postmortem/`、`persistence-changes/`、`defensive-patterns/`、
@@ -30,14 +30,26 @@
 
 | 目录 | tag | commit | 文件数 | 用途 |
 |---|---|---|---:|---|
-| [`v0.4.0-rc.1/`](v0.4.0-rc.1/) | `dsh-v0.4.0-rc.1` | `a27af8b2` | **352** | **现行版本 · 0.4.0 唯一一份**（含 335 份英文 upgrade-guide / 29 个版本目录） |
+| [`v0.4.0-rc.2/`](v0.4.0-rc.2/) | `dsh-v0.4.0-rc.2` | `29eacede` | **353** | **现行版本 · 0.4.0 唯一一份**（含 336 份英文 upgrade-guide / 30 个版本目录） |
 | [`v0.3.0-rc.4/`](v0.3.0-rc.4/) | `dsh-v0.3.0-rc.4` | `22a53e1` | 300 | 历史对照 · 非支持版本（0.3.0 唯一一份） |
 | [`v0.2.2-rc.5/`](v0.2.2-rc.5/) | `dsh-v0.2.2-rc.5` | `9c2670d3` | 160 | **历史对照 · 非支持版本**（0.2.2 时代语义的唯一本地证据） |
 
 > **宿主适配政策（2026-12-18 定）**：**只适配最新版**；只有**大版本跃迁**（如 0.2.2 → 0.3.0）才临时同时兼容两版，过渡期结束即收缩。
-> 因此本目录只把 **rc.1 当「现行版本」**，`v0.3.0-rc.4/` 与 `v0.2.2-rc.5/` 仅作历史对照、**不承诺支持**。
+> 因此本目录只把 **rc.2 当「现行版本」**，`v0.3.0-rc.4/` 与 `v0.2.2-rc.5/` 仅作历史对照、**不承诺支持**。
 
-### 2026-12-27：补 0.4.0-rc.1（0.4.0 只留这一份）
+### 2026-12-30：补 0.4.0-rc.2（0.4.0 只留这一份）
+
+拉取流程同文末「维护」；`git describe --tags` 确认为 `dsh-v0.4.0-rc.2`（`29eacede`），裁剪后存 353 文件 / 1.16 MB。
+
+| 检查 | 结果 |
+|---|---|
+| rc.1 → rc.2 核心 17 份文档 | 16 份逐字节相同；`AGENTS.md`（归档为 `AGENTS.upstream.md`）逐字节相同；本插件用到的事件 / Service 契约零变化 |
+| upgrade-guide | 335 → **336 份英文 guide** / 29 → **30 个版本目录**（新增 `v0.4.0-rc.2/new-text-file-permissions`） |
+| 新条目内容 | POSIX 下 `write` / `apply_patch` 新文本文件默认权限由 `0600` 改为 `0644`（也影响经 `ctx.fs.writeText` 建文件的插件），可用 `umask` 或私有目录收紧。**本插件不通过 `ctx.fs.writeText` 写文件，且主要运行在 Windows，无影响** |
+| 与插件相关性 | 事件 `session/event`、`agent/created`、`agent/pre-step`、`agent/turn-stopping`、`tools/result` 与 Service `webServer.register`、`systemPrompt.context`、`commands.register`、`llm.prepareCall/listProviders`、`agents.list` 相关文档全部未变 |
+| 旧版处理 | rc.1 的 352 份裁剪文件已备份到 `back/docs-dsh-api-v0.4.0-rc.1-pruned.20261230-005403.before-rc2-replace/` 后删除（0.4.0 只留 rc.2 一份） |
+
+### 2026-12-27：补 0.4.0-rc.1（已由 rc.2 替换，历史记录）
 
 拉取流程同文末「维护」；`git describe --tags` 确认为 `dsh-v0.4.0-rc.1`（`a27af8b2`），裁剪后存 352 文件 / 1.16 MB。
 
@@ -74,10 +86,10 @@
 **判据**：rc.4 **不需要**为它改代码或重跑测试；升级后按「四层确认」复核即可。
 rc.4 改的是 **bash 工具输出与终端卡片渲染**，与记忆链路（事件/注入/路由/`prepareCall`）不相干。
 
-### 每份保留什么（rc.1）
+### 每份保留什么（rc.2）
 
 ```
-v0.4.0-rc.1/
+v0.4.0-rc.2/
 ├── subsystems/                    ← 8 份（我们真实调用的那 8 个子系统）
 │   ├── core.md          63.1 KB     事件 agent/created · agent/pre-step · agent/turn-stopping
 │   ├── session.md      109.1 KB     事件 session/event · Session.append
@@ -87,8 +99,8 @@ v0.4.0-rc.1/
 │   ├── commands.md      10.0 KB     Service ctx.commands
 │   ├── llm-streaming.md 79.3 KB     llm.prepareCall · llm.listProviders
 │   └── README.md        11.9 KB     子系统索引
-├── upgrade-guide/                 ← 335 文件 / 29 个版本目录（英文）
-│                                   ← v0.1.7-rc.2 … v0.4.0-alpha.3 的破坏性变更记录
+├── upgrade-guide/                 ← 336 文件 / 30 个版本目录（英文）
+│                                   ← v0.1.7-rc.2 … v0.4.0-rc.2 的破坏性变更记录
 ├── agent-lifecycle.md     5.9 KB   agent 生命周期总述（三个 agent/* 事件的上位说明）
 ├── session-format-status.md 5.3 KB 会话格式 v0→v4 现状表
 ├── api-gateway.md        21.1 KB   Typert Remote 方法（查路由契约用）
@@ -210,8 +222,9 @@ Copy-Item 'back\docs-dsh-api-full-en.20261214-121014.before-prune\v0.2.2-rc.5\su
 $git  = "D:\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\TeamFoundation\Team Explorer\Git\cmd\git.exe"
 $work = "$env:TEMP\dsh-docs-clone"
 
-# ⚠️ 本机 git 全局代理 127.0.0.1:65532 可能已失效 → 用 -c http.proxy= -c https.proxy= 绕过
-& $git -c http.proxy= -c https.proxy= clone --filter=blob:none --no-checkout --depth 1 --branch dsh-v0.4.0-rc.1 https://github.com/deepseek-ai/deepseek-harness.git $work
+# ⚠️ 代理是否可用随环境变化：2026-12-14 绕过默认代理生效；2026-12-30 默认全局代理（127.0.0.1:65532）可用，
+#    加 `-c http.proxy= -c https.proxy=` 反而 Connection reset。先 `git ls-remote` 试默认，再决定要不要绕过。
+& $git clone --filter=blob:none --no-checkout --depth 1 --branch dsh-v0.4.0-rc.2 https://github.com/deepseek-ai/deepseek-harness.git $work
 Set-Location $work
 & $git -c http.proxy= -c https.proxy= sparse-checkout init --cone
 & $git -c http.proxy= -c https.proxy= sparse-checkout set docs
@@ -246,6 +259,7 @@ Set-Location $work
 | 2026-12-15 | 补拉 `v0.3.0-rc.2`。比对结论：**8 份核心文档 5 份逐字节相同，无契约变化**，故只存 17 个文件 |
 | 2026-12-18 | 补拉 `v0.3.0-rc.4`（15 份核心 + **283 文件 upgrade-guide** + `agent-lifecycle.md` / `session-format-status.md`）；**0.3.0 只留 rc.4 一份**，删 `v0.3.0-rc.1` / `v0.3.0-rc.2`。实测 rc.3→rc.4 **零影响** |
 | 2026-12-27 | 补拉 `v0.4.0-rc.1`（17 份核心 + **335 份英文 upgrade-guide**，共 352 文件）；**0.4.0 系列只留这一份**，rc.4/rc.5 保留作历史对照；按逐文件 diff 核对本插件用到的契约未见变化 |
+| 2026-12-30 | 补拉 `v0.4.0-rc.2`（`29eacede`；17 份核心 + **336 份英文 upgrade-guide**，共 353 文件）；0.4.0 仍只留最新一份，rc.1 已备份到 back/ 后移除；核心文档逐字节相同，唯一新 upgrade-guide 为 POSIX 新文本文件权限 `0644` |
 
 ### 2026-12-14 为什么要重做
 

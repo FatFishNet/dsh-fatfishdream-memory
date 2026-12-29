@@ -20,8 +20,20 @@
  *    别名、目标经 junction 下不存在的深层路径；dir symlink 若本机无权限创建
  *    则打印说明（同场景由 junction 覆盖，二者都经过 `resolveRealPath`）。
  * 4. 脏 state：`cwd` 为 null / 数字 / 空白 / 缺失 / 相对路径的条目不误拒合法目标。
- * 5. 变异自证：M1–M7 各自改临时副本源码，跑同一套场景，每个变异必须至少让
+ * 5. 变异自证：M1–M8 各自改临时副本源码，跑同一套场景，每个变异必须至少让
  *    1 条断言变红；不碰仓库生产文件、不留 .mutbak。
+ * 6. R16-C27 复查（2026-12-29）：G 场景——目标落在项目默认数据目录
+ *    `<root>/<key>` 时必须走 migrateRoot 的「不能是当前记忆目录的子目录」
+ *    路径（路由层 400 且无 code），不再被路由层 C27 拒成
+ *    TARGET_IN_REGISTERED_WORKSPACE；真实 cwd 工作区与根外自定义 dir 仍被
+ *    C27 拒绝（G3/G4 对照，不放宽边界）。
+ * 7. R16-C27 复查修复（2026-12-29，复查记录 §3.1「C27 相对 dir」）：H 场景——
+ *    state 里的相对 `dir`（moveProject 只写绝对路径，相对值只可能来自手改 /
+ *    旧 state），migrateRoot 的**事实解析是进程 cwd**（resolveRealPath(dir) /
+ *    copyTree 都按 cwd），C27 必须对同一 state 给出一致判定：目标落进
+ *    cwd 口径路径要拒，只落在旧口径 resolve(root, dir)（根内）里的合法目标
+ *    不被 C27 误拒（走根内守卫）；并行为级证明合法迁移实际搬的就是
+ *    cwd 口径路径。M9 变异改回旧口径必须让 H 变红。
  *
  * ⚠️ 先改 USERPROFILE/HOME 到临时目录再 import 插件，避免 `writePointer` 写真实
  *    `~/.dsh/memory-root.json`。全部迁移都只发生在系统临时目录。
@@ -48,6 +60,10 @@ if (process.env.C27_WORKER !== '1') {
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--worker'], {
     stdio: 'inherit',
     env: { ...process.env, C27_WORKER: '1', C27_TMP: tmp },
+    // H 场景（相对 dir 口径）需要「进程 cwd」可预期：固定到临时目录，
+    // 相对 dir 的解析产物全部落在 TMP 内，随临时目录一并清理；
+    // 其余场景全部使用绝对路径，不受 cwd 影响。
+    cwd: tmp,
   })
   const code = await new Promise((resolve) => {
     child.on('error', () => resolve(1))
@@ -511,6 +527,327 @@ async function scenarioD(mod, t) {
   )
 }
 
+/** E：R16 — 项目自定义 dir（state.projects[key].dir）纳入 C27 保护。 */
+async function scenarioE(mod, t) {
+  const ws = freshDir('e-ws')
+  const customDir = freshDir('e-custom-dir')
+  fs.mkdirSync(path.join(customDir, 'nested'), { recursive: true })
+  const root = freshDir('e-root')
+  seedState(root, { Ws: { ...projectEntry(root, 'Ws', ws), dir: customDir } })
+
+  const f = makeFakeCtx()
+  const appliedAt = Date.now()
+  mod.apply(f.ctx, { root })
+  const st0 = await waitReady(f, appliedAt)
+  t(
+    'E0 准备：state 里登记的 cwd 与自定义 dir 是两个不同目录',
+    st0.payload?.projects?.some((p) => p.key === 'Ws' && p.cwd === ws && p.dir === customDir),
+    JSON.stringify(st0.payload?.projects),
+  )
+  const watched = [
+    path.join(root, 'state.json'),
+    path.join(root, 'policy.md'),
+    path.join(root, 'memory.db'),
+    path.join(TMP, 'home', '.dsh', 'memory-root.json'),
+  ]
+  const hashBefore = hashFiles(watched)
+
+  for (const [label, target] of [
+    ['E1 目标等于项目自定义 dir', customDir],
+    ['E2 目标在项目自定义 dir 已存在子目录内', path.join(customDir, 'nested')],
+    ['E3 目标在项目自定义 dir 不存在深层子目录内', path.join(customDir, 'absent', 'deep')],
+  ]) {
+    const r = await raceCall(f.routes, '/api/dsh-memory/root/move', {
+      method: 'POST',
+      body: { root: target },
+    })
+    t(
+      `${label} → 400 + ok:false + code TARGET_IN_REGISTERED_WORKSPACE`,
+      r.status === 400 && r.payload?.ok === false &&
+        r.payload?.code === 'TARGET_IN_REGISTERED_WORKSPACE',
+      `status=${r.status} body=${JSON.stringify(r.payload)?.slice(0, 240)}`,
+    )
+    t(
+      `${label} → 自定义 dir 下没有产生记忆文件 / 哨兵`,
+      !fs.existsSync(path.join(target, 'memory.db')) &&
+        !fs.existsSync(path.join(target, 'policy.md')) &&
+        !fs.existsSync(path.join(target, 'state.json')) &&
+        !fs.existsSync(path.join(target, '.dsh-migrate-in-progress')),
+    )
+  }
+  t('E4 拒绝期间源根 state/policy/memory.db 与指针逐字节未变', hashFiles(watched) === hashBefore)
+
+  // junction 指向自定义 dir：词法路径不同，realpath 解析后落入保护范围
+  const jAlias = tmpPath('e-j')
+  fs.symlinkSync(customDir, jAlias, 'junction')
+  links.push(jAlias)
+  const rJ = await raceCall(f.routes, '/api/dsh-memory/root/move', {
+    method: 'POST',
+    body: { root: path.join(jAlias, 'deep') },
+  })
+  t(
+    'E5 junction 指向项目自定义 dir → 400 + code TARGET_IN_REGISTERED_WORKSPACE',
+    rJ.status === 400 && rJ.payload?.code === 'TARGET_IN_REGISTERED_WORKSPACE',
+    `status=${rJ.status} body=${JSON.stringify(rJ.payload)?.slice(0, 240)}`,
+  )
+
+  const dst = tmpPath('e-dst')
+  const rOk = await raceCall(f.routes, '/api/dsh-memory/root/move', {
+    method: 'POST',
+    body: { root: dst },
+  })
+  t(
+    'E6 普通外部目标（不在 cwd 与自定义 dir 内）仍可迁移',
+    rOk.status === 200 && rOk.payload?.ok === true && rOk.payload?.root === dst,
+    `status=${rOk.status} body=${JSON.stringify(rOk.payload)?.slice(0, 240)}`,
+  )
+}
+
+/** F：R16 — 直接 migrateRoot 覆盖自定义 dir；脏 dir 不误拒外部目标。 */
+async function scenarioF(mod, t) {
+  const ws = freshDir('f-ws')
+  const customDir = freshDir('f-custom-dir')
+  const root = freshDir('f-root')
+  seedState(root, { Ws: { ...projectEntry(root, 'Ws', ws), dir: customDir } })
+  const store = mod.createStore({ root })
+  const target = path.join(customDir, 'deep', 'new')
+  let err = null
+  try {
+    await store.migrateRoot(target, () => {})
+  } catch (e) {
+    err = e
+  }
+  t('F1 直接 migrateRoot：目标在自定义 dir 内必须抛错', err?.code === 'TARGET_IN_REGISTERED_WORKSPACE',
+    `code=${err?.code} msg=${err?.message}`)
+  t('F2 拒绝早于 mkdir：自定义 dir 下没有创建深层目录', !fs.existsSync(path.join(customDir, 'deep')))
+
+  const dirtyRoot = freshDir('f-dirty-root')
+  seedState(dirtyRoot, {
+    NullDir: { name: 'NullDir', dir: null, cwd: ws },
+    BlankDir: { name: 'BlankDir', dir: '   ', cwd: null },
+    RelDir: { name: 'RelDir', dir: 'relative-project', cwd: null },
+  })
+  const dirtyStore = mod.createStore({ root: dirtyRoot })
+  const dst = tmpPath('f-dst')
+  let moved = null
+  let moveErr = null
+  try {
+    moved = await dirtyStore.migrateRoot(dst, () => {})
+  } catch (e) {
+    moveErr = e
+  }
+  t('F3 脏 dir（null/空白/相对）/ 未登记 cwd 时外部目标仍可迁移（空过语义，不误拒）',
+    moveErr === null && moved?.root === dst, `err=${moveErr?.message ?? ''}`)
+}
+
+/** G：R16-C27 复查（2026-12-29）——目标落在项目**默认数据目录** `<root>/<key>` 时，
+ * 该目录本来就在当前记忆根内部，应走 migrateRoot 根内守卫的
+ * 「新位置不能是当前记忆目录的子目录」报错路径（路由层 400 + 无 code +
+ * `迁移失败：`前缀），而不是被 C27 拒成 TARGET_IN_REGISTERED_WORKSPACE。
+ * 对照：真实 cwd 工作区、根外自定义 dir 仍必须被 C27 拒绝（不放宽边界）。 */
+async function scenarioG(mod, t) {
+  const ws1 = freshDir('g-ws1')
+  const ws2 = freshDir('g-ws2')
+  const customDir = freshDir('g-custom-dir')
+  const root1 = freshDir('g-root1')
+  seedState(root1, {
+    Ws: projectEntry(root1, 'Ws', ws1),
+    Cst: { ...projectEntry(root1, 'Cst', ws2), dir: customDir },
+  })
+
+  const f = makeFakeCtx()
+  const appliedAt = Date.now()
+  mod.apply(f.ctx, { root: root1 })
+  const st0 = await waitReady(f, appliedAt)
+  t(
+    'G0 准备：Ws 登记 cwd 工作区 + 默认 dir；Cst 登记根外自定义 dir',
+    st0.payload?.projects?.some(
+      (p) => p.key === 'Ws' && p.cwd === ws1 && p.dir === path.join(root1, 'Ws'),
+    ) && st0.payload?.projects?.some((p) => p.key === 'Cst' && p.dir === customDir),
+    JSON.stringify(st0.payload?.projects),
+  )
+
+  const watched1 = [
+    path.join(root1, 'state.json'),
+    path.join(root1, 'policy.md'),
+    path.join(root1, 'memory.db'),
+  ]
+  const hash1 = hashFiles(watched1)
+  const defaultDirTarget = path.join(root1, 'Ws')
+  const r = await raceCall(f.routes, '/api/dsh-memory/root/move', {
+    method: 'POST',
+    body: { root: defaultDirTarget },
+  })
+  t(
+    'G1 默认数据目录目标 → 400 + ok:false + 无 code（不是 TARGET_IN_REGISTERED_WORKSPACE）',
+    r.status === 400 && r.payload?.ok === false && r.payload?.code === undefined,
+    `status=${r.status} body=${JSON.stringify(r.payload)?.slice(0, 240)}`,
+  )
+  t(
+    'G1a 默认数据目录目标 → 错误走 migrateRoot 根内守卫（迁移失败 + 不能是当前记忆目录的子目录）',
+    typeof r.payload?.error === 'string' && r.payload.error.includes('迁移失败') &&
+      r.payload.error.includes('新位置不能是当前记忆目录的子目录') &&
+      !r.payload.error.includes('已登记工作区') &&
+      !r.payload.error.includes('TARGET_IN_REGISTERED_WORKSPACE'),
+    `error=${String(r.payload?.error ?? '').slice(0, 220)}`,
+  )
+  t(
+    'G1b 拒绝后默认数据目录没有被创建、源根文件逐字节未变',
+    !fs.existsSync(defaultDirTarget) && hashFiles(watched1) === hash1,
+  )
+
+  const dst1 = tmpPath('g-dst')
+  const rOk = await raceCall(f.routes, '/api/dsh-memory/root/move', {
+    method: 'POST',
+    body: { root: dst1 },
+  })
+  t(
+    'G6 同一实例上合法（工作区外）目标仍可迁移：200 + ok:true + root=dst',
+    rOk.status === 200 && rOk.payload?.ok === true && rOk.payload?.root === dst1,
+    `status=${rOk.status} body=${JSON.stringify(rOk.payload)?.slice(0, 240)}`,
+  )
+
+  const ws3 = freshDir('g-ws3')
+  const customDir2 = freshDir('g-custom-dir2')
+  const root2 = freshDir('g-root2')
+  seedState(root2, {
+    Ws: projectEntry(root2, 'Ws', ws3),
+    Cst: { ...projectEntry(root2, 'Cst', ws3), dir: customDir2 },
+  })
+  const store = mod.createStore({ root: root2 })
+  const state2Before = fs.readFileSync(path.join(root2, 'state.json'), 'utf8')
+
+  let err1 = null
+  try {
+    await store.migrateRoot(path.join(root2, 'Ws'), () => {})
+  } catch (e) {
+    err1 = e
+  }
+  t(
+    'G2 直接 migrateRoot：默认数据目录目标 → 「不能是当前记忆目录的子目录」，非 C27 code',
+    err1 !== null && err1.message === '新位置不能是当前记忆目录的子目录' &&
+      err1.code !== 'TARGET_IN_REGISTERED_WORKSPACE',
+    `msg=${err1?.message} code=${err1?.code}`,
+  )
+  let err2 = null
+  try {
+    await store.migrateRoot(ws3, () => {})
+  } catch (e) {
+    err2 = e
+  }
+  t(
+    'G3 对照：真实 cwd 工作区仍被 C27 拒绝（TARGET_IN_REGISTERED_WORKSPACE）',
+    err2?.code === 'TARGET_IN_REGISTERED_WORKSPACE',
+    `code=${err2?.code} msg=${err2?.message}`,
+  )
+  let err3 = null
+  try {
+    await store.migrateRoot(path.join(customDir2, 'nested'), () => {})
+  } catch (e) {
+    err3 = e
+  }
+  t(
+    'G4 对照：根外自定义 dir 仍被 C27 拒绝（TARGET_IN_REGISTERED_WORKSPACE）',
+    err3?.code === 'TARGET_IN_REGISTERED_WORKSPACE',
+    `code=${err3?.code} msg=${err3?.message}`,
+  )
+  t(
+    'G5 拒绝后默认数据目录未被创建、源 state 未变',
+    !fs.existsSync(path.join(root2, 'Ws')) &&
+      fs.readFileSync(path.join(root2, 'state.json'), 'utf8') === state2Before,
+  )
+}
+
+/** H：相对 dir 口径（2026-12-29 复查修复，复查记录 §3.1「C27 相对 dir」）。
+ * migrateRoot 对 entry.dir 的事实解析是**进程 cwd**（resolveRealPath(dir) →
+ * resolve(dir) 按 cwd、copyTree 直接 readdir 该相对路径），C27 必须保护
+ * 「迁移实际会搬的那条路径」，两个入口对同一 state 判定一致：
+ *   · 目标落进 cwd 口径路径 → C27 拒（TARGET_IN_REGISTERED_WORKSPACE）；
+ *   · 只落在旧口径 resolve(root, dir)（= 根内）里的目标 → 走 migrateRoot
+ *     根内守卫（「不能是当前记忆目录的子目录」），不被 C27 误拒；
+ *   · 合法迁移确实从 cwd 口径路径把项目文件搬走（行为级证明「实际搬的
+ *     就是这条路径」，与 C27 的保护范围同源）。
+ * 依赖父进程 spawn 时 cwd = TMP：相对 dir 解析产物全部在 TMP 内可清理。 */
+async function scenarioH(mod, t) {
+  const relDir = 'rel-deep/proj'
+  const cwdBased = path.resolve(process.cwd(), relDir)
+  const root = freshDir('h-root')
+  const rootBased = path.resolve(root, relDir)
+  fs.mkdirSync(path.join(cwdBased, 'sub'), { recursive: true })
+  fs.writeFileSync(path.join(cwdBased, 'marker.txt'), 'c27-rel-dir', 'utf8')
+  const rejectTarget = path.join(cwdBased, 'sub', 'deep')
+  // 预置**非空**目标（普通文件，不是迁移哨兵）：migrateRoot 的非空闸在
+  // C27 守卫**之后**（S6 已断言），所以
+  //   · 新口径：先被 C27 拒 → TARGET_IN_REGISTERED_WORKSPACE；
+  //   · 旧口径：C27 放行 → 被非空闸快速拒绝，不产生任何迁移副作用。
+  // ⚠️ 不能让旧口径真的开始迁移：弃跑的迁移（raceCall 超时后仍在后台跑）
+  //    与后续用例对同一 root/target 并发迁移时实测会卡死（2026-12-29）。
+  fs.mkdirSync(rejectTarget, { recursive: true })
+  fs.writeFileSync(path.join(rejectTarget, 'occupied.txt'), 'not-a-migrate-target', 'utf8')
+  seedState(root, { Rel: { name: 'Rel', dir: relDir, cwd: null } })
+  t(
+    'H0 前置：cwd 口径目录带标记文件；旧口径（根内）路径不存在；拒绝目标已置为非空',
+    fs.existsSync(path.join(cwdBased, 'marker.txt')) && !fs.existsSync(rootBased) &&
+      fs.existsSync(path.join(rejectTarget, 'occupied.txt')),
+  )
+
+  const f = makeFakeCtx()
+  const appliedAt = Date.now()
+  mod.apply(f.ctx, { root })
+  await waitReady(f, appliedAt)
+
+  const r = await raceCall(f.routes, '/api/dsh-memory/root/move', {
+    method: 'POST',
+    body: { root: rejectTarget },
+  })
+  t(
+    'H1 目标落在 cwd 口径（= migrateRoot 实际会搬的路径）内 → 400 + code TARGET_IN_REGISTERED_WORKSPACE',
+    r.status === 400 && r.payload?.ok === false && r.payload?.code === 'TARGET_IN_REGISTERED_WORKSPACE',
+    `status=${r.status} body=${JSON.stringify(r.payload)?.slice(0, 240)}`,
+  )
+
+  const store = mod.createStore({ root })
+  let err1 = null
+  try {
+    await store.migrateRoot(rejectTarget, () => {})
+  } catch (e) {
+    err1 = e
+  }
+  t(
+    'H2 直接 migrateRoot 对同一 state 判定一致：同样以 TARGET_IN_REGISTERED_WORKSPACE 拒绝',
+    err1?.code === 'TARGET_IN_REGISTERED_WORKSPACE',
+    `code=${err1?.code} msg=${err1?.message}`,
+  )
+
+  let err2 = null
+  try {
+    await store.migrateRoot(path.join(rootBased, 'inner'), () => {})
+  } catch (e) {
+    err2 = e
+  }
+  t(
+    'H3 只落在旧口径（根内 resolve(root, dir)）里的目标不被 C27 误拒：走根内守卫文案',
+    err2 !== null && err2.message === '新位置不能是当前记忆目录的子目录' &&
+      err2.code !== 'TARGET_IN_REGISTERED_WORKSPACE',
+    `code=${err2?.code} msg=${err2?.message}`,
+  )
+
+  const dst = tmpPath('h-dst')
+  let moved = null
+  let moveErr = null
+  try {
+    moved = await store.migrateRoot(dst, () => {})
+  } catch (e) {
+    moveErr = e
+  }
+  t(
+    'H4 合法迁移把项目从 cwd 口径路径搬进新根（marker.txt 到位 = 实际搬的就是这条路径）',
+    moveErr === null && moved?.root === dst &&
+      fs.existsSync(path.join(dst, 'Rel', 'marker.txt')),
+    `err=${moveErr?.message ?? ''}`,
+  )
+}
+
 /** 从真实源码按大括号配对抽出函数定义（跳过参数列表里的默认值对象）。 */
 function sliceFunction(src, signature) {
   const start = src.indexOf(signature)
@@ -554,22 +891,38 @@ function sourceAssertions(src, t) {
 
   t('S1 源码：C27 两个守卫函数存在', findSrc !== '' && assertSrc !== '')
   t(
-    'S2 源码：登记口径是 state.projects[...].cwd（不是 dir）',
-    /entry\?\.cwd/.test(findSrc) && !/entry\?\.dir/.test(findSrc),
+    'S2 源码：登记口径同时覆盖 cwd 与项目自定义 dir（cwd + dir）',
+    /entry\?\.cwd/.test(findSrc) && /entry\?\.dir/.test(findSrc),
   )
   t(
-    'S3 源码：词法 + realpath 两侧比较（cwd 与 target 都过 resolveRealPath）',
-    /isInside\(cwd, target\)/.test(findSrc) &&
-      /isInside\(resolveRealPath\(cwd\), targetReal\)/.test(findSrc) &&
+    'S3 源码：词法 + realpath 两侧比较（候选目录与 target 都过 resolveRealPath）',
+    /isInside\(candidate, target\)/.test(findSrc) &&
+      /isInside\(resolveRealPath\(candidate\), targetReal\)/.test(findSrc) &&
       /resolveRealPath\(target\)/.test(findSrc),
   )
   t(
-    'S4 源码：坏 cwd（非字符串 / 空 / 非绝对）被跳过，不误拒',
-    /typeof entry\?\.cwd === 'string'/.test(findSrc) && /!isAbsolute\(cwd\)/.test(findSrc),
+    // C27 相对 dir 口径（2026-12-29 复查修复）：与 migrateRoot 实际搬移同口径
+    // （进程 cwd），不再按 root 拼 —— 旧口径会漏保护真正被搬走的目录。
+    'S4 源码：坏 cwd / 坏 dir 被跳过；相对 dir 按进程 cwd 解析（与 migrateRoot 实际搬移同口径）',
+    /typeof entry\?\.cwd === 'string'/.test(findSrc) &&
+      /isAbsolute\(cwd\)/.test(findSrc) &&
+      /typeof entry\?\.dir === 'string'/.test(findSrc) &&
+      /const dir = resolve\(rawDir\)/.test(findSrc) &&
+      !/resolve\(root, rawDir\)/.test(findSrc),
   )
   t(
     'S5 源码：拒绝错误带 code TARGET_IN_REGISTERED_WORKSPACE',
     assertSrc.includes("error.code = 'TARGET_IN_REGISTERED_WORKSPACE'"),
+  )
+  t(
+    'S10 源码：拒绝消息使用命中路径（cwd 或自定义 dir）',
+    /\$\{hit\.dir \?\? hit\.cwd\}/.test(assertSrc),
+  )
+  t(
+    'S11 源码：默认数据目录 <root>/<key> 不作工作区候选（词法+realpath 双等于默认位置才跳过）',
+    /const defaultDir = resolve\(root, key\)/.test(findSrc) &&
+      /dir === defaultDir && resolveRealPath\(dir\) === defaultDir/.test(findSrc) &&
+      /!isDefaultDataDir && !candidates\.includes\(dir\)/.test(findSrc),
   )
 
   const migGuardAt = migrateSrc.indexOf('await assertRootTargetOutsideWorkspaces(nextRoot)')
@@ -612,7 +965,7 @@ function sourceAssertions(src, t) {
 // 正式运行：干净源码
 // ======================================================================
 console.log('=== C27 /root/move 目标落在已登记工作区内部必须拒绝（硬约束 14 / D04 A）===')
-for (const scenario of [scenarioA, scenarioB, scenarioC, scenarioD]) {
+for (const scenario of [scenarioA, scenarioB, scenarioC, scenarioD, scenarioE, scenarioF, scenarioG, scenarioH]) {
   try {
     await scenario(cleanMod, check)
   } catch (e) {
@@ -655,19 +1008,19 @@ const MUTATIONS = [
     edits: [
       {
         from:
-          '      if (isInside(cwd, target) || isInside(resolveRealPath(cwd), targetReal)) {\n',
-        to: '      if (isInside(cwd, target)) {\n',
+          '      if (isInside(candidate, target) || isInside(resolveRealPath(candidate), targetReal)) {\n',
+        to: '      if (isInside(candidate, target)) {\n',
       },
     ],
   },
   {
     name: 'M4',
-    desc: 'helper 误读 entry.dir 而不是 entry.cwd → 场景 B 变红',
-    scenario: scenarioB,
+    desc: '去掉项目自定义 dir 候选（只留 cwd）→ 场景 E（自定义 dir）变红',
+    scenario: scenarioE,
     edits: [
       {
-        from: "      const cwd = typeof entry?.cwd === 'string' ? entry.cwd.trim() : ''\n",
-        to: "      const cwd = typeof entry?.dir === 'string' ? entry.dir.trim() : ''\n",
+        from: '          if (!isDefaultDataDir && !candidates.includes(dir)) candidates.push(dir)\n',
+        to: '          void 0\n',
       },
     ],
   },
@@ -698,8 +1051,10 @@ const MUTATIONS = [
       {
         from:
           "      const cwd = typeof entry?.cwd === 'string' ? entry.cwd.trim() : ''\n" +
-          "      if (cwd === '' || !isAbsolute(cwd)) continue\n",
-        to: '      const cwd = entry?.cwd\n',
+          "      const rawDir = typeof entry?.dir === 'string' ? entry.dir.trim() : ''\n" +
+          '      const candidates = []\n' +
+          "      if (cwd !== '' && isAbsolute(cwd)) candidates.push(cwd)\n",
+        to: '      const cwd = entry?.cwd\n      const candidates = [cwd]\n',
       },
     ],
   },
@@ -710,9 +1065,35 @@ const MUTATIONS = [
     edits: [
       {
         from:
-          '      if (isInside(cwd, target) || isInside(resolveRealPath(cwd), targetReal)) {\n',
+          '      if (isInside(candidate, target) || isInside(resolveRealPath(candidate), targetReal)) {\n',
         to:
-          '      if (target !== cwd && (isInside(cwd, target) || isInside(resolveRealPath(cwd), targetReal))) {\n',
+          '      if (target !== candidate && (isInside(candidate, target) || isInside(resolveRealPath(candidate), targetReal))) {\n',
+      },
+    ],
+  },
+  {
+    name: 'M8',
+    desc: '去掉默认数据目录跳过（默认 dir 又被当成工作区）→ 场景 G 变红',
+    scenario: scenarioG,
+    edits: [
+      {
+        from:
+          '          const defaultDir = resolve(root, key)\n' +
+          '          const isDefaultDataDir = dir === defaultDir && resolveRealPath(dir) === defaultDir\n' +
+          '          if (!isDefaultDataDir && !candidates.includes(dir)) candidates.push(dir)\n',
+        to: '          if (!candidates.includes(dir)) candidates.push(dir)\n',
+      },
+    ],
+  },
+  {
+    name: 'M9',
+    desc: '相对 dir 改回按 root 解析（旧口径，C27 与 migrateRoot 判定分叉）→ 场景 H 变红',
+    scenario: scenarioH,
+    edits: [
+      {
+        from: '          const dir = resolve(rawDir)\n',
+        to:
+          '          const dir = isAbsolute(rawDir) ? resolve(rawDir) : resolve(root, rawDir)\n',
       },
     ],
   },

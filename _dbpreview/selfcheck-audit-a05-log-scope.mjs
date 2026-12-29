@@ -2,6 +2,10 @@
  * A05 回归（行为级 + 变异自证）：`/log` 必须有「已登记项目的 cwd」或「显式合法 scope」，
  * 补记 `scope=null` 不入队；删掉 `process.cwd()` 回落，杜绝凭空造出假 scope（硬约束 15）。
  *
+ * R04（A05 写入通道）四点：① `log.ps1` 模板 cwd 取脚本父目录；② `/log` 在 state 不可读时
+ * 返回 503 + retryable（可读但未登记仍 400）；③ `registerProject` 对四个 source 都执行并加
+ * cwd 闸门；④ state 不可读时补记入队标 `scopePending` 并在执行时延迟解析 scope。
+ *
  * ## 测什么（全部执行从源码抽出的真实代码，不抄逻辑）
  *
  *   A. 真实 `/log` handler：cwd 缺失/非字符串/空串/纯空白/根目录/不存在/文件/未登记目录 → 400；
@@ -16,12 +20,21 @@
  *      诊断且 enqueue 调用数 0；有合法 scope → 正常入队且 task 带固化 scope/cwd。
  *   F. 真实 `runBackfillTask`：task.scope 非法 → 不 POST、`backfill-skip-no-scope`、
  *      `{ ok:false, retryable:false }`；合法 → POST body 带固化 scope/cwd。
+ *   H. R04②：真实 `/log` handler 在 `readStateSync` 抛错时 → 503 + retryable + `log-state-FAILED`。
+ *   I. R04④：真实 `turn/end` 在 state 不可读时入队 `scopePending:true` + `cwd`；真实
+ *      `runBackfillTask` 执行时解析 scope，仍不可读 → `retryable:true`，可读未登记 → 永久跳过；
+ *      `scheduleBackfillRetry` 上限 2 / 延迟 60s。
+ *   J. R04①：`WORKSPACE_LOG_PS1` 模板 cwd 取 `Split-Path -Parent $PSScriptRoot`，
+ *      从子目录真跑 PowerShell 验证请求体 cwd 为工作区根；兜底命令不动。
+ *   K. R04③：真实 `agent/created` 处理器对四个 source 都登记项目（cwd 非空字符串 + 是目录
+ *      两道闸门，只在未登记时写，隔天整理提醒仍只在 startup），并留 diag 记录命中/跳过。
  *
  * ## 变异自证
  *
  * 在系统临时目录的 `index.js` 副本上分别改回旧行为（恢复 process.cwd 回落、
  * 删掉 state.projects[key] 存在检查、删掉 scope=null 不入队守卫、
- * 放宽非法 scope 校验、删掉 runBackfillTask 的 scope 守卫），断言每次必须红 ≥1 条。
+ * 放宽非法 scope 校验、删掉 runBackfillTask 的 scope 守卫、R04 四点各一条变异），
+ * 断言每次必须红 ≥1 条。
  * 用完即删临时目录。
  *
  * 安全边界：全程临时目录，不访问 `D:\dsh-fatfishdream-memory`、不写 memory.db、
@@ -168,6 +181,32 @@ function extractTurnEndBody(masked, src) {
   return src.slice(open, end + 1)
 }
 
+/** 抽出 `safeOn('agent/created', async (...) => { ... })` 的函数体文本。 */
+function extractAgentCreatedBody(masked, src) {
+  const at = src.indexOf("safeOn('agent/created'")
+  if (at < 0) throw new Error("源码里找不到 safeOn('agent/created'")
+  const arrow = masked.indexOf('=>', at)
+  if (arrow < 0) throw new Error('agent/created 监听器找不到箭头')
+  const open = masked.indexOf('{', arrow)
+  const end = braceEnd(masked, open)
+  if (end < 0) throw new Error('agent/created 监听器括号没配对')
+  return src.slice(open, end + 1)
+}
+
+/** 抽出顶层模板字面量常量的运行时真实值（不是源码文本）。 */
+function extractConstValue(src, name) {
+  const marker = `const ${name} = \``
+  const at = src.indexOf(marker)
+  if (at < 0) throw new Error(`找不到 ${marker}`)
+  let i = at + marker.length
+  for (; i < src.length; i++) {
+    if (src[i] === '\\') { i++; continue }
+    if (src[i] === '`') break
+  }
+  if (i >= src.length) throw new Error(`找不到 ${name} 的收尾反引号`)
+  return new Function(`return ${src.slice(at + `const ${name} = `.length, i + 1)}`)()
+}
+
 /** 剥掉注释（只用于源码锚点断言，防止注释里的旧写法造成假红/假绿）。 */
 function stripComments(text) {
   return text
@@ -237,6 +276,13 @@ async function runChild(config) {
   const logHandlerExpr = extractLogHandlerExpr(masked, src)
   const backfillExpr = extractConstExpr(masked, src, 'runBackfillTask')
   const turnEndBody = extractTurnEndBody(masked, src)
+  const agentCreatedBody = extractAgentCreatedBody(masked, src)
+  const enqueueExpr = extractConstExpr(masked, src, 'enqueueBackfill')
+  const scheduleRetryExpr = extractConstExpr(masked, src, 'scheduleBackfillRetry')
+  const pumpExpr = extractConstExpr(masked, src, 'pumpBackfill')
+  const registerProjectDecl = extractFunctionDecl(masked, src, 'registerProject')
+  const BACKFILL_RETRY_MAX = Number(/const BACKFILL_RETRY_MAX = (\d+)/.exec(masked)?.[1] ?? NaN)
+  const BACKFILL_RETRY_DELAY_MS = Number(/const BACKFILL_RETRY_DELAY_MS = (\d+)/.exec(masked)?.[1] ?? NaN)
   // A06：/log 记账收口到 apply 内的 recordTurnLogWrite，随 handler 一起注入同一闭包
   const recordTurnLogWriteExpr = extractFunctionDecl(masked, src, 'recordTurnLogWrite')
 
@@ -252,7 +298,7 @@ async function runChild(config) {
   const makeBackfill = new Function(
     'diag', 'generateBackfillText', 'resolveLocalBaseUrl', 'fetch', 'AbortSignal',
     'BACKFILL_POST_TIMEOUT_MS', 'Date', 'validateLogScopeName',
-    'BACKFILL_AUTH_HEADER', 'BACKFILL_NONCE',
+    'BACKFILL_AUTH_HEADER', 'BACKFILL_NONCE', 'store', 'readStateSync',
     `"use strict";\nreturn (${backfillExpr})`,
   )
   const makeTurnEnd = new Function(
@@ -261,6 +307,21 @@ async function runChild(config) {
     'backfillBusy', 'pumpBackfill', 'setTimeout', 'logger', 'validateLogScopeName',
     'cleanupSessionTurnState',
     `"use strict";\nreturn async (session, event) => ${turnEndBody}`,
+  )
+  const makeAgentCreated = new Function(
+    'restrictWaitAgent', 'ensureWorkspaceScripts', 'diag', 'store', 'isDirectoryPath',
+    'config', 'localDay', 'dbStoreExists', 'dbStore', 'logger', 'daysBetween', 'safePushMessage',
+    `"use strict";\nreturn async ({ agent, source }) => ${agentCreatedBody}`,
+  )
+  const makeRetryHarness = new Function(
+    'diag', 'Date', 'BACKFILL_RETRY_MAX', 'BACKFILL_RETRY_DELAY_MS',
+    'backfillQueue', 'backfillDone', 'BACKFILL_QUEUE_LIMIT', 'backfillBusy',
+    'releaseBackfillKey', 'trimBackfillDone', 'pumpBackfill',
+    `"use strict";\nconst enqueueBackfill = ${enqueueExpr}\nconst scheduleBackfillRetry = ${scheduleRetryExpr}\nreturn { enqueueBackfill, scheduleBackfillRetry, releaseBackfillKey }`,
+  )
+  const makeRegisterProject = new Function(
+    'serialize', 'readState', 'writeState', 'resolveProjectKey', 'resolve',
+    `"use strict";\n${registerProjectDecl}\nreturn registerProject`,
   )
 
   const registeredDir = path.join(root, 'proj-registered')
@@ -300,6 +361,7 @@ async function runChild(config) {
       body = {},
       state = makeState(),
       appendLog = (scope, text) => ({ id: 77, project: scope, bytes: text.length, summary: '摘要' }),
+      readStateSyncImpl = null,
     } = opts
     const diags = []
     const out = { status: null, payload: null }
@@ -323,7 +385,7 @@ async function runChild(config) {
       isDirectoryPath,
       validateLogScopeName,
       store,
-      () => state,
+      readStateSyncImpl ?? (() => state),
       () => {},
       { appendLog: wrappedAppend },
       new Map(), new Map(), new Map(), new Map(),
@@ -347,6 +409,7 @@ async function runChild(config) {
       cwd = null,
       state = makeState(),
       enqueueImpl = null,
+      readStateSyncImpl = null,
     } = opts
     const diags = []
     const enqueued = []
@@ -365,7 +428,7 @@ async function runChild(config) {
       new Map(), new Map(),
       () => ({ userText: '本轮用户正文', assistantText: '本轮助手回复' }),
       store,
-      () => state,
+      readStateSyncImpl ?? (() => state),
       enqueueBackfill,
       queue,
       false,
@@ -381,7 +444,12 @@ async function runChild(config) {
     ).then(() => ({ diags, enqueued, queue, timers }))
   }
 
-  function callBackfill(task) {
+  function callBackfill(task, opts = {}) {
+    const {
+      state = makeState(),
+      readStateSyncImpl = null,
+      store = makeStore(state),
+    } = opts
     const diags = []
     const posts = []
     const fn = makeBackfill(
@@ -398,6 +466,8 @@ async function runChild(config) {
       validateLogScopeName,
       BACKFILL_AUTH_HEADER,
       A05_TEST_NONCE,
+      store,
+      readStateSyncImpl ?? (() => state),
     )
     return fn(task).then((out) => ({ out, diags, posts }))
   }
@@ -604,11 +674,293 @@ async function runChild(config) {
       !/process\.cwd\(\)/.test(stripComments(logHandlerExpr)), '存在回落 = A05 未修')
     eq('G2 /log cwd 分支单独检查 state.projects[resolved.key]',
       /state\?\.projects\?\.\[resolved\.key\]/.test(logHandlerExpr), '缺它 = 未登记目录会造出假 scope')
-    eq('G3 turn/end 有 scope=null 不入队守卫',
-      /if \(!registered \|\| !validateLogScopeName\(scope\)\)/.test(turnEndBody), '')
+    eq('G3 turn/end state 不可读时标 scopePending 入队、可读但跳过时留痕',
+      /scopePending = true/.test(turnEndBody) && /if \(skipReason !== null\)/.test(turnEndBody), '')
     eq('G4 路由切片非空', routeSeg.length > 1000, String(routeSeg.length))
     eq('G5 turn/end 单独检查 state.projects[resolved.key]',
       /state\?\.projects\?\.\[resolved\.key\]/.test(turnEndBody), '缺它 = 补记侧仍会造出假 scope')
+    eq('G6 /log 在 readStateSync 抛错时返回 503 + retryable（不是 400）',
+      /diag\('log-state-FAILED'/.test(logHandlerExpr) &&
+      /return json\(res, 503, \{[\s\S]{0,200}retryable:\s*true/.test(logHandlerExpr), '')
+    eq('G7 runBackfillTask 对 scopePending 的任务延迟解析 scope',
+      /if \(task\?\.scopePending === true\)/.test(backfillExpr) &&
+      /readStateSync\(store\)/.test(backfillExpr), '')
+    eq('G8 agent/created 在 source 闸门之前调用 registerProject 且带 isDirectoryPath 闸门',
+      agentCreatedBody.indexOf('store.registerProject') < agentCreatedBody.indexOf("source !== 'startup'") &&
+      /isDirectoryPath\(headerCwd\)/.test(agentCreatedBody), '')
+  }
+
+  // ============================================================
+  // H：R04② /log 区分「state 不可读」与「未登记」
+  // ============================================================
+  console.log(`\n=== H：/log state 不可读 → 503 + retryable（${label}）===`)
+  {
+    const r = await callLog({
+      body: { text: 'H state 损坏', cwd: registeredDir },
+      readStateSyncImpl: () => { throw new Error('state.json 损坏(...)') },
+    })
+    eq('H1 readStateSync 抛错 → 503 + ok:false + retryable:true',
+      r.status === 503 && r.payload?.ok === false && r.payload?.retryable === true,
+      `status=${r.status} payload=${JSON.stringify(r.payload)}`)
+    eq('H1 错误文案为「state.json 暂时不可读，请稍后重试」',
+      r.payload?.error === 'state.json 暂时不可读，请稍后重试', String(r.payload?.error))
+    eq('H1 保留 log-state-FAILED 诊断且不写入',
+      r.diags.some((d) => d.stage === 'log-state-FAILED') && r.appendCalls.length === 0,
+      `diags=${JSON.stringify(r.diags.map((d) => d.stage))} writes=${r.appendCalls.length}`)
+
+    const r2 = await callLog({ body: { text: 'H state 可读但未登记', cwd: unregisteredDir } })
+    eq('H2 state 可读但 key 未登记 → 仍 400 且不是 retryable',
+      r2.status === 400 && r2.payload?.retryable !== true &&
+      !r2.diags.some((d) => d.stage === 'log-state-FAILED') && r2.appendCalls.length === 0,
+      `status=${r2.status} payload=${JSON.stringify(r2.payload)}`)
+
+    const r3 = await callLog({ body: { text: 'H state 恢复', cwd: registeredDir } })
+    eq('H3 state 恢复后已登记 cwd → 200 正常写入',
+      r3.status === 200 && r3.appendCalls.length === 1,
+      `status=${r3.status} writes=${r3.appendCalls.length}`)
+  }
+
+  // ============================================================
+  // I：R04④ 补记延迟解析 scope
+  // ============================================================
+  console.log(`\n=== I：补记延迟解析 scope（${label}）===`)
+  {
+    const brokenState = () => { throw new Error('state.json 损坏(...)') }
+
+    const r1 = await callTurnEnd({ cwd: registeredDir, readStateSyncImpl: brokenState })
+    eq('I1 turn/end state 不可读 → 不丢弃、入队 1 条',
+      r1.enqueued.length === 1 &&
+      !r1.diags.some((d) => d.stage === 'backfill-skip-no-scope') &&
+      r1.diags.some((d) => d.stage === 'backfill-state-FAILED'),
+      `enqueued=${r1.enqueued.length} diags=${JSON.stringify(r1.diags.map((d) => d.stage))}`)
+    eq('I1 task 标 scopePending:true + cwd、scope 暂为空',
+      r1.enqueued[0]?.scopePending === true &&
+      r1.enqueued[0]?.cwd === registeredDir &&
+      r1.enqueued[0]?.scope === null,
+      JSON.stringify(r1.enqueued[0] ?? null))
+
+    const r2 = await callTurnEnd({ cwd: unregisteredDir })
+    eq('I2 state 可读但未登记 → 仍永久跳过（不造假 scope）',
+      r2.enqueued.length === 0 && r2.diags.some((d) => d.stage === 'backfill-skip-no-scope' &&
+        d.detail?.reason === 'unregistered-cwd'),
+      `enqueued=${r2.enqueued.length} diags=${JSON.stringify(r2.diags.map((d) => d.stage))}`)
+
+    const pendingTask = {
+      key: 'sid-a05-001:7', sessionId: 'sid-a05-001', turn: 7,
+      scope: null, scopePending: true, cwd: registeredDir,
+      topic: '开发日志', userText: '用户', assistantText: '助手', enqueuedAt: 1,
+    }
+    const b1 = await callBackfill(pendingTask, { readStateSyncImpl: brokenState })
+    eq('I3 runBackfillTask 执行时 state 仍不可读 → 不 POST 且 retryable:true',
+      b1.posts.length === 0 && b1.out?.ok === false && b1.out?.retryable === true &&
+      b1.diags.some((d) => d.stage === 'backfill-state-FAILED'),
+      `posts=${b1.posts.length} out=${JSON.stringify(b1.out)}`)
+
+    const b2 = await callBackfill(pendingTask)
+    eq('I4 runBackfillTask 执行时 state 已恢复 → 解析 scope 并 POST',
+      b2.posts.length === 1 && b2.out?.ok === true &&
+      b2.posts[0].body.scope === 'proj-registered' && b2.posts[0].body.cwd === registeredDir,
+      `posts=${JSON.stringify(b2.posts[0]?.body ?? null)} out=${JSON.stringify(b2.out)}`)
+
+    const b3 = await callBackfill({ ...pendingTask, cwd: unregisteredDir })
+    eq('I5 runBackfillTask 执行时 state 可读但未登记 → 永久跳过（retryable:false）',
+      b3.posts.length === 0 && b3.out?.ok === false && b3.out?.retryable === false &&
+      b3.diags.some((d) => d.stage === 'backfill-skip-no-scope' &&
+        d.detail?.reason === 'unregistered-cwd'),
+      `posts=${b3.posts.length} out=${JSON.stringify(b3.out)}`)
+
+    const b4 = await callBackfill({ ...pendingTask, cwd: renamedDir })
+    eq('I6 延迟解析取 state.projects[key].scope（改名项目 scope ≠ 目录名）',
+      b4.posts.length === 1 && b4.posts[0].body.scope === 'renamed-scope',
+      `posts=${JSON.stringify(b4.posts[0]?.body ?? null)}`)
+
+    eq('I7 重试上限 2 / 延迟 60000ms 与既有常量一致',
+      BACKFILL_RETRY_MAX === 2 && BACKFILL_RETRY_DELAY_MS === 60000,
+      `max=${BACKFILL_RETRY_MAX} delay=${BACKFILL_RETRY_DELAY_MS}`)
+    eq('I8 pumpBackfill 对 retryable:true 调 releaseBackfillKey + scheduleBackfillRetry',
+      /if \(!outcome\.ok && outcome\.retryable === true\) \{[\s\S]{0,120}releaseBackfillKey\(task\.key\)[\s\S]{0,120}scheduleBackfillRetry\(task\)/.test(pumpExpr), '')
+
+    // 真跑 scheduleBackfillRetry（假时钟）：验证 attempts 上限与 60s 延迟
+    const retryDiags = []
+    const retryQueue = []
+    const retryDone = new Set()
+    let now = 1000000
+    const fakeDate = { now: () => now }
+    const rh = makeRetryHarness(
+      (stage, detail) => retryDiags.push({ stage, detail }),
+      fakeDate, BACKFILL_RETRY_MAX, BACKFILL_RETRY_DELAY_MS,
+      retryQueue, retryDone, 20, false,
+      (key) => retryDone.delete(key), () => {}, async () => {},
+    )
+    const baseTask = { ...pendingTask, attempts: 0 }
+    rh.scheduleBackfillRetry(baseTask)
+    eq('I9 首次可重试失败 → 入队 attempts=1 / notBefore=now+60000 / backfill-retry',
+      retryQueue.length === 1 && retryQueue[0].attempts === 1 &&
+      retryQueue[0].notBefore === now + BACKFILL_RETRY_DELAY_MS &&
+      retryDiags.some((d) => d.stage === 'backfill-retry' && d.detail?.delay === 60000),
+      JSON.stringify({ queue: retryQueue, diags: retryDiags }))
+    const t1 = retryQueue.shift()
+    rh.releaseBackfillKey(t1.key)
+    rh.scheduleBackfillRetry(t1)
+    eq('I10 第二次可重试失败 → 入队 attempts=2',
+      retryQueue.length === 1 && retryQueue[0].attempts === 2, JSON.stringify(retryQueue))
+    const t2 = retryQueue.shift()
+    rh.releaseBackfillKey(t2.key)
+    rh.scheduleBackfillRetry(t2)
+    eq('I11 达到上限 → backfill-gave-up、不再入队',
+      retryQueue.length === 0 && retryDiags.some((d) => d.stage === 'backfill-gave-up'),
+      JSON.stringify(retryDiags))
+  }
+
+  // ============================================================
+  // J：R04① log.ps1 模板从脚本所在目录取 cwd（子目录执行）
+  // ============================================================
+  console.log(`\n=== J：log.ps1 子目录执行（${label}）===`)
+  {
+    const ps1 = extractConstValue(src, 'WORKSPACE_LOG_PS1')
+    const tpl = extractConstValue(src, 'POLICY_TEMPLATE')
+    eq('J1 模板首字符仍是 UTF-8 BOM（\\uFEFF）', ps1.charCodeAt(0) === 0xFEFF,
+      `charCode=${ps1.charCodeAt(0)}`)
+    eq('J2 模板 cwd 取 (Split-Path -Parent $PSScriptRoot)',
+      /\$body = @\{ text = \$Text; cwd = \(Split-Path -Parent \$PSScriptRoot\); sessionId = \$env:DSH_SESSION_ID \}/.test(ps1),
+      (ps1.match(/^\$body = .*$/m) ?? ['(missing)'])[0])
+    eq('J3 模板不再用 (Get-Location).Path',
+      !ps1.includes('(Get-Location).Path'), '')
+    eq('J4 POLICY_TEMPLATE 兜底命令未动（b10 契约）',
+      /cwd\s*=\s*\(Get-Location\)\.Path/.test(tpl), '')
+    eq('J5 usageLines 兜底命令未动（b10 契约）',
+      src.includes("cwd=(Get-Location).Path;sessionId=$env:DSH_SESSION_ID"), '')
+
+    const ws = path.join(root, 'r04-ws')
+    const scriptDir = path.join(ws, '.dsh-fatfishdream-memory')
+    const sub = path.join(ws, 'sub', 'deep')
+    fs.mkdirSync(scriptDir, { recursive: true })
+    fs.mkdirSync(sub, { recursive: true })
+    const scriptPath = path.join(scriptDir, 'log.ps1')
+    fs.writeFileSync(scriptPath, ps1, 'utf8')
+    const harness = path.join(root, 'r04-run.ps1')
+    const capture = path.join(root, 'r04-capture.json')
+    const stub = [
+      'function Invoke-RestMethod {',
+      '  param([string]$Uri, [string]$Method, [string]$ContentType, [object]$Body)',
+      '  $b = [byte[]]$Body',
+      "  [System.IO.File]::WriteAllText('" + capture.replace(/\\/g, '\\\\') + "', [System.Text.Encoding]::UTF8.GetString($b), [System.Text.UTF8Encoding]::new($false))",
+      '}',
+      '',
+    ].join('\n')
+    fs.writeFileSync(harness, '\uFEFF' + stub + `& '${scriptPath}' 'R04子目录写入'\n`, 'utf8')
+    let posted = null
+    let powerShellErr = 'no powershell.exe'
+    for (const shell of ['powershell.exe', 'pwsh']) {
+      const r = runCaptured(
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', harness],
+        {
+          execPath: shell,
+          cwd: sub,
+          env: { ...process.env, DSH_WEB_URL: 'http://127.0.0.1:9', DSH_SESSION_ID: 'r04-subdir' },
+          timeout: 30000,
+        },
+      )
+      if (r.error) { powerShellErr = `${shell}: ${r.error?.message ?? r.error}`; continue }
+      if (fs.existsSync(capture)) {
+        try { posted = JSON.parse(fs.readFileSync(capture, 'utf8')) } catch { /* 下面断言给详情 */ }
+      }
+      powerShellErr = `${shell} exit=${r.status} stdout=${r.stdout.slice(0, 240)} stderr=${r.stderr.slice(0, 160)}`
+      if (posted) break
+    }
+    eq('J6 从子目录真跑 log.ps1：请求体 cwd 为工作区根',
+      !!posted && String(posted.cwd ?? '').toLowerCase() === ws.toLowerCase(),
+      `cwd=${posted?.cwd} ws=${ws} (${powerShellErr})`)
+    eq('J7 请求体 text/sessionId 保持正常（UTF-8 字节）',
+      posted?.text === 'R04子目录写入' && posted?.sessionId === 'r04-subdir',
+      JSON.stringify(posted))
+  }
+
+  // ============================================================
+  // K：R04③ agent/created 四个 source 都登记项目（带两道闸门）
+  // ============================================================
+  console.log(`\n=== K：agent/created 项目登记（${label}）===`)
+  {
+    function callAgentCreated({ source = 'startup', cwd, stateProjects = {} }) {
+      const diags = []
+      const regCalls = []
+      const pushes = []
+      const writes = []
+      const stateObj = { version: 2, lastConsolidate: null, projects: stateProjects }
+      const registerProject = makeRegisterProject(
+        async (fn) => fn(),
+        async () => stateObj,
+        async (s) => { writes.push(s) },
+        (c, st) => {
+          if (typeof c !== 'string' || c.trim() === '') return undefined
+          const key = path.basename(c)
+          if (key === '' || path.parse(c).root === c) return undefined
+          return { key, name: key, scope: st?.projects?.[key]?.scope ?? key, dir: key }
+        },
+        path.resolve,
+      )
+      const store = {
+        async ensurePolicyFile() { return false },
+        async readState() { return stateObj },
+        async registerProject(c) {
+          regCalls.push(c)
+          return registerProject(c)
+        },
+      }
+      const fn = makeAgentCreated(
+        () => {},
+        async () => false,
+        (stage, detail) => diags.push({ stage, detail }),
+        store,
+        isDirectoryPath,
+        { consolidateDays: 7 },
+        () => '2026-12-29',
+        () => false,
+        {},
+        { warn() {} },
+        () => 99,
+        (_agent, msg) => pushes.push(msg),
+      )
+      return fn({
+        agent: { id: 'a04', session: { header: cwd === undefined ? {} : { cwd } } },
+        source,
+      }).then(() => ({ diags, regCalls, pushes, stateProjects, writes }))
+    }
+
+    for (const source of ['startup', 'resume', 'clear', 'compact']) {
+      const r = await callAgentCreated({ source, cwd: registeredDir })
+      eq(`K1 ${source} 触发 registerProject(cwd)`,
+        r.regCalls.length === 1 && r.regCalls[0] === registeredDir,
+        `calls=${JSON.stringify(r.regCalls)}`)
+      eq(`K1 ${source} 留 diag 记录 cwd 命中/跳过`,
+        r.diags.some((d) => d.stage === 'agent-created-register-project' &&
+          d.detail?.hit === true && d.detail?.cwd === registeredDir),
+        JSON.stringify(r.diags))
+      eq(`K1 ${source} 隔天整理提醒${source === 'startup' ? '触发' : '不触发'}`,
+        r.pushes.length === (source === 'startup' ? 1 : 0),
+        `pushes=${r.pushes.length}`)
+    }
+
+    for (const [name, cwd] of [
+      ['cwd 缺失', undefined],
+      ['cwd 空串', ''],
+      ['cwd 纯空白', '   '],
+      ['cwd 非字符串', 123],
+      ['cwd 不存在', path.join(root, 'no-such-dir')],
+      ['cwd 是文件路径', filePath],
+    ]) {
+      const r = await callAgentCreated({ source: 'resume', cwd })
+      eq(`K2 闸门跳过（${name}）→ 不调 registerProject 且 diag 标 skipped`,
+        r.regCalls.length === 0 &&
+        r.diags.some((d) => d.stage === 'agent-created-register-project' && d.detail?.skipped === true),
+        `calls=${JSON.stringify(r.regCalls)} diags=${JSON.stringify(r.diags)}`)
+    }
+
+    const existing = { 'proj-registered': { name: 'proj-registered', cwd: registeredDir, scope: 'keep-me' } }
+    const r3 = await callAgentCreated({ source: 'compact', cwd: registeredDir, stateProjects: existing })
+    eq('K3 已登记映射不被覆盖（只在 key === undefined 时写）',
+      r3.stateProjects['proj-registered'].scope === 'keep-me' && r3.writes.length === 0,
+      `state=${JSON.stringify(r3.stateProjects)} writes=${r3.writes.length}`)
   }
 
   return results
@@ -661,7 +1013,8 @@ try {
     for (const line of real.stdout.split('\n')) {
       if (line.startsWith('=== A') || line.startsWith('=== B') || line.startsWith('=== C') ||
           line.startsWith('=== D') || line.startsWith('=== E') || line.startsWith('=== F') ||
-          line.startsWith('=== G')) console.log(line)
+          line.startsWith('=== G') || line.startsWith('=== H') || line.startsWith('=== I') ||
+          line.startsWith('=== J') || line.startsWith('=== K')) console.log(line)
     }
   }
   console.log(`  真实源码行为断言：PASS=${real.results.length - realRed.length} FAIL=${realRed.length}`)
@@ -683,8 +1036,8 @@ try {
       to: 'if (!resolved?.key) {',
     },
     {
-      label: 'M3 删掉 turn/end 的 scope=null 不入队守卫',
-      from: 'if (!registered || !validateLogScopeName(scope)) {',
+      label: 'M3 删掉 turn/end 的未登记/非法 scope 跳过守卫',
+      from: 'if (skipReason !== null) {',
       to: 'if (false) {',
     },
     {
@@ -699,8 +1052,28 @@ try {
     },
     {
       label: 'M6 删掉 turn/end 的已登记检查（退回 resolveProjectKey 造 scope）',
-      from: '      const registered = resolved?.key !== undefined && state?.projects?.[resolved.key] !== undefined\n      const scope = registered ? resolved.scope : null\n      if (!registered || !validateLogScopeName(scope)) {',
-      to: '      const scope = resolved?.scope ?? null\n      if (!validateLogScopeName(scope)) {',
+      from: "        const registered = resolved?.key !== undefined && state?.projects?.[resolved.key] !== undefined\n        scope = registered ? resolved.scope : null\n        if (!registered) skipReason = 'unregistered-cwd'",
+      to: "        scope = resolved?.scope ?? null\n        if (!validateLogScopeName(scope)) skipReason = 'invalid-scope'",
+    },
+    {
+      label: 'M7 R04②：/log 在 readStateSync 抛错时退回 400（不可重试）',
+      from: "                return json(res, 503, {\n                  ok: false,\n                  retryable: true,\n                  error: 'state.json 暂时不可读，请稍后重试',\n                  scopeFrom,\n                })",
+      to: '                state = { version: 2, lastConsolidate: null, projects: {} }',
+    },
+    {
+      label: 'M8 R04④：turn/end 在 state 不可读时退回直接丢弃',
+      from: '      if (stateUnreadable) {\n        scopePending = true\n      } else {',
+      to: '      if (stateUnreadable) {\n        scopePending = false\n      } else {',
+    },
+    {
+      label: 'M9 R04①：log.ps1 模板 cwd 改回 Get-Location',
+      from: 'cwd = (Split-Path -Parent $PSScriptRoot)',
+      to: 'cwd = (Get-Location).Path',
+    },
+    {
+      label: 'M10 R04③：registerProject 退回只在 startup 执行',
+      from: "    const headerCwd = agent?.session?.header?.cwd",
+      to: "    const headerCwd = source === 'startup' ? agent?.session?.header?.cwd : undefined",
     },
   ]
   let mutationRedTotal = 0

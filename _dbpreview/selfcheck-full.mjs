@@ -68,8 +68,13 @@ check(
 check('load 在流水页传 scope', /tab === 'log' && logScope/.test(clientSrc))
 // 5. 路由把 table 传给 listScopes
 check('路由传 table 给 listScopes', /listScopes\(table\)/.test(indexSrc))
-// 6. listScopes 有白名单
-check('listScopes 有表名白名单', /table === 'logs' \? 'logs' : 'rules'/.test(storeSrc))
+// 6. listScopes 有白名单（C21：无 scope 列的表返回 []，未知表明确抛错，不再静默回落 rules）
+check(
+  'listScopes 有表名白名单',
+  /table === 'profile' \|\| table === 'emotion' \|\| table === 'archive'\) return \[\]/.test(storeSrc) &&
+    /table !== 'rules' && table !== 'logs'\) throw new Error/.test(storeSrc) &&
+    !/table === 'logs' \? 'logs' : 'rules'/.test(storeSrc),
+)
 // 7. ensureLayout 不再有 fileMode 分支（2026-11-13 剥离后只剩 policy.md 需要预建）
 check('ensureLayout 不再预建 facts.md', !/fileMode && !\(await exists\(paths\.facts\)\)/.test(indexSrc))
 check('ensureLayout 仍预建 policy.md', /atomicWrite\(paths\.policy, POLICY_TEMPLATE\)/.test(indexSrc))

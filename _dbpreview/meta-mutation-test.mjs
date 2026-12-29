@@ -118,7 +118,7 @@ export const MUTATIONS = [
     //
     // 这正是 AGENTS.md 里「变异锚点必须唯一且包含完整上下文」那条。
     // 修法：把 renameScope 独有的那句上下文（`const tables = {}` + 循环头）带进锚点。
-    from: "    const tables = {}\n    let total = 0\n    d.exec('BEGIN')\n    try {",
+    from: "    const tables = {}\n    let total = 0\n    beginTransaction(d)\n    try {",
     to: '    const tables = {}\n    let total = 0\n    try {',
   },
   {

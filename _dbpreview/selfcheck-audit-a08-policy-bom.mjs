@@ -1,5 +1,5 @@
 /**
- * 代码审计修复清单 A08 回归：policy.md 带 UTF-8 BOM 时读取链失效（2026-12-27）
+ * 审计 A08 回归：policy.md 带 UTF-8 BOM 时读取链失效（2026-12-27）
  *
  * 覆盖真实实现（从 index.js 按符号抽函数体，不抄一份）：
  *   readCached / policyTextSync / stripPolicyPhrases / readHeartbeat /

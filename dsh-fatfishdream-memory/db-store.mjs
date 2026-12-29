@@ -26,6 +26,30 @@ import { isForbiddenScope, formatBackupFileName } from './scope-delete.mjs'
 const GLOBAL = '__global__'
 
 /**
+ * ★ R03（A07 × A05）：流水 scope 守卫。
+ *
+ * `logs` 不许写空 scope 或保留值 `__global__` —— 历史上 `appendLog` 的
+ * `projectName || GLOBAL` 兜底让 state.json 损坏时的标记通道把流水写进全局，
+ * 绕过了 A05「流水不许写全局 scope」的不变量。
+ *
+ * 纯函数，便于单测；`appendLog` 默认必过这道闸。
+ */
+export function requireLogScope(scope) {
+  if (typeof scope !== 'string' || scope.trim() === '' || scope === GLOBAL) {
+    throw new Error('流水 scope 不合法：不能为空、非字符串或等于保留值 __global__')
+  }
+  return scope
+}
+
+/**
+ * ★ R03：仅 journal 重放与迁移测试钩子可持有的内部 legacy 能力。
+ *
+ * 用 Symbol 而非 `allowLegacyScope: true` 布尔值：普通 HTTP 调用方无法构造
+ * JS Symbol，因此不会变成「谁都能传 true 绕过」的公开后门。
+ */
+export const LEGACY_LOG_SCOPE = Symbol('dsh-memory-legacy-log-scope')
+
+/**
  * 合法的表名白名单。
  *
  * ## 为什么必须有（2026-11-16 第 7 条修复）
@@ -131,6 +155,15 @@ const byteLen = (s) => Buffer.byteLength(String(s ?? ''), 'utf8')
  *
  * 与 index.js 的 `truncateBytes` 同思路（`for...of` 按码点遍历），
  * 区别是这里只返回文本本身，供 `joinWithBudget` 的预算分配复用。
+ *
+ * ⚠️ 已知限制（R17-C20，按码点而非字素簇）：
+ *   码点边界仍可能切开**扩展字素簇**（extended grapheme cluster）——
+ *   典型如 ZWJ 组合 emoji（👨‍👩‍👧‍👦）、带组合变音符号的序列（e + U+0301）、
+ *   肤色修饰符合成序列、成对的区域指示符国旗（🇨🇳）。截断处可能留下孤立
+ *   ZWJ / 组合记号 / 半个国旗，显示成残片（不产生孤立 UTF-16 代理对，
+ *   但会破坏字素簇）。当前为保持零依赖与严格字节预算，仍按码点截断，
+ *   不引入 `Intl.Segmenter`；若后续要支持字素簇级截断，可按 Segmenter
+ *   粒度累加字节并在预算内回退到上一个完整字素簇。
  */
 function truncateUtf8Bytes(text, maxBytes) {
   const s = String(text ?? '')
@@ -315,6 +348,21 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
   }
 
   /**
+   * R10（A11 × B13）：一次性归一历史全局非 pref 死行。
+   *
+   * 全局注入只取 `scope='__global__' AND kind='pref'`；GUI 对全局行隐藏升级按钮，
+   * 于是历史全局 `redline`/`state` 行既不注入、又不能靠同文本新建或 GUI 升级复活。
+   * 无 schema 改动：只改 `kind` 列，不动 text/status/ts/updated（FTS 无需同步）。
+   * 调用方（initDbStore）在 open() 成功后执行一次，按返回受影响行数 diag；
+   * 返回 0 表示无历史死行，重复调用幂等。
+   */
+  function normalizeGlobalRuleKinds() {
+    const d = open()
+    const info = d.prepare(`UPDATE rules SET kind='pref' WHERE scope=? AND kind<>'pref'`).run(GLOBAL)
+    return info.changes
+  }
+
+  /**
    * 按预算拼段，超限时头 40% + 尾 60%。
    *
    * 为什么不用「只保头部」：最新的记忆追加在末尾，
@@ -342,33 +390,49 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
       return { text: full, truncated: false, count: lines.length }
     }
 
-    // C20（2026-12-28）：省略标记的字节必须先**预留**（旧实现完全没把标记算进预算）。
-    // 预留按最多可能省略的条数（lines.length）估算：实际 omitted 不会超过它，
-    // 所以实际标记字节 <= 预留字节。
+    // C20（2026-12-28 / R17-C20）：省略标记的字节必须先**预留**（旧实现完全没把标记算进预算）。
+    // 预留必须按**实际省略条数**，不能按 lines.length 保守预留：
+    // 当实际 omitted 与 lines.length 的位数不同（9→10、99→100）时，
+    // 按 lines.length 会多预留 1~2 字节，使 head/tail 提前截断、少保留整行。
+    // 这里以候选省略条数迭代：算标记预留 → 分配 head/tail → 得实际 omitted；
+    // 若 omitted 对应的标记更短，就用 omitted 重算直至标记字节收敛。
+    // markerFor 的字节数随条数单调不减，未收敛时 omitted 严格变小，
+    // 因此循环有界且必然收敛；收敛后 bodyBytes + byteLen(markerFor(omitted)) <= limit。
     const markerFor = (n) => `…（省略 ${n} 条）…`
-    const markerReserve = byteLen(markerFor(lines.length))
-    const bodyBudget = Math.max(0, limit - markerReserve)
-    const headBudget = Math.floor(bodyBudget * 0.4)
-    const tailBudget = bodyBudget - headBudget
-    const head = []
-    let used = 0
-    let i = 0
-    for (; i < lines.length; i++) {
-      const b = byteLen(lines[i]) + 1
-      if (used + b > headBudget) break
-      head.push(lines[i])
-      used += b
+    let reserveCount = lines.length
+    let head = []
+    let tail = []
+    let omitted = lines.length
+    let bodyBudget = 0
+    let headBudget = 0
+    let tailBudget = 0
+    for (let guard = 0; guard < 32; guard++) {
+      const markerReserve = byteLen(markerFor(reserveCount))
+      bodyBudget = Math.max(0, limit - markerReserve)
+      headBudget = Math.floor(bodyBudget * 0.4)
+      tailBudget = bodyBudget - headBudget
+      head = []
+      let used = 0
+      let i = 0
+      for (; i < lines.length; i++) {
+        const b = byteLen(lines[i]) + 1
+        if (used + b > headBudget) break
+        head.push(lines[i])
+        used += b
+      }
+      tail = []
+      used = 0
+      let j = lines.length - 1
+      for (; j > i; j--) {
+        const b = byteLen(lines[j]) + 1
+        if (used + b > tailBudget) break
+        tail.unshift(lines[j])
+        used += b
+      }
+      omitted = lines.length - head.length - tail.length
+      if (omitted <= 0 || byteLen(markerFor(omitted)) === markerReserve) break
+      reserveCount = omitted
     }
-    const tail = []
-    used = 0
-    let j = lines.length - 1
-    for (; j > i; j--) {
-      const b = byteLen(lines[j]) + 1
-      if (used + b > tailBudget) break
-      tail.unshift(lines[j])
-      used += b
-    }
-    const omitted = lines.length - head.length - tail.length
 
     // ① 正常情况：头尾都收到了一些
     if (head.length > 0 || tail.length > 0) {
@@ -384,6 +448,7 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     // C20（2026-12-28）：所有截断改按码点走（truncateUtf8Bytes），不切开代理对；
     // marker、换行、尾部省略号的字节全部计入预算；连 marker 都放不下时只保留正文，
     // 保证任何 maxBytes（含 0/1）都不超预算、不崩、不死循环。
+    // 限制同上：码点截断不保证完整字素簇（ZWJ / 组合字符序列可能留残片）。
     let longest = lines[0]
     for (const l of lines) {
       if (byteLen(l) > byteLen(longest)) longest = l
@@ -532,23 +597,94 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
    * 由外层统一提交/回滚。
    */
   let inTransaction = false
+
+  /**
+   * 统一的事务开关（fix-txn-nesting，2026-12-29 审计复查）。
+   *
+   * ## 为什么需要
+   *
+   * 审计复查记录 §3.1「事务嵌套隐患」：`withFtsTransaction` / `withReadSnapshot`
+   * 用 `inTransaction` 标记判重入，但本文件 5 处直接 `BEGIN`
+   * （purgeByStatus / hardDeleteOne / deleteScope / renameScope / removeGlobalByRegex）
+   * 不设该标志 —— 当前区间不调用 withReadSnapshot 不炸，将来谁在这些事务里调
+   * withReadSnapshot 就会得到 `cannot start a transaction within a transaction`。
+   * 2026-12-29 已实测复现：往 hardDeleteOne 的事务体注入一次 withReadSnapshot，
+   * 修复前必抛嵌套错误（selfcheck-audit-txn-nesting.mjs ②）。
+   *
+   * ## 约定
+   *
+   * 本文件**所有** BEGIN / COMMIT / ROLLBACK 都必须走这三个 helper，
+   * 维持不变量：`inTransaction === true` 当且仅当「BEGIN 已成功执行、
+   * 对应的 COMMIT/ROLLBACK 还没走」。
+   *   - BEGIN 成功之后才置位：BEGIN 本身 busy 抛错时不能留下脏标记；
+   *   - ROLLBACK 无论成败都清标记：回滚失败时事务必然已结束，留着标记会让
+   *     后续所有写事务静默跳过 BEGIN/COMMIT —— 那比少一次回滚严重得多；
+   *   - COMMIT 成功后清标记；COMMIT 抛错时标记留给调用方的 catch 走
+   *     rollbackTransaction 收尾。
+   *
+   * @param {import('node:sqlite').DatabaseSync} d
+   * @param {'' | 'IMMEDIATE'} [mode] - IMMEDIATE 提前拿写锁（写事务用）
+   */
+  function beginTransaction(d, mode = '') {
+    d.exec(mode === '' ? 'BEGIN' : `BEGIN ${mode}`)
+    inTransaction = true
+  }
+
+  /** 提交并清标记；COMMIT 抛错由调用方 catch 走 rollbackTransaction 收尾 */
+  function commitTransaction(d) {
+    d.exec('COMMIT')
+    inTransaction = false
+  }
+
+  /**
+   * 回滚并清标记。ROLLBACK 自身也可能抛（库被占用、事务已结束 —— 2026-11-28
+   * 修待办 Z 的事故），吞掉但不掩盖调用方的原始错误。
+   */
+  function rollbackTransaction(d) {
+    try {
+      d.exec('ROLLBACK')
+    } catch {
+      /* 回滚失败也别掩盖原始错误 */
+    }
+    inTransaction = false
+  }
   function withFtsTransaction(fn) {
     const d = open()
     if (inTransaction) {
       // 已在外层事务里：直接执行，让外层负责提交/回滚
       return fn(d)
     }
-    d.exec('BEGIN IMMEDIATE')
-    inTransaction = true
+    beginTransaction(d, 'IMMEDIATE')
     try {
       const result = fn(d)
-      d.exec('COMMIT')
+      commitTransaction(d)
       return result
     } catch (error) {
-      try { d.exec('ROLLBACK') } catch { /* 回滚失败也没别的办法了 */ }
+      rollbackTransaction(d)
       throw error
-    } finally {
-      inTransaction = false
+    }
+  }
+
+  /**
+   * 只读快照事务：在一条 `BEGIN`（deferred，不抢写锁）里跑多段 SELECT，
+   * 保证调用期间所有读落在同一个 SQLite WAL 快照上。
+   *
+   * R17-B02（2026-12-29）：`buildScopeDeleteStatus` 原来先 `listScopesWithData()`
+   * 再逐 scope `snapshotScope()`，每段各自 autocommit —— 并发写入夹在两次读之间时，
+   * scope 列表与逐 scope 的 minId/maxId 指纹会来自不同快照，status 与 arm 对不上。
+   * 复用 `withFtsTransaction` 的 `inTransaction` 防重入标记（SQLite 不支持嵌套 BEGIN）。
+   */
+  function withReadSnapshot(fn) {
+    const d = open()
+    if (inTransaction) return fn(d)
+    beginTransaction(d)
+    try {
+      const result = fn(d)
+      commitTransaction(d)
+      return result
+    } catch (error) {
+      rollbackTransaction(d)
+      throw error
     }
   }
 
@@ -607,7 +743,10 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     const o = typeof opts === 'string' ? { topic: opts } : (opts ?? {})
     const body = String(content ?? '').trim()
     if (!body) throw new Error('内容为空')
-    const scope = projectName || GLOBAL
+    // ★ R03：只有持内部 Symbol 的历史重放 / 测试钩子才能写空 scope 或 __global__；
+    //    普通调用方传 `allowLegacyScope: true` 也无效（不是公开后门）。
+    const isLegacy = o.allowLegacyScope === LEGACY_LOG_SCOPE
+    const scope = isLegacy ? (projectName || GLOBAL) : requireLogScope(projectName)
     // A03：`o.id` 仅由迁移 journal 重放传入（幂等键，见 insertInto 注释）。
     const id = insertInto('logs', {
       id: o.id,
@@ -714,12 +853,22 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
       const s = String(scope ?? '').trim()
       if (!s) throw new Error('需要 scope')
       const finalKind = s === GLOBAL ? 'pref' : kind; const d = open() // A11 / D01 A：全局统一 pref（服务端权威，项目规则不变）
-      const dup = d
-        .prepare(`SELECT id,kind FROM rules WHERE scope=? AND text=?${activeDupFilter(d, 'rules')} LIMIT 1`)
-        .get(s, body)
-      if (dup) return { ok: true, id: dup.id, duplicate: true, table: 'rules', persona, kind: dup.kind }
-      const id = insertInto('rules', { scope: s, kind: finalKind, text: body })
-      return { ok: true, id, duplicate: false, table: 'rules', persona, kind: finalKind }
+      return withFtsTransaction((tx) => {
+        const dup = tx
+          .prepare(`SELECT id,kind FROM rules WHERE scope=? AND text=?${activeDupFilter(tx, 'rules')} LIMIT 1`)
+          .get(s, body)
+        if (dup) {
+          // R10（A11 × B13）：命中历史全局非 pref 行时，在同一事务内归一为 pref 并返回，
+          // 不新建重复行；项目级查重仍返回原 kind。
+          if (s === GLOBAL && dup.kind !== 'pref') {
+            tx.prepare(`UPDATE rules SET kind='pref' WHERE id=?`).run(dup.id)
+            return { ok: true, id: dup.id, duplicate: true, table: 'rules', persona, kind: 'pref' }
+          }
+          return { ok: true, id: dup.id, duplicate: true, table: 'rules', persona, kind: dup.kind }
+        }
+        const id = insertInto('rules', { scope: s, kind: finalKind, text: body })
+        return { ok: true, id, duplicate: false, table: 'rules', persona, kind: finalKind }
+      })
     }
     throw new Error(`不支持直接创建 ${target} 类条目`)
   }
@@ -792,7 +941,7 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
       // 与 insert 路径同口径（recordEmotion → insertInto 对 emotion 不传 topic）。
       // 第 5 参旧值 row 同理：只含 text，delete 反查用的 topic('')/seg 与插入时一致。
       syncFts(dd, table, id,
-        { text, topic: row.topic, summary: nextSummary, keywords: row.keywords }, row)
+        { text, topic: row.topic, summary: nextSummary, keywords: row.keywords }, row, log)
     })
     return { ok: true, id, persona }
   }
@@ -870,20 +1019,16 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
 
     const ftsTable = FTS_TABLE[table]
     let deleted = 0
-    d.exec('BEGIN')
+    beginTransaction(d)
     try {
       for (const row of rows) {
         if (ftsTable) removeFtsRowSafe(d, table, row.id, row)
         d.prepare(`DELETE FROM ${table} WHERE id=?`).run(row.id)
         deleted += 1
       }
-      d.exec('COMMIT')
+      commitTransaction(d)
     } catch (error) {
-      try {
-        d.exec('ROLLBACK')
-      } catch {
-        /* 回滚失败就让它抛出去，别掩盖原始错误 */
-      }
+      rollbackTransaction(d)
       throw error
     }
     const byStatus = {}
@@ -942,17 +1087,13 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     }
 
     const ftsTable = FTS_TABLE[table]
-    d.exec('BEGIN')
+    beginTransaction(d)
     try {
       if (ftsTable) removeFtsRowSafe(d, table, id, row)
       d.prepare(`DELETE FROM ${table} WHERE id=?`).run(id)
-      d.exec('COMMIT')
+      commitTransaction(d)
     } catch (error) {
-      try {
-        d.exec('ROLLBACK')
-      } catch {
-        /* 回滚失败就让它抛出去，别掩盖原始错误 */
-      }
+      rollbackTransaction(d)
       throw error
     }
     // 主表删完立刻让缓存失效，否则 stats-breakdown 还会返回旧数字
@@ -989,7 +1130,15 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
       return
     }
     if (!exists) {
-      log('fts-orphan-skipped', { table, id, scope: row?.scope ?? null })
+      // fix-a09-log（2026-12-29 审计复查）：log 是外部注入的回调，可能抛错。
+      // 不包 try/catch 时，日志回调异常会沿 hardDeleteOne / purgeByStatus /
+      // deleteScope 三条删除路径炸掉整个事务 —— 留痕失败不该毁掉删除本身。
+      // 但只吞「日志回调异常」：exists 查询与 removeFts 的 SQL 异常照常往外抛。
+      try {
+        log('fts-orphan-skipped', { table, id, scope: row?.scope ?? null })
+      } catch {
+        /* 诊断回调异常绝不中断删除/自愈路径 */
+      }
       return
     }
     removeFts(d, table, id, row)
@@ -1117,7 +1266,7 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     //    「备份完成后、删除前又有新行写入」这个窗口（单进程内没有 await 点，
     //    自然状态下插不进去，只有多进程才能撞上）。生产代码**从不传**这个参数。
     if (typeof options._beforeTransaction === 'function') await options._beforeTransaction({ scope: s, backupCounts })
-    d.exec('BEGIN')
+    beginTransaction(d)
     try {
       const actual = {}
       for (const t of SCOPE_TABLES) {
@@ -1144,13 +1293,9 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
         }
         deleted[t] = rows.length
       }
-      d.exec('COMMIT')
+      commitTransaction(d)
     } catch (error) {
-      try {
-        d.exec('ROLLBACK')
-      } catch {
-        /* 回滚失败别掩盖原始错误 */
-      }
+      rollbackTransaction(d)
       throw error
     }
     invalidateBreakdown()
@@ -1226,7 +1371,16 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     const d = open()
     const sel = t === 'logs' ? 'topic,text,summary,keywords' : 'topic,text'
     const row = d.prepare(`SELECT ${sel} FROM ${t} WHERE id=?`).get(id)
-    if (!row) throw new Error('条目不存在')
+    // B03 复查（2026-12-29）：单条不存在条目曾抛普通 Error，路由 catch 映射不到
+    // NOT_FOUND → 落 400，与批量 setTopics 的 404 口径不一致。
+    // 现在与 setTopics 同形：code=NOT_FOUND + updated=false，路由统一映射 404。
+    // 「表不支持 topic」（上面 !t 分支）仍走普通 Error → 400，不在此列。
+    if (!row) {
+      const error = new Error(`条目不存在（${t}#${id}，setTopic 未更新任何行）`)
+      error.code = 'NOT_FOUND'
+      error.updated = false
+      throw error
+    }
     const next = typeof topic === 'string' && topic.trim() !== '' ? topic.trim() : null
     // ⚠️ 2026-11-16（第 9 条）：原来是「UPDATE 主表 → try{ syncFts }catch{}」。
     //
@@ -1241,7 +1395,7 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     withFtsTransaction((dd) => {
       dd.prepare(`UPDATE ${t} SET topic=? WHERE id=?`).run(next, id)
       const fresh = dd.prepare(`SELECT ${sel} FROM ${t} WHERE id=?`).get(id)
-      syncFts(dd, t, id, fresh, row)
+      syncFts(dd, t, id, fresh, row, log)
     })
     return { ok: true, id, from: row.topic ?? null, to: next }
   }
@@ -1397,39 +1551,42 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
    */
   function snapshotScope(scope) {
     const s = String(scope ?? '')
-    const d = open()
-    const tables = {}
-    let allTotal = 0
-    let activeTotal = 0
+    // R17-B02：三张表的三条 SELECT 放进同一个只读事务，避免 arm / delete 的
+    // 行数与 minId/maxId 跨快照混用（返回值形状完全不变）
+    return withReadSnapshot((d) => {
+      const tables = {}
+      let allTotal = 0
+      let activeTotal = 0
 
-    for (const t of SCOPE_TABLES) {
-      // archive 没有 status 列，只有它不能被 status='active' 过滤
-      const hasStatus = t !== 'archive'
-      const row = hasStatus
-        ? d
-            .prepare(
-              `SELECT COUNT(*) all_, SUM(CASE WHEN status='active' THEN 1 ELSE 0 END) act, MIN(id) mn, MAX(id) mx
-               FROM ${t} WHERE scope=?`,
-            )
-            .get(s)
-        : d
-            .prepare(`SELECT COUNT(*) all_, COUNT(*) act, MIN(id) mn, MAX(id) mx FROM ${t} WHERE scope=?`)
-            .get(s)
+      for (const t of SCOPE_TABLES) {
+        // archive 没有 status 列，只有它不能被 status='active' 过滤
+        const hasStatus = t !== 'archive'
+        const row = hasStatus
+          ? d
+              .prepare(
+                `SELECT COUNT(*) all_, SUM(CASE WHEN status='active' THEN 1 ELSE 0 END) act, MIN(id) mn, MAX(id) mx
+                 FROM ${t} WHERE scope=?`,
+              )
+              .get(s)
+          : d
+              .prepare(`SELECT COUNT(*) all_, COUNT(*) act, MIN(id) mn, MAX(id) mx FROM ${t} WHERE scope=?`)
+              .get(s)
 
-      const all = Number(row?.all_ ?? 0)
-      // 👆 无行时 SQLite 的 SUM 返回 NULL，不能直接转数字
-      const active = hasStatus ? Number(row?.act ?? 0) : all
-      tables[t] = {
-        all,
-        active,
-        minId: all > 0 ? Number(row?.mn) : null,
-        maxId: all > 0 ? Number(row?.mx) : null,
+        const all = Number(row?.all_ ?? 0)
+        // 👆 无行时 SQLite 的 SUM 返回 NULL，不能直接转数字
+        const active = hasStatus ? Number(row?.act ?? 0) : all
+        tables[t] = {
+          all,
+          active,
+          minId: all > 0 ? Number(row?.mn) : null,
+          maxId: all > 0 ? Number(row?.mx) : null,
+        }
+        allTotal += all
+        activeTotal += active
       }
-      allTotal += all
-      activeTotal += active
-    }
 
-    return { scope: s, tables, total: { all: allTotal, active: activeTotal } }
+      return { scope: s, tables, total: { all: allTotal, active: activeTotal } }
+    })
   }
 
   /** 数一个 scope 在某表里有多少行（干跑用，单表版） */
@@ -1527,7 +1684,7 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     // 而界面上还报「迁移完成」。这是 2026-11-15 审出来的最危险的一条。
     const tables = {}
     let total = 0
-    d.exec('BEGIN')
+    beginTransaction(d)
     try {
       for (const t of SCOPE_TABLES) {
         const n = before.tables[t].all
@@ -1535,17 +1692,13 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
         tables[t] = n
         total += n
       }
-      d.exec('COMMIT')
+      commitTransaction(d)
     } catch (error) {
       // ⚠️ 2026-11-28 修（待办 Z）：ROLLBACK 本身也可能抛（库被占用、事务已结束）。
       // 不包 try 的话它会**顶掉原始错误** —— 而下面那句 throw new Error(...) 是
       // 专门为「让用户看懂发生了什么」写的，ROLLBACK 一抛就永远走不到那里。
       // 照抄同文件 L764-768 与 L480 的现成写法。
-      try {
-        d.exec('ROLLBACK')
-      } catch {
-        /* 回滚失败别掩盖原始错误 */
-      }
+      rollbackTransaction(d)
       throw new Error(`迁移失败已回滚（数据未变）：${error?.message ?? error}`)
     }
 
@@ -1649,17 +1802,13 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     const rows = d.prepare(`SELECT id,text FROM rules WHERE scope=? AND status='active'`).all(GLOBAL)
     const hit = rows.filter((r) => re.test(r.text))
     if (hit.length === 0) return { removed: 0 }
-    d.exec('BEGIN')
+    beginTransaction(d)
     try {
       for (const h of hit) d.prepare(`UPDATE rules SET status='deleted' WHERE id=?`).run(h.id)
-      d.exec('COMMIT')
+      commitTransaction(d)
     } catch (e) {
       // ⚠️ 2026-11-28 修（待办 Z）：同上，裸 ROLLBACK 会顶掉原始错误。
-      try {
-        d.exec('ROLLBACK')
-      } catch {
-        /* 回滚失败别掩盖原始错误 */
-      }
+      rollbackTransaction(d)
       throw e
     }
     return { removed: hit.length, sample: hit.slice(0, 3).map((h) => h.text) }
@@ -2184,11 +2333,15 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
    * 所以按页签传对应的表。
    */
   function listScopes(table = 'rules') {
+    // C21：只有 rules / logs 同时具备 scope 与 status 列；
+    // profile / emotion 没有 scope 列，archive 没有 status 列，
+    // 都不属于「按 active 统计 scope」的口径，返回 [] 而不再静默回落 rules。
+    // 未知表名直接抛错，避免调用方误拿 rules 的 scope 列表。
+    if (table === 'profile' || table === 'emotion' || table === 'archive') return []
+    if (table !== 'rules' && table !== 'logs') throw new Error(`未知的表：${table}`)
     const d = open()
-    // 只允许这两张有 scope 列的表，避免拼出非法表名
-    const t = table === 'logs' ? 'logs' : 'rules'
     return d
-      .prepare(`SELECT scope, COUNT(*) n FROM ${t} WHERE status='active' GROUP BY scope`)
+      .prepare(`SELECT scope, COUNT(*) n FROM ${table} WHERE status='active' GROUP BY scope`)
       .all()
       .sort((a, b) => a.scope.localeCompare(b.scope))
   }
@@ -2235,6 +2388,81 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
       .filter((x) => x.total > 0)
       .filter((x) => includeGlobal || x.scope !== GLOBAL)
       .sort((a, b) => b.total - a.total || a.scope.localeCompare(b.scope))
+  }
+
+  /**
+   * R17-B02：一次查询、一个只读事务内拿全所有 scope 的计数与 id 范围快照。
+   *
+   * `/scope/delete/status` 原来先 `listScopesWithData()`（1 段查询）再逐 scope
+   * `snapshotScope()`（3N 段查询），既慢又存在跨快照混用：并发写入夹在两次读之间时，
+   * 列表来自旧快照、指纹来自新快照（或反过来），status 与 arm 的指纹对不上。
+   *
+   * 返回项在 `listScopesWithData()` 契约（`scope` / `total` / `tables` 数字计数）
+   * 基础上增加 `snapshot` —— 与 `snapshotScope(scope)` 完全同形（含 `minId/maxId`），
+   * 供 `fingerprintScopeCounts` 直接使用；排序与 `listScopesWithData()` 一致。
+   *
+   * @param {{includeGlobal?: boolean}} [options] includeGlobal 默认 false（排除 `__global__`）
+   * @returns {Array<{scope:string, total:number, tables:Record<string,number>,
+   *   snapshot:{scope:string, tables:Record<string,{all:number,active:number,minId:number|null,maxId:number|null}>,
+   *   total:{all:number,active:number}}>}>} 按总数降序
+   */
+  function listScopesWithSnapshot({ includeGlobal = false } = {}) {
+    return withReadSnapshot((d) => {
+      const rows = d
+        .prepare(
+          `SELECT scope, 'rules' t, COUNT(*) n, SUM(CASE WHEN status='active' THEN 1 ELSE 0 END) act,
+                  MIN(id) mn, MAX(id) mx FROM rules GROUP BY scope
+           UNION ALL
+           SELECT scope, 'logs' t, COUNT(*) n, SUM(CASE WHEN status='active' THEN 1 ELSE 0 END) act,
+                  MIN(id) mn, MAX(id) mx FROM logs GROUP BY scope
+           UNION ALL
+           SELECT scope, 'archive' t, COUNT(*) n, COUNT(*) act,
+                  MIN(id) mn, MAX(id) mx FROM archive GROUP BY scope`,
+        )
+        .all()
+
+      const agg = new Map()
+      for (const r of rows) {
+        const key = r.scope
+        const cur = agg.get(key) ?? {
+          scope: key,
+          total: 0,
+          tables: { rules: 0, logs: 0, archive: 0 },
+          // 与 snapshotScope 同形：三张表都必须有键（即使某表 0 行、GROUP BY 没产出）
+          snapTables: Object.fromEntries(
+            SCOPE_TABLES.map((t) => [t, { all: 0, active: 0, minId: null, maxId: null }]),
+          ),
+        }
+        const all = Number(r.n)
+        const active = Number(r.act ?? 0)
+        cur.tables[r.t] = all
+        cur.total += all
+        cur.snapTables[r.t] = {
+          all,
+          active,
+          minId: all > 0 ? Number(r.mn) : null,
+          maxId: all > 0 ? Number(r.mx) : null,
+        }
+        agg.set(key, cur)
+      }
+      return [...agg.values()]
+        .filter((x) => x.total > 0)
+        .filter((x) => includeGlobal || x.scope !== GLOBAL)
+        .sort((a, b) => b.total - a.total || a.scope.localeCompare(b.scope))
+        .map((x) => {
+          const activeTotal = SCOPE_TABLES.reduce((n, t) => n + (x.snapTables[t]?.active ?? 0), 0)
+          return {
+            scope: x.scope,
+            total: x.total,
+            tables: x.tables,
+            snapshot: {
+              scope: x.scope,
+              tables: x.snapTables,
+              total: { all: x.total, active: activeTotal },
+            },
+          }
+        })
+    })
   }
 
   /**
@@ -2337,8 +2565,11 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     factsTextSync, projectTextSync, routeTable,
     // 写入
     appendLog, appendFact, appendProjectNote, recordEmotion, createEntry, appendArchive,
+    // ★ R03：共享纯函数，供路由层在写库前显式调守卫（纵深防御）
+    requireLogScope,
     // 维护
     setReview, restoreEntry, softDelete, setStatus, updateText, upgradeToGlobal, removeGlobalByRegex, setTopic,
+    normalizeGlobalRuleKinds, // R10：启动期一次性归一历史全局非 pref 死行
     setTopics, updateEntry,
     // 物理删除单条（2026-12-04）：画像 / 规则 / 情绪 的「删除」走它，不是软删
     hardDeleteOne,
@@ -2349,7 +2580,7 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     // 删完必须 VACUUM 才真省空间（DELETE 只把页标为空闲）
     vacuum,
     // 工作区改名（scope 迁移，2026-11-15）：snapshotScope 是迁前/迁后共用的数据量采样
-    renameScope, countScope, snapshotScope, listScopesWithData, SCOPE_TABLES,
+    renameScope, countScope, snapshotScope, listScopesWithData, listScopesWithSnapshot, SCOPE_TABLES,
     // 检索
     search, listEntries, listScopes, getById, stats, scanPersona, listArchive, lastLogTs,
     // 体积分层（单独一条路由用，别塞进 stats）

@@ -378,6 +378,22 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * R14-C06：与服务端 `writeHeartbeat`（index.js）完全一致的归一规则：
+     * `\r\n?`→`\n`、逐行 trim、去空行、join 单空格再 trim。
+     * 客户端必须先归一再计 UTF-8 字节，口径才与服务端字节闸门一致 ——
+     * 既不误拒「服务端会归一后放行」的多行/空白草稿，也不误放行归一后超限的文本。
+     */
+    function normalizeHeartbeat(value) {
+      return String(value ?? '')
+        .replace(/\r\n?/g, '\n')
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line !== '')
+        .join(' ')
+        .trim()
+    }
+
+    /**
      * C06：收尾语字节上限只认 `/state` 的 `heartbeatMaxBytes`（服务端同一常量派生）。
      * 未就绪 / 非法值一律返回 null —— **不设写死的兜底**，由调用方显示
      * 「上限未就绪」并暂停保存，避免客户端上限与服务端不一致。
@@ -389,14 +405,20 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * C07：记忆根目录输入框的占位符只由 `/state` 的 `dirName`（服务端
-     * `overview().dirName`，源自主机的目录名常量）派生，客户端不写死任何目录名。
-     * `dirName` 未就绪 / 为空时给通用提示，不退回旧名字，避免显示一个不存在的示例。
+     * R14-C07：记忆根目录输入框的占位符由 `/state` 动态派生，不写死盘符或目录名。
+     * 目录名取 `dirName`（服务端 `overview().dirName`），示例盘符取 `drives`
+     * （服务端 `candidateDrives()`，已排除系统盘）；无候选盘（如仅系统盘
+     * `onSystemDrive:true`）或字段未就绪时给通用提示，不退回写死的盘符/目录名。
      */
-    function rootPlaceholder(dirName) {
-      const name = typeof dirName === 'string' ? dirName.trim() : ''
-      if (!name) return '请输入记忆根目录的绝对路径'
-      return `例如：D:\\${name}`
+    function rootPlaceholder(info) {
+      const name = typeof info?.dirName === 'string' ? info.dirName.trim() : ''
+      const drive = Array.isArray(info?.drives)
+        ? (info.drives
+            .map((d) => (typeof d?.root === 'string' ? d.root.trim() : ''))
+            .find((r) => /^[A-Za-z]:\\$/.test(r)) ?? '')
+        : ''
+      if (!name || !drive) return '请输入记忆根目录的绝对路径'
+      return `例如：${drive}${name}`
     }
 
     async function post(url, body) {
@@ -975,7 +997,7 @@ window.__ModuleLoader__.load({
       // HEARTBEAT_MAX_BYTES 派生），**不写死 80 或 30**。首屏 / /state 尚未返回时
       // 为 null：非空草稿暂不允许保存，空串（清除）不受影响。
       const heartbeatMaxBytes = heartbeatLimit(info)
-      const heartbeatDraftBytes = utf8ByteLength(heartbeatDraft)
+      const heartbeatDraftBytes = utf8ByteLength(normalizeHeartbeat(heartbeatDraft))
       const heartbeatOverLimit =
         heartbeatMaxBytes !== null && heartbeatDraftBytes > heartbeatMaxBytes
 
@@ -1397,7 +1419,11 @@ window.__ModuleLoader__.load({
         try {
           const r = await post(API_ROOT_MOVE, { root: target })
           if (r.ok) {
-            setMessage({ kind: 'ok', text: r.warning ?? `已迁移到 ${r.root}` })
+            // R01/D-R01b：配置未写入时用警告样式（非绿色成功），避免用户忽略「重启会回旧根」。
+            setMessage({
+              kind: r.configWritten === false ? 'err' : 'ok',
+              text: r.warning ?? `已迁移到 ${r.root}`,
+            })
             void loadInfo()
           } else {
             setMessage({ kind: 'err', text: r.error ?? '迁移失败' })
@@ -1438,9 +1464,10 @@ window.__ModuleLoader__.load({
       /** 保存心跳（每轮收尾语）。传 override 可直接保存指定值（用于「清除」）。 */
       const saveHeartbeat = async (override) => {
         const value = typeof override === 'string' ? override : heartbeatDraft
-        // C06：与 writeHeartbeat 同一口径（UTF-8 字节 + 服务端 HEARTBEAT_MAX_BYTES）。
+        // C06：与 writeHeartbeat 同一口径（先归一，再按 UTF-8 字节 + 服务端 HEARTBEAT_MAX_BYTES 校验）。
         // 超限或上限未就绪时直接拒绝，**不发 POST**；空串 = 清除，始终放行。
-        if (value !== '') {
+        const normalized = normalizeHeartbeat(value)
+        if (normalized !== '') {
           const maxBytes = heartbeatLimit(info)
           if (maxBytes === null) {
             setMessage({
@@ -1449,7 +1476,7 @@ window.__ModuleLoader__.load({
             })
             return
           }
-          const bytes = utf8ByteLength(value)
+          const bytes = utf8ByteLength(normalized)
           if (bytes > maxBytes) {
             setMessage({
               kind: 'err',
@@ -2518,7 +2545,11 @@ window.__ModuleLoader__.load({
                     { style: { ...S.sub, marginTop: '8px' } },
                     `state.json 已记录映射：目录「${wsResult.stateSynced.key}」→ 记忆名「${
                       wsResult.stateSynced.scope ?? wsResult.stateSynced.key
-                    }」。下次打开该项目会自动读到新名字。`,
+                    }」` +
+                      (Array.isArray(wsResult.stateSynced.keys) && wsResult.stateSynced.keys.length
+                        ? `；同步过的目录（${wsResult.stateSynced.keys.length} 个）：${wsResult.stateSynced.keys.join('、')}`
+                        : '') +
+                      '。下次打开该项目会自动读到新名字。',
                   )
                 : null,
               h(
@@ -2606,7 +2637,7 @@ window.__ModuleLoader__.load({
                   style: S.input,
                   value: rootDraft,
                   spellCheck: false,
-                  placeholder: rootPlaceholder(info?.dirName),
+                  placeholder: rootPlaceholder(info),
                   onChange: (e) => setRootDraft(e.target.value),
                 }),
                 h(
@@ -3162,11 +3193,28 @@ window.__ModuleLoader__.load({
      * ⚠️ 2026-12-27 A14/C16 唯一标记规范（D02=A、D03=A，与 index.js 同一口径）：
      *    · 行首严格 `^<!--mem-log\b`：无缩进、只认 `mem-log`（旧 fact/note/fix 两端都不再处理）；
      *    · 阻断断言同口径 `(?!^<!--mem-log)`：遇到下一条行首标记即停，不跨吞；
-     *    · 收尾为第一个 `-->`，**不要求行尾**、不吞 `-->` 之后的同行正文
-     *      （`<!--mem-log ... --> 后文` → 只擦标记，留 ` 后文`）。
+     *    · 收尾与下方 2026-12-29 R15 复查修复的服务端结构对齐：多行完整标记不吞
+     *      收尾 `-->` 后的同行正文；单 `-->` 紧凑单行因服务端不解析，客户端也不再擦。
      *    改这些 = 改「擦什么」，必须连闸门四处一起对齐（见上面 2026-11-28 的教训）。
+     *
+     * ⚠️ 2026-12-29 R15（A14/C16 残留对齐）：
+     *    · 开标签后缀把 `\b` 换成参数/换行/`-->` 判据（初版为 `\n`，本轮回填 `\r?\n`）。
+     *      `mem-log-topic=` 类畸形后缀从此**不擦、服务端也不认**（可见但不入库），
+     *      不再「客户端擦掉即永不入库」；四处闸门同口径同步改。
+     *    · 去掉 `{0,5000}?` 上界，与服务端「标记体无长度上限」对齐；
+     *      保留 tempered 断言 `(?!^<!--mem-log)`，性能守卫 selfcheck-eraser-backtrack 仍全绿。
+     *
+     * ⚠️ 2026-12-29 R15 复查修复（2026-12-29 代码审计复查 §2.5、§4 R15）：
+     *    · 后缀补「部分参数名（未带 `=`）且紧贴节点文本末尾」（第三段 `[ \t]+...` + `(?![\s\S])`）：
+     *      `t`/`to`/`top`/`topi`/`topic`、`s`…/`summary`、`k`…/`keywords` 在流式敲出 `=` 之前
+     *      也由 MARKER_HINT_RE / MEM_PARTIAL_RE 识别并隐藏（初版只认带 `=` 参数名，中间态会露 ~400ms）。
+     *    · `\r?\n` 显式支持 CRLF 换行，与下方 index.js `MEM_MARKER_RE` 的开标签终止符一致。
+     *    · STRIP 主体改成与服务端 `MEM_MARKER_RE` 逐段同构（参数顺序 topic→summary→keywords、
+     *      `(?:\r?\n|-->)` 开标签收尾、tempered 正文 + 收盘 `-->`），因此客户端完整擦除区间
+     *      与 server `match[0]` 完全相等：开标签自带 `-->` 后正文再收盘 `-->` 的整段擦净；
+     *      只有一个 `-->` 的单行紧凑写法服务端不解析，客户端也不擦（保留可见，不静默丢流水）。
      */
-    const MEM_STRIP_RE = /^<!--mem-log\b(?:(?!^<!--mem-log)[\s\S]){0,5000}?-->/gm
+    const MEM_STRIP_RE = /^<!--mem-log(?=[ \t]*(?:\r?\n|-->|$)|[ \t]+(?:topic|summary|keywords)=|[ \t]+(?:t(?:o(?:p(?:i(?:c)?)?)?)?|s(?:u(?:m(?:m(?:a(?:r(?:y)?)?)?)?)?)?|k(?:e(?:y(?:w(?:o(?:r(?:d(?:s)?)?)?)?)?)?)?)(?![\s\S]))(?:[ \t]+topic=[^\n]*?)?(?:[ \t]+summary=[^\n]*?)?(?:[ \t]+keywords=[^\n]*?)?[ \t]*(?:\r?\n|-->)(?:(?!^<!--mem-log)[\s\S])*?-->/gm
 
     /**
      * 「**假装是标记的命令式注释**」—— 2026-11-21 用户实报。
@@ -3190,7 +3238,7 @@ window.__ModuleLoader__.load({
      * | 写法 | 解析 | 擦除 |
      * |---|---|---|
      * | `<!--mem-log topic=x` ⏎ 正文 ⏎ `-->` | ✅ | ✅ |
-     * | `<!--mem-log topic=x -->`（单行、无正文） | ❌ | ✅ |
+     * | `<!--mem-log topic=x -->`（单行单箭头、无收盘箭头） | ❌ | ❌（2026-12-29 起两端同口径不擦） |
      * | `<!-- 记忆写入命令：… -->`（本条） | ❌ | ❌ |
      *
      * ## 判据：擦的是「形态」，不是「内容」
@@ -3222,13 +3270,16 @@ window.__ModuleLoader__.load({
      *
      * ⚠️ 保留「未闭合标记整段擦除」（不改成 `[^\n]*$`，否则流式正文会露出来），
      *    但按 2026-12-27 A14/C16 规范收窄三处：
-     *    ① 行首严格 `^<!--mem-log\b`（不认缩进、不认旧 kind、不认半截 `<!--mem-l`）；
+     *    ① 行首严格 `^<!--mem-log` + 开标签后缀判据（不认缩进、旧 kind、畸形后缀、半截 `<!--mem-l`；
+     *       2026-12-29 起含文末未带 `=` 的部分参数名中间态与 CRLF，后缀与 STRIP 同口径）；
      *    ② 正文 tempered `(?!^<!--mem-log)`：遇到下一条行首标记即停，不跨吞；
      *    ③ 前置负向断言 `(?!(?:(?!^<!--mem-log)[\s\S])*?-->)`：本段内已有 `-->`
      *       说明标记已闭合（交 MEM_STRIP_RE 只剥标记、保留 `-->` 后同行正文），
      *       PARTIAL 不碰，避免吞掉后文。
+     *    ④ 2026-12-29 R15：开标签后缀与服务端 / MEM_STRIP_RE 同口径（见上）；
+     *       同一节点多条未闭合标记由 stripMemMarkers 循环逐条处理。
      */
-    const MEM_PARTIAL_RE = /^<!--mem-log\b(?!(?:(?!^<!--mem-log)[\s\S])*?-->)(?:(?!^<!--mem-log)[\s\S])*/gm
+    const MEM_PARTIAL_RE = /^<!--mem-log(?=[ \t]*(?:\r?\n|-->|$)|[ \t]+(?:topic|summary|keywords)=|[ \t]+(?:t(?:o(?:p(?:i(?:c)?)?)?)?|s(?:u(?:m(?:m(?:a(?:r(?:y)?)?)?)?)?)?|k(?:e(?:y(?:w(?:o(?:r(?:d(?:s)?)?)?)?)?)?)?)(?![\s\S]))(?!(?:(?!^<!--mem-log)[\s\S])*?-->)(?:(?!^<!--mem-log)[\s\S])*/gm
 
     /**
      * 折叠统计：用来说明「守卫到底有没有在起作用」。
@@ -3314,9 +3365,11 @@ window.__ModuleLoader__.load({
         //   若先擦 y，y 的 `-->` 消失，PARTIAL 就会把尾段一起吞掉。
         //   `skipPartial` 时跳过：同步快擦只处理已经完整的标记（第六代防抖动）。
         if (opts.skipPartial !== true) {
-          MEM_PARTIAL_RE.lastIndex = 0
-          const partial = MEM_PARTIAL_RE.exec(after)
-          if (partial) {
+          // 2026-12-29 R15：循环处理同一节点的多条未闭合标记（旧版单次 exec 只擦第一条）。
+          for (;;) {
+            MEM_PARTIAL_RE.lastIndex = 0
+            const partial = MEM_PARTIAL_RE.exec(after)
+            if (!partial) break
             after = after.slice(0, partial.index) + after.slice(partial.index + partial[0].length)
             removed += 1
           }
@@ -3649,10 +3702,12 @@ window.__ModuleLoader__.load({
        * 那就又退回第四代的行为了。
        *
        * ⚠️ 2026-12-27 A14：与擦除谓词同一口径 ——
-       *   `^<!--mem-log\b` 严格行首标记（无缩进、只认 mem-log）或
+       *   `^<!--mem-log` 严格行首标记 + 后缀判据（无缩进、只认 mem-log，R15）或
        *   `<!--` 后跟空格/Tab（命令式注释，与 MEM_COMMENT_LIKE_RE 一致）。
+       *   2026-12-29 R15 复查修复：后缀含部分参数名（文末未带 `=`）与 `\r?\n`，
+       *   与 MEM_STRIP_RE / MEM_PARTIAL_RE 的开标签后缀逐字一致。
        */
-      const MARKER_HINT_RE = /^<!--mem-log\b|<!--[ \t]/m
+      const MARKER_HINT_RE = /^<!--mem-log(?=[ \t]*(?:\r?\n|-->|$)|[ \t]+(?:topic|summary|keywords)=|[ \t]+(?:t(?:o(?:p(?:i(?:c)?)?)?)?|s(?:u(?:m(?:m(?:a(?:r(?:y)?)?)?)?)?)?|k(?:e(?:y(?:w(?:o(?:r(?:d(?:s)?)?)?)?)?)?)?)(?![\s\S]))|<!--[ \t]/m
       const hasMarker = (node) => {
         if (!node) return false
         if (node.nodeType === 3) {
@@ -3682,8 +3737,11 @@ window.__ModuleLoader__.load({
        *    `acceptNode` / `hasMarker` / `hasCompleteMarker`(本条) / 两条正则。
        *    ⚠️ 别把它改成「只要有 `-->` 就算」：未闭合标记必须仍返回 false，
        *    否则快擦会去处理还在长的标记，第四代抖动的老路。
+        * ⚠️ 2026-12-29 R15 复查修复：mem-log 分支不再用「后缀 + 任意内容到第一个 `-->`」，
+        *    改为与 `MEM_STRIP_RE` 完整标记体逐字同构 —— 双 `-->` 整段判完整、
+        *    单 `-->` 紧凑单行（服务端不解析）与部分参数名未闭合态都返回 false（不走快擦）。
        */
-      const COMPLETE_MARKER_HINT = /(?:^<!--mem-log\b|<!--[ \t])[\s\S]*?-->/m
+      const COMPLETE_MARKER_HINT = /(?:^<!--mem-log(?:[ \t]+topic=[^\n]*?)?(?:[ \t]+summary=[^\n]*?)?(?:[ \t]+keywords=[^\n]*?)?[ \t]*(?:\r?\n|-->)(?:(?!^<!--mem-log)[\s\S])*?-->|<!--[ \t][\s\S]*?-->)/m
       const hasCompleteMarker = (node) => {
         if (!node) return false
         if (node.nodeType === 3) return COMPLETE_MARKER_HINT.test(node.nodeValue ?? '')

@@ -17,7 +17,8 @@
  *   · systemPrompt.context 的 text 回调 + renderFromDb + finishInjection
  *   · user/message（情绪分支）的完整 safeOn 监听器
  *
- * 第 ② 段在系统临时目录的 index.js 副本上做变异自证（6 个变异全红），finally 清理，
+ * 第 ② 段在系统临时目录的 index.js 副本上做变异自证（7 个变异全红：M2 恢复
+ * 原「注入 catch 退回 return ''」形态，M7 只删 usageLines 指引），finally 清理，
  * 不产生 .mutbak；全程不访问 `D:\dsh-fatfishdream-memory`、不写 memory.db、
  * 不动 policy.md、不注册任何工具。
  */
@@ -423,7 +424,7 @@ async function runSuite(sourceText) {
       '-->',
     ].join('\n')
 
-    // ① 损坏 state.json：archive 仍写(scope=null) + 标记仍处理 + diag
+    // ① 损坏 state.json：archive 仍写(scope=null)；★ D-R03：标记跳过 appendLog、不记账、交补记
     {
       fs.writeFileSync(statePath, '{ bad json', 'utf8')
       const st = stateOf()
@@ -436,13 +437,13 @@ async function runSuite(sourceText) {
         env.archives.length === 1 && env.archives[0].scope === null &&
           env.archives[0].text === markerText,
         JSON.stringify(env.archives))
-      eq('① 损坏 state.json：标记通道仍写入流水',
-        env.markerLogs.length === 1 && diagNamed(st, 'mem-写流水').length === 1,
-        `logs=${env.markerLogs.length} diags=${namesOf(st).join(',')} err=${JSON.stringify(diagNamed(st, 'assistant-handler-FAILED'))}`)
-      eq('① 处理完成后去重键才留在集合里（终态去重语义不破）',
-        env.handledMessageIds.size === 1 &&
-          env.turnLogWrites.get('sess-a07')?.writes === 1,
-        `size=${env.handledMessageIds.size}`)
+      eq('① 损坏 state.json：标记通道跳过 appendLog 且打 scope-unavailable',
+        env.markerLogs.length === 0 &&
+          diagNamed(st, 'mem-write-skipped').some((d) => d?.reason === 'scope-unavailable'),
+        `logs=${env.markerLogs.length} skipped=${JSON.stringify(diagNamed(st, 'mem-write-skipped'))} err=${JSON.stringify(diagNamed(st, 'assistant-handler-FAILED'))}`)
+      eq('① 处理完成后去重键留在集合里且未记账（本轮交补记）',
+        env.handledMessageIds.size === 1 && env.turnLogWrites.get('sess-a07') === undefined,
+        `size=${env.handledMessageIds.size} writes=${JSON.stringify([...env.turnLogWrites])}`)
     }
 
     // ① 不可读 state（指向目录）：同样降级处理
@@ -580,6 +581,11 @@ async function runSuite(sourceText) {
           out.includes('## ⚠️ 记忆注入失败') && out.includes('本轮没有注入任何记忆结论') &&
           out.includes('state.json 损坏'),
         `diags=${namesOf(st).join(',')} out=${String(out).slice(0, 120)}`)
+      eq('③ 坏 state：降级最小声明段含 usageLines 写流水指引（不失去操作指引）',
+        typeof out === 'string' &&
+          out.includes('写流水') && out.includes('log.ps1') &&
+          out.includes('cwd 必须是**已登记**项目的目录') && out.includes('memory.db'),
+        `out=${String(out).slice(0, 260)}`)
     }
 
     // ③ render 抛错：renderFromDb 内层 catch → inject-db-FAILED + 明确「记忆库读取失败」段
@@ -739,17 +745,26 @@ const MUTATIONS = [
   },
   {
     id: 'M2',
-    label: '注入 catch 退回 return \'\'（删掉 diag 与最小声明段）',
-    from: `          diag('inject-FAILED', { message })
-          logger.warn?.(\`[dsh-memory] 注入失败：\${message}\`)
-          return (
-            \`## ⚠️ 记忆注入失败\\n\` +
-            \`\${message}\\n\` +
-            \`本轮没有注入任何记忆结论 —— 这不代表记忆丢了，是本次注入路径异常。\\n\` +
-            \`请检查 DSH 日志里的 [inject-FAILED]。\`
-          )`,
-    to: `          logger.warn?.(\`[dsh-memory] 注入失败：\${message}\`)
-          return ''`,
+    label: '恢复原 M2（2026-12-27 形态）：注入 catch 退回 return \'\'（删 diag 与整个最小声明段，含 usageLines 指引）',
+    from:
+      "          diag('inject-FAILED', { message })\n" +
+      '          logger.warn?.(`[dsh-memory] 注入失败：${message}`)\n' +
+      '          return (\n' +
+      '            `## ⚠️ 记忆注入失败\\n` +\n' +
+      '            `${message}\\n` +\n' +
+      '            `本轮没有注入任何记忆结论 —— 这不代表记忆丢了，是本次注入路径异常。\\n` +\n' +
+      '            `请检查 DSH 日志里的 [inject-FAILED]。\\n\\n` +\n' +
+      '            // R18-A07：损坏态也要留下 usageLines 的写流水指引，\n' +
+      '            // 否则当轮模型完全不知道怎么把这一轮记进库（硬约束 15）。\n' +
+      '            `## 写流水（降级指引，来自 usageLines）\\n` +\n' +
+      '            `回复前执行 \\`& .\\\\.dsh-fatfishdream-memory\\\\log.ps1 "一句话结论"\\`；` +\n' +
+      '            `cwd 必须是**已登记**项目的目录；` +\n' +
+      '            `脚本不存在时才退回 POST $env:DSH_WEB_URL/api/dsh-memory/log（cwd / sessionId 必带）；` +\n' +
+      '            `**绝不能** write / edit / pwsh 碰 memory.db。`\n' +
+      '          )',
+    to:
+      '          logger.warn?.(`[dsh-memory] 注入失败：${message}`)\n' +
+      "          return ''",
   },
   {
     id: 'M3',
@@ -802,6 +817,17 @@ const MUTATIONS = [
           '写记忆：只能用回复正文里的标记，不要用 write / edit 写记忆目录。',
           '\`<!--mem-log topic=开发日志\` 正文 \`-->\` → 流水',
         ]`,
+  },
+  {
+    id: 'M7',
+    label: '只删注入降级段的 usageLines 写流水指引（R18-A07 变异；diag 与最小声明段保留）',
+    from:
+      "            `## 写流水（降级指引，来自 usageLines）\\n` +\n" +
+      '            `回复前执行 \\`& .\\\\.dsh-fatfishdream-memory\\\\log.ps1 "一句话结论"\\`；` +\n' +
+      '            `cwd 必须是**已登记**项目的目录；` +\n' +
+      '            `脚本不存在时才退回 POST $env:DSH_WEB_URL/api/dsh-memory/log（cwd / sessionId 必带）；` +\n' +
+      '            `**绝不能** write / edit / pwsh 碰 memory.db。`',
+    to: "            ''",
   },
 ]
 

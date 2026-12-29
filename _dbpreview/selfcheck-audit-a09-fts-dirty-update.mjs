@@ -14,19 +14,33 @@
  * 不存在就跳过 'delete'，直接插入新值自愈脏行；正常行仍保持 delete-insert。
  * 删除路径原有的 `removeFtsRowSafe` / selfcheck-fts-safe-delete 语义不动。
  *
+ * ## A09 自愈留痕（R17 A09，2026-12-29 补）
+ *
+ * `syncFts` 跳过 delete 自愈时原先静默无日志，而 `removeFtsRowSafe` 跳过孤儿
+ * rowid 时会发 `fts-orphan-skipped` diag（`{ table, id, scope }`）。现要求两处
+ * 同事件名、同字段口径；本脚本先从 `hardDeleteOne` → `removeFtsRowSafe` 取参照
+ * 口径，再断言 `syncFts` 自愈发出同款 diag，且干净行更新不发该 diag。
+ *
  * ## 三段断言
  *
  *   ① 正向：真实源码 + `:memory:` 库 —— 覆盖 5 列表 logs 与 3 列表 rules /
  *      emotion。构造方法：直接 SQL 插主表、绕过 syncFts（= 历史脏行的形成方式）。
  *      · A 组「FTS 表空 + 单条脏行」：updateText / setTopic 不抛错、新词可搜、
- *        FTS 行自愈（修复前必抛 malformed）；
+ *        FTS 行自愈（修复前必抛 malformed）、发 fts-orphan-skipped 同口径 diag；
  *      · B 组「脏行与干净行共存」：脏行自愈，干净行仍正常 delete-insert，
- *        主表与 FTS 一致，旧词不再命中、新词可命中。
+ *        主表与 FTS 一致，旧词不再命中、新词可命中；干净行不产生该 diag；
+ *      · C 组「仅干净行」：updateText / setTopic 均不发 fts-orphan-skipped。
  *   ② 前提自证：脏行确实缺 FTS rowid、干净行确实有 —— 防造行方式漂移后空转。
+ *      另取 `removeFtsRowSafe` 的真实 diag 作为同口径参照，并断言其既有行为不回归。
  *   ③ 故障注入（系统临时目录拷贝，不碰真实源码，也不碰真实库）：
  *      M1 把 `syncFts` 的 oldRow 分支还原成修复前的裸 'delete' →
  *      对 A 组脏行 updateText / setTopic 必抛 `database disk image is malformed`，
  *      且 ① 的同一份核心断言必须红 —— 自证修复前必红、断言不是恒真。
+ *   ④ fix-a09-log（2026-12-29 审计复查）：removeFtsRowSafe 里的
+ *      `log('fts-orphan-skipped', …)` 未包 try/catch —— 传入会抛错的 log 回调时，
+ *      三条删除路径（hardDeleteOne / purgeByStatus / deleteScope）都会被
+ *      日志回调异常打断（旧代码必红）。修后：回调异常就地吞掉但回调确实被调过，
+ *      删除照常完成、返回形状不变；SQL 异常（removeFts 内部）不得被这个兜底吞掉。
  *
  * 不碰真实库（`:memory:`）；不需要 DSH 在跑。失败非零退出。
  */
@@ -63,6 +77,11 @@ const ftsCount = (db, table) =>
 const mainCount = (db, table) =>
   db.prepare(`SELECT COUNT(*) c FROM ${table}`).get().c
 
+/** A09 自愈与 removeFtsRowSafe 统一使用的 diag 事件名 */
+const ORPHAN_EVENT = 'fts-orphan-skipped'
+const orphanDiags = (logs) => logs.filter((x) => x.level === ORPHAN_EVENT)
+const detailKeys = (detail) => Object.keys(detail ?? {}).sort().join(',')
+
 /**
  * 直接 SQL 插主表、**绕过 syncFts** —— 这就是「主表有、FTS 无索引」历史脏行的
  * 形成方式（syncFts 曾在 2026-11-28 之前静默失败过，见 removeFtsRowSafe 注释）。
@@ -94,18 +113,40 @@ function insertCleanRow(db, table, text, topic = null) {
 /**
  * 核心断言组：①（真实源码，期望全绿）与 ③（变异体，期望红）共用同一份代码。
  * 每个子场景用独立的 `:memory:` 库，保证「FTS 表空」这一前提真实成立。
+ * `createStore(logs)` 接收 diag 收集数组，由调用方注入到 createDbStore 的 log。
  * 返回 [{ name, ok, detail }]，由调用方决定怎么记账。
  */
 function coreAssertions(createStore) {
   const results = []
   const eq = (name, ok, detail = '') => results.push({ name, ok, detail })
 
+  // ② 口径参照：removeFtsRowSafe 跳过孤儿 rowid 时发的 diag（事件名 + 字段集）
+  // 同时守它既有行为不回归（不抛错、主表行确实被删掉）。
+  const refLogs = []
+  const refDiag = (() => {
+    const store = createStore(refLogs)
+    const db = store.open()
+    const id = insertMainRow(db, 'logs', 'A09RefOrphanToken', 'A09RefOrphanTopic')
+    let threw = null
+    try { store.hardDeleteOne('logs', id) } catch (e) { threw = e }
+    eq('前提：removeFtsRowSafe 孤儿删除不抛错且主表行已删',
+      threw === null && db.prepare('SELECT id FROM logs WHERE id=?').get(id) === undefined,
+      threw ? String(threw?.message ?? threw) : '')
+    const hits = orphanDiags(refLogs)
+    eq('前提：removeFtsRowSafe 发 fts-orphan-skipped 且字段为 id,scope,table',
+      hits.length === 1 && hits[0].detail?.table === 'logs' && hits[0].detail?.id === id &&
+        hits[0].detail?.scope === 'a09-scope' && detailKeys(hits[0].detail) === 'id,scope,table',
+      JSON.stringify(hits))
+    return hits[0]?.detail ?? null
+  })()
+
   for (const table of ['logs', 'rules', 'emotion']) {
     const hasTopic = table !== 'emotion'
 
     // ---- A 组：FTS 表为空 + 单条脏行（修复前必抛 malformed）----
     {
-      const store = createStore()
+      const logs = []
+      const store = createStore(logs)
       const db = store.open()
       const oldText = `A09EmptyOld${table}Token`
       const newText = `A09EmptyNew${table}Token`
@@ -131,10 +172,18 @@ function coreAssertions(createStore) {
         eq(`${table}[空FTS] FTS 与主表条数一致`,
           ftsCount(db, table) === mainCount(db, table),
           `fts=${ftsCount(db, table)} main=${mainCount(db, table)}`)
+        const hits = orphanDiags(logs)
+        eq(`${table}[空FTS] updateText 自愈发 fts-orphan-skipped，与 removeFtsRowSafe 同口径`,
+          refDiag !== null && hits.length === 1 &&
+            hits[0].detail?.table === table && hits[0].detail?.id === dirtyId &&
+            hits[0].detail?.scope === (hasTopic ? 'a09-scope' : null) &&
+            detailKeys(hits[0].detail) === detailKeys(refDiag),
+          JSON.stringify(hits))
       }
     }
     if (hasTopic) {
-      const store = createStore()
+      const logs = []
+      const store = createStore(logs)
       const db = store.open()
       const oldTopic = `A09EmptyTopicOld${table}`
       const newTopic = `A09EmptyTopicNew${table}`
@@ -155,12 +204,20 @@ function coreAssertions(createStore) {
           String(ftsHit(db, table, oldTopic)))
         eq(`${table}[空FTS] setTopic 后 FTS 与主表条数一致`,
           ftsCount(db, table) === mainCount(db, table))
+        const hits = orphanDiags(logs)
+        eq(`${table}[空FTS] setTopic 自愈发 fts-orphan-skipped，与 removeFtsRowSafe 同口径`,
+          refDiag !== null && hits.length === 1 &&
+            hits[0].detail?.table === table && hits[0].detail?.id === dirtyId &&
+            hits[0].detail?.scope === 'a09-scope' &&
+            detailKeys(hits[0].detail) === detailKeys(refDiag),
+          JSON.stringify(hits))
       }
     }
 
     // ---- B 组：脏行与干净行共存，正常 delete-insert 不变 ----
     {
-      const store = createStore()
+      const logs = []
+      const store = createStore(logs)
       const db = store.open()
       const oldDirty = `A09DirtyOld${table}Token`
       const newDirty = `A09DirtyNew${table}Token`
@@ -200,6 +257,13 @@ function coreAssertions(createStore) {
           String(ftsHit(db, table, newDirty)))
         eq(`${table}[混合] 脏行旧词不命中`, ftsHit(db, table, oldDirty) === 0,
           String(ftsHit(db, table, oldDirty)))
+        const hits = orphanDiags(logs)
+        eq(`${table}[混合] updateText 脏行自愈发 fts-orphan-skipped，与 removeFtsRowSafe 同口径`,
+          refDiag !== null && hits.length === 1 &&
+            hits[0].detail?.table === table && hits[0].detail?.id === dirtyId &&
+            hits[0].detail?.scope === (hasTopic ? 'a09-scope' : null) &&
+            detailKeys(hits[0].detail) === detailKeys(refDiag),
+          JSON.stringify(hits))
       }
 
       if (hasTopic) {
@@ -213,10 +277,18 @@ function coreAssertions(createStore) {
           eq(`${table}[混合] setTopic 脏行 FTS 自愈`, ftsHasRowid(db, table, dirtyTopicId))
           eq(`${table}[混合] setTopic 脏行新 topic 可命中`, ftsHit(db, table, newDirtyTopic) === 1)
           eq(`${table}[混合] setTopic 脏行旧 topic 不命中`, ftsHit(db, table, oldDirtyTopic) === 0)
+          const hits = orphanDiags(logs)
+          eq(`${table}[混合] setTopic 脏行自愈发 fts-orphan-skipped，与 removeFtsRowSafe 同口径`,
+            refDiag !== null && hits.length === 2 &&
+              hits[1].detail?.table === table && hits[1].detail?.id === dirtyTopicId &&
+              hits[1].detail?.scope === 'a09-scope' &&
+              detailKeys(hits[1].detail) === detailKeys(refDiag),
+            JSON.stringify(hits))
         }
       }
 
       // 干净行：delete-insert 行为不变（旧词移除 + 新词命中）
+      const orphansBeforeClean = orphanDiags(logs).length
       let cThrew = null
       try { store.updateText(table, cleanId, newClean) } catch (e) { cThrew = e }
       eq(`${table}[混合] updateText(干净行) 不抛错`, cThrew === null,
@@ -227,8 +299,12 @@ function coreAssertions(createStore) {
         eq(`${table}[混合] 干净行 FTS 新词可命中`, ftsHit(db, table, newClean) === 1)
         eq(`${table}[混合] 干净行主表正文已更新`,
           db.prepare(`SELECT text FROM ${table} WHERE id=?`).get(cleanId)?.text === newClean)
+        eq(`${table}[混合] updateText(干净行) 不发 fts-orphan-skipped`,
+          orphanDiags(logs).length === orphansBeforeClean,
+          JSON.stringify(orphanDiags(logs).slice(orphansBeforeClean)))
       }
       if (hasTopic) {
+        const before = orphanDiags(logs).length
         let ctThrew = null
         try { store.setTopic(table, cleanTopicId, newCleanTopic) } catch (e) { ctThrew = e }
         eq(`${table}[混合] setTopic(干净行) 不抛错`, ctThrew === null,
@@ -238,6 +314,9 @@ function coreAssertions(createStore) {
           eq(`${table}[混合] setTopic 干净行旧 topic 不命中`, ftsHit(db, table, oldCleanTopic) === 0)
           eq(`${table}[混合] setTopic 干净行主表 topic 已更新`,
             db.prepare(`SELECT topic FROM ${table} WHERE id=?`).get(cleanTopicId)?.topic === newCleanTopic)
+          eq(`${table}[混合] setTopic(干净行) 不发 fts-orphan-skipped`,
+            orphanDiags(logs).length === before,
+            JSON.stringify(orphanDiags(logs).slice(before)))
         }
       }
 
@@ -245,13 +324,27 @@ function coreAssertions(createStore) {
         ftsCount(db, table) === mainCount(db, table),
         `fts=${ftsCount(db, table)} main=${mainCount(db, table)}`)
     }
+
+    // ---- C 组：完全无脏行（仅干净行）时 updateText / setTopic 都不打该 diag ----
+    {
+      const logs = []
+      const store = createStore(logs)
+      const db = store.open()
+      const cleanId = insertCleanRow(db, table, `A09OnlyCleanOld${table}Token`,
+        hasTopic ? `A09OnlyCleanOldTopic${table}` : null)
+      store.updateText(table, cleanId, `A09OnlyCleanNew${table}Token`)
+      if (hasTopic) store.setTopic(table, cleanId, `A09OnlyCleanNewTopic${table}`)
+      eq(`${table}[仅干净行] updateText/setTopic 均不发 fts-orphan-skipped`,
+        orphanDiags(logs).length === 0, JSON.stringify(orphanDiags(logs)))
+    }
   }
   return results
 }
 
 // ---------------------------------------------------------------- ① 正向
 console.log('=== ① 真实源码 + :memory: 库：脏行/干净行 updateText 与 setTopic ===\n')
-for (const r of coreAssertions(() => realCreateDbStore(':memory:', {}, () => {}))) {
+for (const r of coreAssertions((logs) =>
+  realCreateDbStore(':memory:', {}, (level, detail) => logs.push({ level, detail })))) {
   check(r.name, r.ok, r.detail)
 }
 
@@ -268,11 +361,31 @@ try {
     "    // 'delete' 会抛 database disk image is malformed（FTS 表为空时必现，\n" +
     '    // 非空时静默 no-op）。先确认 rowid 在不在，不在就跳过 delete，\n' +
     '    // 直接插新值自愈（正常行仍是 delete-insert）。\n' +
+    '    // 跳过时留 fts-orphan-skipped 诊断，与 db-store 的 removeFtsRowSafe\n' +
+    '    // 同事件、同字段口径（table / id / scope）。\n' +
     '    const exists = db.prepare(`SELECT rowid FROM ${fts} WHERE rowid=?`).get(id) !== undefined\n' +
     '    if (exists) {\n' +
     '      db.prepare(\n' +
     "        `INSERT INTO ${fts}(${fts}, rowid, ${cols.join(',')}) VALUES('delete', ${ph})`,\n" +
     '      ).run(id, ...ftsValues(table, asRow(oldRow)))\n' +
+    '    } else {\n' +
+    '      let scope = asRow(oldRow)?.scope ?? null\n' +
+    '      // updateText / setTopic 传给 syncFts 的 oldRow 是列投影（不含 scope），\n' +
+    '      // 而 removeFtsRowSafe 的 diag 带主表 scope；补查一次保证同口径。\n' +
+    '      // 只在自愈跳过 delete 时发生，且查询失败绝不中断自愈。\n' +
+    "      if (scope === null && ['logs', 'rules', 'archive'].includes(table)) {\n" +
+    '        try {\n' +
+    '          scope = db.prepare(`SELECT scope FROM ${table} WHERE id=?`).get(id)?.scope ?? null\n' +
+    '        } catch {\n' +
+    '          // 查不到就保持 null\n' +
+    '        }\n' +
+    '      }\n' +
+    '      const detail = { table, id, scope }\n' +
+    '      try {\n' +
+    "        if (typeof log === 'function') log('fts-orphan-skipped', detail)\n" +
+    '      } catch {\n' +
+    '        // 诊断回调异常绝不能中断自愈\n' +
+    '      }\n' +
     '    }\n' +
     '  }'
   const M1_TO =
@@ -293,7 +406,8 @@ try {
       fs.copyFileSync(path.join(PLUGIN_DIR, f), path.join(dir, f))
     }
     const mut = await import(pathToFileURL(path.join(dir, 'db-store.mjs')).href)
-    const m1CreateStore = () => mut.createDbStore(':memory:', {}, () => {})
+    const m1CreateStore = (logs = []) =>
+      mut.createDbStore(':memory:', {}, (level, detail) => logs.push({ level, detail }))
 
     // 直接验证修复前必抛 malformed（脏行 updateText / setTopic 两条路径，FTS 为空）
     const s1 = m1CreateStore()
@@ -317,6 +431,81 @@ try {
   }
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true })
+}
+
+// ------------------------------------------- ④ fix-a09-log：log 回调抛错不破坏删除路径
+console.log('\n=== ④ fix-a09-log：log 回调抛错时 removeFtsRowSafe 删除路径仍完成 ===\n')
+{
+  const seen = []
+  const store = realCreateDbStore(':memory:', {}, (level, detail) => {
+    seen.push(level)
+    throw new Error('injected log callback error')
+  })
+  const db = store.open()
+  const id1 = insertMainRow(db, 'logs', 'A09LogThrowHdToken', 'A09LogThrowHdTopic')
+  let hdThrew = null
+  try { store.hardDeleteOne('logs', id1) } catch (e) { hdThrew = e }
+  check('A09-log: hardDeleteOne(孤儿行) 在 log 抛错时不抛错且行已删（旧代码必红）',
+    hdThrew === null && db.prepare('SELECT id FROM logs WHERE id=?').get(id1) === undefined,
+    hdThrew ? String(hdThrew?.message ?? hdThrew) : '(行还在)')
+  check('A09-log: hardDeleteOne 路径 log 回调确实被调过（不是静默跳过）',
+    seen.includes('fts-orphan-skipped'), JSON.stringify(seen))
+}
+{
+  const seen = []
+  const store = realCreateDbStore(':memory:', {},
+    (level) => { seen.push(level); throw new Error('injected log callback error') })
+  const db = store.open()
+  db.prepare(
+    "INSERT INTO logs (scope, topic, summary, keywords, text, status) VALUES" +
+    " ('a09-scope', 'A09LogThrowPurgeTopic', 'A09LogThrowPurgeBody', '', 'A09LogThrowPurgeBody', 'stale')",
+  ).run()
+  let threw = null
+  try { store.purgeByStatus('logs', ['stale']) } catch (e) { threw = e }
+  check('A09-log: purgeByStatus 在 log 抛错时不抛错且行已删（旧代码必红）',
+    threw === null && mainCount(db, 'logs') === 0,
+    threw ? String(threw?.message ?? threw) : `(还在 ${mainCount(db, 'logs')} 行)`)
+  check('A09-log: purgeByStatus 路径 log 回调确实被调过',
+    seen.includes('fts-orphan-skipped'), JSON.stringify(seen))
+}
+{
+  const tmpScope = fs.mkdtempSync(path.join(os.tmpdir(), 'a09-log-throw-scope-'))
+  try {
+    const store = realCreateDbStore(':memory:', {},
+      () => { throw new Error('injected log callback error') })
+    const db = store.open()
+    db.prepare(
+      "INSERT INTO logs (scope, topic, summary, keywords, text, status) VALUES" +
+      " ('a09-del-scope', 'A09LogThrowScopeTopic', 'A09LogThrowScopeBody', '', 'A09LogThrowScopeBody', 'stale')",
+    ).run()
+    db.prepare(
+      "INSERT INTO rules (scope, kind, topic, text, status) VALUES" +
+      " ('a09-del-scope', 'pref', 'A09LogThrowScopeRuleTopic', 'A09LogThrowScopeRuleBody', 'active')",
+    ).run()
+    let threw = null
+    let res = null
+    try { res = await store.deleteScope('a09-del-scope', { backupDir: tmpScope }) } catch (e) { threw = e }
+    check('A09-log: deleteScope 在 log 抛错时不抛错且三表行已删（旧代码必红）',
+      threw === null && mainCount(db, 'logs') === 0 && mainCount(db, 'rules') === 0,
+      threw ? String(threw?.message ?? threw) : `(logs ${mainCount(db, 'logs')} / rules ${mainCount(db, 'rules')} 行还在)`)
+    check('A09-log: deleteScope 返回形状不变（ok:true 且 deleted 为按表计数）',
+      res !== null && res.ok === true && typeof res.deleted === 'object', JSON.stringify(res ?? null))
+  } finally {
+    fs.rmSync(tmpScope, { recursive: true, force: true })
+  }
+}
+{
+  // 对照组：SQL 异常绝不能被 log 兜底吞掉 —— FTS 表没了时 removeFtsRowSafe
+  // 的 exists 查询失败 → 交 removeFts 抛原始错误，这必须照样抛出。
+  // 旧代码同样绿（本来就没吞），这是防「修 log 时顺手吞掉一切」的回归护栏。
+  const store = realCreateDbStore(':memory:', {}, () => {})
+  const db = store.open()
+  const id = insertCleanRow(db, 'logs', 'A09SqlErrToken', 'A09SqlErrTopic')
+  db.exec('DROP TABLE logs_fts')
+  let threw = null
+  try { store.hardDeleteOne('logs', id) } catch (e) { threw = e }
+  check('A09-log: SQL 异常（FTS 表缺失）必须照常抛出，不得被 log 兜底吞掉',
+    threw !== null, threw ? '(照常抛出)' : '(没抛 —— 兜底把 SQL 异常也吞了！)')
 }
 
 console.log(`\n────────────────\n${pass} 通过 / ${fail} 失败`)

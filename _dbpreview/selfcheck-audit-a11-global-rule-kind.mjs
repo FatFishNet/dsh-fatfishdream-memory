@@ -30,7 +30,9 @@
  *      项目规则与画像不受影响。
  *   ④ 变异自证（系统临时目录副本，不碰真实源码/真实记忆根）：
  *      M1 createEntry 不强制 pref；M2 upgradeToGlobal 不置 pref；M3 客户端全局仍带旧 kind；
- *      M4 /entry/create diag 仍记原始 kind。每次必须红 ≥1，用完清理临时目录。
+ *      M4 /entry/create diag 仍记原始 kind；M5 去掉打开时归一；M6 去掉查重命中归一；
+ *      M7 去掉 index.js 启动期归一调用/diag。每次必须红 ≥1，用完清理临时目录。
+ *   R10-1–R10-3（A11 × B13 历史全局非 pref 死行自动归一）：见 r10Assertions。
  *
  * 不碰真实 memory.db / policy.md / 记忆根目录；不需要 DSH 在跑。失败非零退出。
  */
@@ -142,6 +144,261 @@ function coreAssertions(createStore) {
       JSON.stringify(dup))
     const p = store.createEntry({ table: 'profile', text: 'A11ProfileUnaffected' })
     eq(`⑤ profile 表写入不受影响`, p.ok === true && p.table === 'profile')
+  }
+
+  return results
+}
+
+/** 从 index.js 抽真实 initDbStore() 函数源码（供 R10 启动期归一行为级断言） */
+function extractInitDbStore(indexSrc) {
+  const at = indexSrc.indexOf('  function initDbStore() {')
+  if (at < 0) throw new Error('找不到 initDbStore 定义')
+  const open = indexSrc.indexOf('{', at)
+  let depth = 0
+  let state = 'code'
+  let quote = ''
+  let i = open
+  for (; i < indexSrc.length; i++) {
+    const ch = indexSrc[i]
+    const next = indexSrc[i + 1]
+    if (state === 'code') {
+      if (ch === '/' && next === '/') { state = 'line'; i++; continue }
+      if (ch === '/' && next === '*') { state = 'block'; i++; continue }
+      if (ch === "'" || ch === '"' || ch === '`') { state = 'str'; quote = ch; continue }
+      if (ch === '{') depth++
+      else if (ch === '}') {
+        depth--
+        if (depth === 0) { i++; break }
+      }
+    } else if (state === 'line') {
+      if (ch === '\n') state = 'code'
+    } else if (state === 'block') {
+      if (ch === '*' && next === '/') { state = 'code'; i++ }
+    } else if (state === 'str') {
+      if (ch === '\\') { i++; continue }
+      if (ch === quote) state = 'code'
+    }
+  }
+  return indexSrc.slice(at, i)
+}
+
+/** R10 用：系统临时目录里的独立文件库，种历史死行；绝不碰真实 memory.db */
+function makeR10FileDb() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'a11-r10-file-'))
+  const fileDb = path.join(dir, 'memory.db')
+  const seed = (rows) => {
+    const s = realCreateDbStore(fileDb, {}, () => {})
+    const d = s.open()
+    const ins = d.prepare(`INSERT INTO rules (scope,kind,text,status) VALUES (?,?,?,?)`)
+    for (const [scope, kind, text, status] of rows) ins.run(scope, kind, text, status)
+    s.close()
+  }
+  return { dir, fileDb, seed }
+}
+
+/**
+ * R10（A11 × B13）行为级断言：
+ *   R10-1 临时库种全局 redline/state（含 stale）→ 打开后 normalizeGlobalRuleKinds() 归一为 pref；
+ *   R10-2 同文本 createEntry 命中旧行归一为 pref、不新增重复行；项目级 redline/state 不受影响；
+ *   R10-3 index.js 真实 initDbStore() 启动期归一一次并 diag('global-rule-kind-normalized', {count})，
+ *      count=0 时静默；factsTextSync 口径不变（仍只取 pref + active）。
+ */
+function r10Assertions({ createDbStore, indexSrc }) {
+  const results = []
+  const eq = (name, ok, detail = '') => results.push({ name, ok, detail })
+  const make = () => createDbStore(':memory:', {}, () => {})
+  const rowsOfText = (store, text) =>
+    store.open().prepare('SELECT id,scope,kind,status FROM rules WHERE text=?').all(text)
+
+  // R10-1 打开后一次性归一
+  {
+    const store = make()
+    const d = store.open()
+    const ins = d.prepare(`INSERT INTO rules (scope,kind,text,status) VALUES (?,?,?,?)`)
+    const redText = 'R10LegacyGlobalRedline'
+    const stateText = 'R10LegacyGlobalState'
+    const prefText = 'R10LegacyGlobalPref'
+    const staleText = 'R10LegacyGlobalStaleRedline'
+    ins.run(GLOBAL, 'redline', redText, 'active')
+    ins.run(GLOBAL, 'state', stateText, 'active')
+    ins.run(GLOBAL, 'pref', prefText, 'active')
+    ins.run(GLOBAL, 'redline', staleText, 'stale')
+    ins.run('r10-proj', 'redline', 'R10ProjRedline', 'active')
+    ins.run('r10-proj', 'state', 'R10ProjState', 'active')
+
+    const before = store.factsTextSync().text
+    eq('R10-1 归一前 factsTextSync 只取全局 pref（不含 redline/state/stale）',
+      before.includes(prefText) && !before.includes(redText) &&
+      !before.includes(stateText) && !before.includes(staleText), before)
+
+    store.open()
+    const count = typeof store.normalizeGlobalRuleKinds === 'function'
+      ? store.normalizeGlobalRuleKinds() : null
+    eq('R10-1 normalizeGlobalRuleKinds() 返回受影响行数 3', count === 3, String(count))
+    for (const [text, label] of [[redText, 'redline'], [stateText, 'state'], [staleText, 'stale redline']]) {
+      const rows = rowsOfText(store, text)
+      eq(`R10-1 历史全局 ${label} 归一为 pref`, rows.length === 1 && rows[0].kind === 'pref', JSON.stringify(rows))
+    }
+    eq('R10-1 已有全局 pref 行不受影响', rowsOfText(store, prefText)[0]?.kind === 'pref')
+    const projRows = [...rowsOfText(store, 'R10ProjRedline'), ...rowsOfText(store, 'R10ProjState')]
+    eq('R10-1 项目级 redline/state 不受影响',
+      projRows.length === 2 && projRows[0].kind === 'redline' && projRows[1].kind === 'state',
+      JSON.stringify(projRows))
+    const after = store.factsTextSync().text
+    eq('R10-1 归一后全局注入含原 redline/state、仍不含 stale（口径不变）',
+      after.includes(prefText) && after.includes(redText) &&
+      after.includes(stateText) && !after.includes(staleText), after)
+    const again = typeof store.normalizeGlobalRuleKinds === 'function'
+      ? store.normalizeGlobalRuleKinds() : null
+    eq('R10-1 再次归一幂等返回 0', again === 0, String(again))
+  }
+
+  // R10-2 createEntry 全局查重命中非 pref 旧行 → 归一为 pref，不新增重复行
+  for (const kind of ['redline', 'state']) {
+    const store = make()
+    const text = `R10DupGlobal${kind}同文本归一`
+    const d = store.open()
+    d.prepare(`INSERT INTO rules (scope,kind,text,status) VALUES (?,?,?,?)`)
+      .run(GLOBAL, kind, text, 'active')
+    const seedId = d.prepare(`SELECT id FROM rules WHERE text=?`).get(text).id
+    const r = store.createEntry({ table: 'rules', scope: GLOBAL, kind: 'pref', text })
+    eq(`R10-2 createEntry(global,${kind} 重复) 返回 kind='pref' 且 duplicate:true`,
+      r.ok === true && r.duplicate === true && r.kind === 'pref' && r.id === seedId, JSON.stringify(r))
+    const rows = rowsOfText(store, text)
+    eq(`R10-2 createEntry(global,${kind} 重复) 不新增重复行且落库 pref`,
+      rows.length === 1 && rows[0].kind === 'pref' && rows[0].id === seedId, JSON.stringify(rows))
+    eq(`R10-2 createEntry(global,${kind} 重复) 归一后 factsTextSync 可见`,
+      store.factsTextSync().text.includes(text), store.factsTextSync().text)
+  }
+  {
+    const store = make()
+    store.createEntry({ table: 'rules', scope: 'r10-proj', kind: 'redline', text: 'R10ProjDupRedline' })
+    store.createEntry({ table: 'rules', scope: 'r10-proj', kind: 'state', text: 'R10ProjDupState' })
+    const da = store.createEntry({ table: 'rules', scope: 'r10-proj', kind: 'pref', text: 'R10ProjDupRedline' })
+    const db = store.createEntry({ table: 'rules', scope: 'r10-proj', kind: 'pref', text: 'R10ProjDupState' })
+    eq('R10-2 项目级 redline 查重命中不归一',
+      da.duplicate === true && da.kind === 'redline' && rowsOfText(store, 'R10ProjDupRedline')[0].kind === 'redline',
+      JSON.stringify(da))
+    eq('R10-2 项目级 state 查重命中不归一',
+      db.duplicate === true && db.kind === 'state' && rowsOfText(store, 'R10ProjDupState')[0].kind === 'state',
+      JSON.stringify(db))
+  }
+
+  // R10-3 index.js 真实 initDbStore() 启动期归一 + diag
+  {
+    const fnSrc = extractInitDbStore(indexSrc)
+    const makeCtx = (sink) => {
+      const factory = new Function(
+        'createDbStore', 'diag', 'logger', 'config', 'join',
+        `let dbStore, dbPath, dbStoreError;\n${fnSrc}\nreturn { get dbStore() { return dbStore }, get dbPath() { return dbPath }, get dbStoreError() { return dbStoreError }, initDbStore };`,
+      )
+      return factory(
+        createDbStore,
+        (event, payload) => sink.push({ event, ...payload }),
+        {},
+        { root: path.dirname(fileDb) },
+        path.join,
+      )
+    }
+    const { dir, fileDb, seed } = makeR10FileDb()
+    try {
+      seed([
+        [GLOBAL, 'redline', 'R10InitRedline', 'active'],
+        [GLOBAL, 'state', 'R10InitState', 'active'],
+        ['r10-proj', 'redline', 'R10InitProjRedline', 'active'],
+      ])
+      const diags = []
+      const ctx = makeCtx(diags)
+      ctx.initDbStore()
+      eq('R10-3 initDbStore() 成功且 db-ready',
+        ctx.dbStore !== undefined && diags.some((x) => x.event === 'db-ready'),
+        JSON.stringify({ error: ctx.dbStoreError, diags }))
+      const d = diags.find((x) => x.event === 'global-rule-kind-normalized')
+      eq('R10-3 initDbStore() 发出 diag(global-rule-kind-normalized, {count:2})',
+        d?.count === 2, JSON.stringify(diags))
+      const rows = ctx.dbStore
+        ? ctx.dbStore.open().prepare(`SELECT scope,kind,text FROM rules ORDER BY id`).all()
+        : []
+      eq('R10-3 启动后全局 redline/state 归一、项目级未动',
+        rows.find((x) => x.text === 'R10InitRedline')?.kind === 'pref' &&
+        rows.find((x) => x.text === 'R10InitState')?.kind === 'pref' &&
+        rows.find((x) => x.text === 'R10InitProjRedline')?.kind === 'redline',
+        JSON.stringify(rows))
+      eq('R10-3 启动后 factsTextSync 含归一后的全局规则',
+        !!ctx.dbStore && ctx.dbStore.factsTextSync().text.includes('R10InitRedline') &&
+        ctx.dbStore.factsTextSync().text.includes('R10InitState'))
+      ctx.dbStore?.close()
+
+      const diags2 = []
+      const ctx2 = makeCtx(diags2)
+      ctx2.initDbStore()
+      eq('R10-3 无死行时再次启动不刷 global-rule-kind-normalized 日志（count=0 静默）',
+        !diags2.some((x) => x.event === 'global-rule-kind-normalized'), JSON.stringify(diags2))
+      ctx2.dbStore?.close()
+    } finally {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+      } catch (e) {
+        eq('R10-3 临时库清理失败（不应发生）', false, `${e.code}: ${fs.readdirSync(dir).join(',')}`)
+      }
+    }
+  }
+
+  // R10-4 启动期归一失败隔离：不得否定已打开的库；open 失败要先 close（R10 复查）
+  {
+    const fnSrc = extractInitDbStore(indexSrc)
+    const makeCtx = (create, sink, warnings, root) => {
+      const factory = new Function(
+        'createDbStore', 'diag', 'logger', 'config', 'join',
+        `let dbStore, dbPath, dbStoreError;\n${fnSrc}\nreturn { get dbStore() { return dbStore }, get dbPath() { return dbPath }, get dbStoreError() { return dbStoreError }, initDbStore };`,
+      )
+      return factory(
+        create,
+        (event, payload) => sink.push({ event, ...payload }),
+        { warn: (...args) => warnings.push(args.join(' ')) },
+        { root },
+        path.join,
+      )
+    }
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'a11-r10-normalize-'))
+    try {
+      const diags = []
+      const warnings = []
+      const store = createDbStore(':memory:', {}, () => {})
+      store.normalizeGlobalRuleKinds = () => { throw new Error('R10 normalize boom') }
+      const ctx = makeCtx(() => store, diags, warnings, dir)
+      const ok = ctx.initDbStore()
+      eq('R10-4 归一抛错时 initDbStore() 仍返回 true 且保留 dbStore',
+        ok === true && ctx.dbStore === store,
+        JSON.stringify({ ok, hasStore: ctx.dbStore !== undefined, error: ctx.dbStoreError }))
+      eq('R10-4 归一抛错时记录失败 diag、不写 db-FAILED、仍写 db-ready',
+        diags.some((x) => x.event === 'global-rule-kind-normalize-FAILED') &&
+        !diags.some((x) => x.event === 'db-FAILED') &&
+        diags.some((x) => x.event === 'db-ready'),
+        JSON.stringify(diags))
+      eq('R10-4 归一抛错时库仍可读（open 不抛）',
+        (() => { try { ctx.dbStore.open(); return true } catch { return false } })(),
+        'dbStore.open 失败')
+      eq('R10-4 归一抛错时告警可见', warnings.some((w) => w.includes('归一失败')), JSON.stringify(warnings))
+      ctx.dbStore?.close()
+    } finally {
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }) } catch {}
+    }
+
+    const diags = []
+    const warnings = []
+    let closed = 0
+    const failing = {
+      open() { throw new Error('R10 open boom') },
+      close() { closed += 1; return { ok: true } },
+    }
+    const ctx = makeCtx(() => failing, diags, warnings, os.tmpdir())
+    const ok = ctx.initDbStore()
+    eq('R10-4 open 失败时 initDbStore() 返回 false 且清空 dbStore',
+      ok === false && ctx.dbStore === undefined, JSON.stringify({ ok, hasStore: ctx.dbStore !== undefined }))
+    eq('R10-4 open 失败时先 close 已打开的句柄', closed === 1, `closed=${closed}`)
+    eq('R10-4 open 失败时写 db-FAILED', diags.some((x) => x.event === 'db-FAILED'), JSON.stringify(diags))
   }
 
   return results
@@ -322,12 +579,17 @@ console.log('\n=== ③ /entry/create 真实路由 handler 的 diag 落库 kind =
 for (const r of await diagAssertions(indexSrc)) {
   check(r.name, r.ok, r.detail)
 }
+console.log('\n=== R10-1–R10-3 历史全局非 pref 死行归一 ===\n')
+for (const r of r10Assertions({ createDbStore: realCreateDbStore, indexSrc })) {
+  check(r.name, r.ok, r.detail)
+}
 
 // ---------------------------------------------------------------- ④ 变异自证
 console.log('\n=== ④ 变异自证（系统临时目录副本，不碰真实源码/真实库） ===\n')
 const storeSrc = fs.readFileSync(path.join(PLUGIN_DIR, 'db-store.mjs'), 'utf8')
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'a11-global-rule-kind-'))
 let mutRed = 0
+const MUT_TOTAL = 7
 try {
   const copyDeps = (dir) => {
     fs.mkdirSync(dir, { recursive: true })
@@ -407,10 +669,64 @@ try {
     check(`M4（diag 仍记原始 kind）路由 diag 断言必红 ≥1`, ok,
       ok ? red.map((x) => x.name).join('；') : '(全绿 = 断言恒真)')
   }
+
+  // M5：去掉打开时的一次性归一
+  const M5_FROM =
+    "    const info = d.prepare(`UPDATE rules SET kind='pref' WHERE scope=? AND kind<>'pref'`).run(GLOBAL)\n    return info.changes"
+  const M5_TO = '    return 0 // M5：去掉打开时归一'
+  check('M5 变异锚点唯一', storeSrc.split(M5_FROM).length - 1 === 1)
+  {
+    const dir = path.join(tmpRoot, 'm5')
+    copyDeps(dir)
+    fs.writeFileSync(path.join(dir, 'db-store.mjs'), storeSrc.replace(M5_FROM, M5_TO), 'utf8')
+    const mut = await import(pathToFileURL(path.join(dir, 'db-store.mjs')).href)
+    const red = r10Assertions({ createDbStore: mut.createDbStore, indexSrc }).filter((x) => !x.ok)
+    const ok = red.length >= 1
+    if (!ok) mutRed++
+    check(`M5（去掉打开时归一）R10 断言必红 ≥1`, ok,
+      ok ? red.map((x) => x.name).join('；') : '(全绿 = 断言恒真)')
+  }
+
+  // M6：去掉 createEntry 查重命中时的归一
+  const M6_FROM = [
+    "          if (s === GLOBAL && dup.kind !== 'pref') {",
+    "            tx.prepare(`UPDATE rules SET kind='pref' WHERE id=?`).run(dup.id)",
+    "            return { ok: true, id: dup.id, duplicate: true, table: 'rules', persona, kind: 'pref' }",
+    '          }',
+  ].join('\n')
+  const M6_TO = '          // M6：去掉查重命中时的归一'
+  check('M6 变异锚点唯一', storeSrc.split(M6_FROM).length - 1 === 1)
+  {
+    const dir = path.join(tmpRoot, 'm6')
+    copyDeps(dir)
+    fs.writeFileSync(path.join(dir, 'db-store.mjs'), storeSrc.replace(M6_FROM, M6_TO), 'utf8')
+    const mut = await import(pathToFileURL(path.join(dir, 'db-store.mjs')).href)
+    const red = r10Assertions({ createDbStore: mut.createDbStore, indexSrc }).filter((x) => !x.ok)
+    const ok = red.length >= 1
+    if (!ok) mutRed++
+    check(`M6（去掉查重命中归一）R10 断言必红 ≥1`, ok,
+      ok ? red.map((x) => x.name).join('；') : '(全绿 = 断言恒真)')
+  }
+
+  // M7：去掉 index.js 启动期归一调用与 diag
+  const M7_FROM = [
+    '      const normalized = dbStore.normalizeGlobalRuleKinds?.() ?? 0',
+    "      if (normalized > 0) diag('global-rule-kind-normalized', { count: normalized })",
+  ].join('\n')
+  const M7_TO = '      // M7：去掉启动期归一调用'
+  check('M7 变异锚点唯一', indexSrc.split(M7_FROM).length - 1 === 1)
+  {
+    const red = r10Assertions({ createDbStore: realCreateDbStore, indexSrc: indexSrc.replace(M7_FROM, M7_TO) })
+      .filter((x) => !x.ok)
+    const ok = red.length >= 1
+    if (!ok) mutRed++
+    check(`M7（去掉启动期归一调用/diag）R10 断言必红 ≥1`, ok,
+      ok ? red.map((x) => x.name).join('；') : '(全绿 = 断言恒真)')
+  }
 } finally {
-  fs.rmSync(tmpRoot, { recursive: true, force: true })
+  fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
 }
 
-console.log(`\n变异红数：${4 - mutRed}/4（每台变异 ≥1 条断言变红）`)
+console.log(`\n变异红数：${MUT_TOTAL - mutRed}/${MUT_TOTAL}（每台变异 ≥1 条断言变红）`)
 console.log(`────────────────\n${pass} 通过 / ${fail} 失败`)
 process.exit(fail === 0 && mutRed === 0 ? 0 : 1)

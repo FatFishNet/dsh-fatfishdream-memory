@@ -25,6 +25,8 @@
  *        确认卡片、不发 POST；
  *     W6 preview 缺失（取消后强触发旧「开始迁移」onClick）或 preview 的
  *        from/to 与当前输入不对应时，不渲染确认卡片、不发 POST。
+ *     W7（R14-A12）真改名成功且响应带 `stateSynced.keys` 时，提示列出全部
+ *        同步过的目录（不只显示 `stateSynced.key`）。
  *   工作区清理：
  *     C1 解锁 → 选 scope → 输入 name/count → 武装 → 删除… → 确认卡片 →
  *        取消武装清 armed+confirming、卡片消失；重新武装不自动确认；再确认可删；
@@ -44,6 +46,7 @@
  *   M2 取消预览/取消武装不重置（并去掉重新预览/重新武装开头的清除）；
  *   M3 确认卡片不看 preview/armed；
  *   M4 武装过期/解锁超时不清 confirming（并去掉重新武装开头的清除）；
+ *   M5（R14-A12）改名成功提示只显示 key、不列 stateSynced.keys；
  * 每个变异须让基线至少红 1 条并打印红数；finally 清理副本，不留 `.mutbak`。
  * 末尾断言生产 client.js 哈希前后一致。
  */
@@ -278,6 +281,7 @@ function createHarness(src) {
     renameCanRename: true,
     renamePreviewFrom: null,
     renamePreviewTo: null,
+    stateSynced: null,
     unlocked: false,
     unlockExpiresAt: 0,
     unlockTtlMs: 600000,
@@ -340,7 +344,7 @@ function createHarness(src) {
             ok: true,
             checks: [{ check: 'old-empty', table: 'archive', ok: true, want: 3, got: 3 }],
           },
-          stateSynced: null,
+          stateSynced: mock.stateSynced,
         })
       }
       if (u === API_CLEANUP_UNLOCK) {
@@ -849,6 +853,23 @@ async function runSuite(src) {
     }
   })
 
+  await runCase('W7（R14-A12）改名成功提示展示 stateSynced.keys 全部同步目录', async () => {
+    const keys = ['proj-old', 'proj-old2', 'D-work']
+    const { env, rt } = await openWorkspace(src)
+    env.mock.stateSynced = { key: 'proj-old', scope: 'proj-new', keys }
+    await fillWorkspace(rt)
+    await previewWorkspace(rt)
+    await startWorkspaceConfirm(rt)
+    clickButton(rt, '确认迁移')
+    await settle(rt)
+    const card = textOf(rt.getTree())
+    check('W7 前置：真改名 POST 发出', renameReal(env).length === 1)
+    check('W7 成功提示包含同步过的目录汇总文案', card.includes('同步过的目录（3 个）'), card.slice(-400))
+    for (const k of keys) {
+      check(`W7 成功提示列出 stateSynced.keys 中的「${k}」`, card.includes(k))
+    }
+  })
+
   // ---------------- 工作区清理 ----------------
 
   await runCase('C1 正常清理流程 + 取消武装清确认态 + 重新武装可再确认', async () => {
@@ -1234,13 +1255,28 @@ const MUTATIONS = [
       return s
     },
   },
+  {
+    name: 'M5（R14-A12）改名成功提示只显示 key，不列 stateSynced.keys',
+    mutate(src) {
+      return replaceAllChecked(
+        src,
+        `                      (Array.isArray(wsResult.stateSynced.keys) && wsResult.stateSynced.keys.length
+                        ? \`；同步过的目录（\${wsResult.stateSynced.keys.length} 个）：\${wsResult.stateSynced.keys.join('、')}\`
+                        : '') +
+`,
+        `                      '' +
+`,
+      )
+    },
+  },
 ]
 
 console.log('\n=== 变异自证（系统临时目录源码副本，每个变异须红 ≥1）===')
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-c09-confirm-reset-'))
 let mutPass = 0
 let mutFail = 0
-try {
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-c09-confirm-reset-'))
+  try {
   for (const m of MUTATIONS) {
     let mutated
     try {
@@ -1275,16 +1311,17 @@ try {
         (red.length ? `（例：${red[0].name}）` : '  ← 变异存活'),
     )
   }
-  const leftovers = fs.readdirSync(tmp).filter((f) => f.endsWith('.mutbak'))
-  const noBak = leftovers.length === 0
-  if (!noBak) mutFail++
-  console.log(`  ${noBak ? 'PASS' : 'FAIL'}  临时目录无 .mutbak 残留`)
-} finally {
-  fs.rmSync(tmp, { recursive: true, force: true })
+    const leftovers = fs.readdirSync(tmp).filter((f) => f.endsWith('.mutbak'))
+    const noBak = leftovers.length === 0
+    if (!noBak) mutFail++
+    console.log(`  ${noBak ? 'PASS' : 'FAIL'}  临时目录无 .mutbak 残留`)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+  const cleaned = !fs.existsSync(tmp)
+  if (!cleaned) mutFail++
+  console.log(`  ${cleaned ? 'PASS' : 'FAIL'}  临时目录已清理`)
 }
-const cleaned = !fs.existsSync(tmp)
-if (!cleaned) mutFail++
-console.log(`  ${cleaned ? 'PASS' : 'FAIL'}  临时目录已清理`)
 
 const REAL_SHA_AFTER = crypto
   .createHash('sha256')

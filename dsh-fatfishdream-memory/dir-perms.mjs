@@ -229,11 +229,14 @@ async function hasLooseAcl(target) {
 }
 
 // 紧急恢复可读性的授权（不是回滚到原 ACL —— 目的是别把插件自己锁在门外）。
+// R19：只授**当前用户** F。旧实现授 `*S-1-5-11`（Authenticated Users）Modify，
+// 在「apply 已收紧、canRead 因外部共享锁短暂失败」时会把普通用户组加回去，
+// 反而比调用前更宽松（2026-12-28 实测）。不授 AU/BU/WD。
 // 目录用 (OI)(CI)；文件**不能**带 (OI)(CI)：实测文件上带继承标志会产出空 DACL。
-const EMERGENCY_GRANT_DIR = '*S-1-5-11:(OI)(CI)M'
-const EMERGENCY_GRANT_FILE = '*S-1-5-11:M'
-function emergencyGrantArgs(target, isDir) {
-  return [target, '/grant', isDir ? EMERGENCY_GRANT_DIR : EMERGENCY_GRANT_FILE]
+const EMERGENCY_GRANT_DIR = (user) => `${user}:(OI)(CI)F`
+const EMERGENCY_GRANT_FILE = (user) => `${user}:F`
+function emergencyGrantArgs(target, isDir, user) {
+  return [target, '/grant', isDir ? EMERGENCY_GRANT_DIR(user) : EMERGENCY_GRANT_FILE(user)]
 }
 
 // C35：同一目标的权限操作在进程内串行化。并发的两次 securePathPerms 各自
@@ -409,17 +412,17 @@ async function securePathPermsWithSnapshot(target, user, log, snapshot) {
     //    部分应用了前面的操作。必须回读当前 ACL 再决定（见
     //    recoverAfterApplyFailure）：未变才报 icacls-apply-failed，
     //    已变则重试/回滚，并把实际状态与尝试写进 detail。
-    return await recoverAfterApplyFailure(target, snapshot, applyArgs, isDir, log)
+    return await recoverAfterApplyFailure(target, snapshot, applyArgs, isDir, log, user)
   }
 
   // 验收 ①：改完必须仍能读。读不了说明把自己锁在外面了。
   if (!canRead(target)) {
-    // 回滚：把继承恢复 + 授予 Authenticated Users 读，至少保证能用。
+    // 紧急授权：只把当前用户 F 授回去，至少保证能用（R19：不再授 AU/BU/WD）。
     // ⚠️ 这里只在「彻底读不了」时才走，且尽量宽松 —— 目的是**恢复可用**，
     //    不是恢复成原始形态（原始形态的具体 ACE 我们没法逐条重建）。
-    // 回滚授权同样用 SID（`*S-1-5-11` = Authenticated Users），不依赖本地化组名；
-    // 文件不能带 (OI)(CI)（会产生空 DACL），见 emergencyGrantArgs。
-    await runIcacls(emergencyGrantArgs(target, isDir))
+    //    授权对象是当前用户（用户名本地化不适用，保持与 apply 同一写法）；
+    //    文件不能带 (OI)(CI)（会产生空 DACL），见 emergencyGrantArgs。
+    await runIcacls(emergencyGrantArgs(target, isDir, user))
     return { status: PERMS_RESULT.DEGRADED, reason: 'read-back-failed-rolled-back' }
   }
 
@@ -464,7 +467,7 @@ async function securePathPermsWithSnapshot(target, user, log, snapshot) {
  * `read-back-failed-rolled-back` 语义；每个返回都带可审计的 detail
  * （是否变化、是否重试、回滚结果）。
  */
-async function recoverAfterApplyFailure(target, snapshot, applyArgs, isDir, log) {
+async function recoverAfterApplyFailure(target, snapshot, applyArgs, isDir, log, user) {
   const detail = {
     targetType: isDir ? 'dir' : 'file',
     applyArgs: [...applyArgs],
@@ -509,7 +512,7 @@ async function recoverAfterApplyFailure(target, snapshot, applyArgs, isDir, log)
   detail.retryApplied = retry !== null
 
   if (!canRead(target)) {
-    await runIcacls(emergencyGrantArgs(target, isDir))
+    await runIcacls(emergencyGrantArgs(target, isDir, user))
     return finish(PERMS_RESULT.DEGRADED, 'read-back-failed-rolled-back', {
       stage: 'after-retry',
       canRead: false,
@@ -541,7 +544,7 @@ async function recoverAfterApplyFailure(target, snapshot, applyArgs, isDir, log)
   detail.rollback = restore === null ? 'failed' : 'ok'
 
   if (!canRead(target)) {
-    await runIcacls(emergencyGrantArgs(target, isDir))
+    await runIcacls(emergencyGrantArgs(target, isDir, user))
     return finish(PERMS_RESULT.DEGRADED, 'read-back-failed-rolled-back', {
       stage: 'after-rollback',
       canRead: false,

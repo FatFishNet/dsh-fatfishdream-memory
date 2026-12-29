@@ -38,6 +38,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { runCaptured } from './lib-spawn-capture.mjs'
 
@@ -49,15 +50,112 @@ const INDEX = path.join(REPO, 'index.js')
 const SCOPE_DELETE = path.join(REPO, 'scope-delete.mjs')
 const SRC = {
   'index.js': fs.readFileSync(INDEX, 'utf8'),
+  'db-store.mjs': fs.readFileSync(path.join(REPO, 'db-store.mjs'), 'utf8'),
   'scope-delete.mjs': fs.readFileSync(SCOPE_DELETE, 'utf8'),
 }
 const SRC_SHA = {
   'index.js': createHash('sha256').update(SRC['index.js']).digest('hex'),
+  'db-store.mjs': createHash('sha256').update(SRC['db-store.mjs']).digest('hex'),
   'scope-delete.mjs': createHash('sha256').update(SRC['scope-delete.mjs']).digest('hex'),
 }
 const RESULT_MARKER = '__B02_RESULT__'
 const noop = () => {}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+/**
+ * R17-B02 并发注入夹具：只在子进程测试里 patch `DatabaseSync.prototype.prepare`，
+ * 在生产连接完成**第一条 scope 读取 SELECT** 之后，用第二条连接提交一次真实写入。
+ *
+ * ## 为什么这样注入
+ *
+ * - 不需要碰生产代码，也不需要等真实时钟碰运气：写入精确发生在「scope 列表读取」
+ *   与「逐 scope 快照读取」之间（旧实现），或「单查询读事务」内部（新实现）。
+ * - WAL 模式下，一次 `BEGIN`（只读事务）内的后续 SELECT 仍看旧快照，所以新实现
+ *   能保持同快照；而 autocommit 的每一次 SELECT 都会看到新提交 → 跨快照混用。
+ * - 覆盖 arm 路径：在 `snapshotScope` 的三条 SELECT 之间注入，检验三表计数与
+ *   minId/maxId 指纹是否来自同一个快照（arm 与 status 同口径）。
+ */
+const tearHook = {
+  armed: false,
+  mode: null,
+  reads: 0,
+  injections: 0,
+  writer: null,
+  writeSql: null,
+  error: null,
+}
+
+function installReadTearHook() {
+  const origPrepare = DatabaseSync.prototype.prepare
+  DatabaseSync.prototype.prepare = function (sql, ...args) {
+    const stmt = origPrepare.call(this, sql, ...args)
+    if (!tearHook.armed || this === tearHook.writer) return stmt
+    const text = String(sql ?? '')
+    if (!/^\s*SELECT\b/i.test(text) || !/\bFROM\s+(rules|logs|archive)\b/i.test(text)) return stmt
+    for (const method of ['all', 'get']) {
+      const orig = typeof stmt[method] === 'function' ? stmt[method].bind(stmt) : null
+      if (!orig) continue
+      stmt[method] = (...a) => {
+        const out = orig(...a)
+        tearHook.reads += 1
+        // 第一条 scope 读取 SELECT 完成后立即提交并发写（每次 hook 只注入一次）
+        if (tearHook.reads === 1 && tearHook.writeSql && tearHook.writer) {
+          tearHook.injections += 1
+          try {
+            tearHook.writer.exec('BEGIN IMMEDIATE')
+            for (const s of tearHook.writeSql) tearHook.writer.exec(s)
+            tearHook.writer.exec('COMMIT')
+          } catch (e) {
+            tearHook.error = String(e?.message ?? e)
+            try {
+              tearHook.writer.exec('ROLLBACK')
+            } catch { /* 别掩盖原始错误 */ }
+          }
+        }
+        return out
+      }
+    }
+    return stmt
+  }
+}
+
+function armTearHook(dbPath, mode, writeSql) {
+  tearHook.armed = true
+  tearHook.mode = mode
+  tearHook.reads = 0
+  tearHook.injections = 0
+  tearHook.error = null
+  tearHook.writeSql = writeSql
+  tearHook.writer = new DatabaseSync(dbPath)
+}
+
+function disarmTearHook() {
+  tearHook.armed = false
+  tearHook.mode = null
+  tearHook.writeSql = null
+  try {
+    tearHook.writer?.close()
+  } catch { /* 测试收尾尽力而为 */ }
+  tearHook.writer = null
+}
+
+/** 一条 status/arm 记录能否完全匹配某个真实快照（计数 + total + 指纹同源） */
+function matchesSnap(entry, snap, fpFn) {
+  if (!entry || !snap) return false
+  const counts = {
+    rules: snap.tables.rules.all,
+    logs: snap.tables.logs.all,
+    archive: snap.tables.archive.all,
+  }
+  const fp = fpFn({ scope: entry.scope, ...counts, ranges: snap.tables })
+  return (
+    entry.tables?.rules === counts.rules &&
+    entry.tables?.logs === counts.logs &&
+    entry.tables?.archive === counts.archive &&
+    entry.total === snap.total.all &&
+    entry.fingerprint === fp
+  )
+}
 
 function makeFakeCtx() {
   const routes = []
@@ -175,6 +273,9 @@ async function runSuite(indexPath, workRoot) {
   const S_STALE = 'ScopeStaleOnly'
   const S_GLOBAL = '__global__'
   const S_EMPTY = 'ScopeEmptyNever'
+  const S_H1 = 'ScopeConcurrentH1'
+  const S_H2 = 'ScopeConcurrentH2'
+  const S_INJECTED = 'ScopeConcurrentInjected'
 
   // ---- 种数据（在 apply 之前；apply 会打开同一个临时库）----
   const seed = createDbStore(dbPath, {}, () => {})
@@ -201,6 +302,13 @@ async function runSuite(indexPath, workRoot) {
 
     // 全局规则：不能出现在 status 列表里，也不能被武装删除
     seed.appendFact('全局偏好-b02-不能删')
+
+    // H/I 并发快照夹具专用 scope（不干扰 A–G 的既有断言）
+    for (let i = 1; i <= 3; i++) seed.appendLog(S_H1, `h1-log-${i}`, { topic: '开发日志' })
+    seed.appendProjectNote(S_H2, 'h2-rule-1', 'pref')
+    seed.appendLog(S_H2, 'h2-log-1', { topic: '开发日志' })
+    seed.appendLog(S_H2, 'h2-log-2', { topic: '开发日志' })
+    seed.appendArchive({ scope: S_H2, role: 'user', text: 'h2-archive-1', sessionId: 'b02', turn: 1, step: 1 })
   } finally {
     seed.close()
   }
@@ -486,6 +594,90 @@ async function runSuite(indexPath, workRoot) {
     `status=${armGlobal.status} error=${armGlobal.payload?.error}`,
   )
 
+  // ---- H. 并发写入下 status 的 scope 列表与逐 scope 快照必须同一快照 ----
+  const hPreScopes = [S_ALPHA, S_BETA, S_GAMMA, S_STALE, S_H1, S_H2]
+  const hPreSnaps = new Map(hPreScopes.map((s) => [s, snapOf(s)]))
+  armTearHook(dbPath, 'status', [
+    `DELETE FROM logs WHERE scope='${S_H1}'`,
+    `INSERT INTO logs(scope, ts, text, status, writer) VALUES('${S_INJECTED}','2026-12-29T00:00:00.000Z','injected-status-1','active','test')`,
+    `INSERT INTO logs(scope, ts, text, status, writer) VALUES('${S_INJECTED}','2026-12-29T00:00:00.001Z','injected-status-2','active','test')`,
+  ])
+  const stH = await getStatus()
+  const hInjections = tearHook.injections
+  const hReads = tearHook.reads
+  const hHookError = tearHook.error
+  disarmTearHook()
+
+  const hPostSnaps = new Map([S_H1, S_H2, S_INJECTED].map((s) => [s, snapOf(s)]))
+  const hScopes = stH.payload?.scopes ?? []
+  const hSet = hScopes.map((x) => x.scope).sort()
+  const preExpected = hPreScopes.filter((s) => hPreSnaps.get(s).total.all > 0).sort()
+  const postExpected = [...new Set([...hPreScopes, S_INJECTED])]
+    .filter((s) => (hPostSnaps.get(s) ?? hPreSnaps.get(s))?.total.all > 0)
+    .sort()
+  const hMatchPre = hScopes.every((x) => matchesSnap(x, hPreSnaps.get(x.scope), fingerprintScopeCounts))
+  const hMatchPost = hScopes.every((x) =>
+    matchesSnap(x, hPostSnaps.get(x.scope) ?? hPreSnaps.get(x.scope), fingerprintScopeCounts),
+  )
+  const hSetIsPre = JSON.stringify(hSet) === JSON.stringify(preExpected)
+  const hSetIsPost = JSON.stringify(hSet) === JSON.stringify(postExpected)
+  eq(
+    'H1: 前置：并发写入确实在 status 读取期间提交',
+    hInjections === 1 && hHookError === null && hReads >= 1,
+    `injections=${hInjections} reads=${hReads} error=${hHookError}`,
+  )
+  eq(
+    'H2: ★ status 的 scope 列表、tables、total 与指纹全部来自同一个快照（无跨快照混用）',
+    (hMatchPre && hSetIsPre) || (hMatchPost && hSetIsPost),
+    `matchPre=${hMatchPre} setPre=${hSetIsPre} matchPost=${hMatchPost} setPost=${hSetIsPost} ` +
+      `got=${JSON.stringify(hScopes.map((x) => ({ scope: x.scope, tables: x.tables, total: x.total, fp: x.fingerprint?.slice(0, 10) })))} ` +
+      `pre=${JSON.stringify(preExpected)} post=${JSON.stringify(postExpected)}`,
+  )
+  eq(
+    'H3: 并发写入下 status 不列出 0 行的 scope',
+    hScopes.every((x) => x.total > 0),
+    JSON.stringify(hScopes.filter((x) => x.total === 0).map((x) => x.scope)),
+  )
+
+  // ---- I. arm 路径同样使用单一快照（status 与 arm 指纹同口径同快照）----
+  const iPre = snapOf(S_H2)
+  armTearHook(dbPath, 'arm', [
+    `DELETE FROM rules WHERE scope='${S_H2}'`,
+    `INSERT INTO logs(scope, ts, text, status, writer) VALUES('${S_H2}','2026-12-29T00:00:00.002Z','injected-arm-log','active','test')`,
+  ])
+  const armI = await arm({ scope: S_H2, confirmName: S_H2, confirmCount: iPre.total.all })
+  const iInjections = tearHook.injections
+  const iHookError = tearHook.error
+  const iReads = tearHook.reads
+  disarmTearHook()
+  const iPost = snapOf(S_H2)
+  const iCounts = armI.payload?.counts
+  const iRow = {
+    scope: S_H2,
+    tables: iCounts,
+    total: iCounts ? iCounts.rules + iCounts.logs + iCounts.archive : null,
+    fingerprint: armI.payload?.fingerprint,
+  }
+  eq(
+    'I1: 前置：并发写入确实在 arm 读取期间提交',
+    iInjections === 1 && iHookError === null && iReads >= 1,
+    `injections=${iInjections} reads=${iReads} error=${iHookError}`,
+  )
+  eq(
+    'I2: ★ arm 的 counts/total/fingerprint 来自单一快照（三表不跨快照混用）',
+    armI.status === 200 &&
+      (matchesSnap(iRow, iPre, fingerprintScopeCounts) || matchesSnap(iRow, iPost, fingerprintScopeCounts)),
+    `status=${armI.status} arm=${JSON.stringify(iRow)} pre=${JSON.stringify(iPre.tables)} post=${JSON.stringify(iPost.tables)}`,
+  )
+  const h2FromStatus = hScopes.find((x) => x.scope === S_H2)
+  eq(
+    'I3: ★ 并发写入下 arm 指纹仍与 status 指纹一致（同一快照口径）',
+    armI.status === 200 &&
+      Boolean(h2FromStatus?.fingerprint) &&
+      h2FromStatus.fingerprint === armI.payload?.fingerprint,
+    `status=${h2FromStatus?.fingerprint?.slice(0, 12)} arm=${armI.payload?.fingerprint?.slice(0, 12)}`,
+  )
+
   return results
 }
 
@@ -500,7 +692,7 @@ const MUTANTS = [
     label: 'status 把计数对象当 ranges（= B02 修复前形状）',
     replacements: [
       {
-        from: '            ranges: snap.tables,\n',
+        from: '            ranges: sc.snapshot.tables,\n',
         to: '            ranges: counts,\n',
       },
     ],
@@ -558,6 +750,49 @@ const MUTANTS = [
         to:
           '          tables: snap.tables,\n' +
           '          total: snap.total.all,\n',
+      },
+    ],
+  },
+  {
+    id: 'M6',
+    file: 'db-store.mjs',
+    label: '读快照事务去掉 BEGIN（退回 autocommit 多次读 → 跨快照混用）',
+    replacements: [
+      {
+        from:
+          "  function withReadSnapshot(fn) {\n" +
+          "    const d = open()\n" +
+          "    if (inTransaction) return fn(d)\n" +
+          "    beginTransaction(d)\n" +
+          "    try {\n" +
+          "      const result = fn(d)\n" +
+          "      commitTransaction(d)\n" +
+          "      return result\n" +
+          "    } catch (error) {\n" +
+          "      rollbackTransaction(d)\n" +
+          "      throw error\n" +
+          "    }\n" +
+          "  }\n",
+        to:
+          "  function withReadSnapshot(fn) {\n" +
+          "    const d = open()\n" +
+          "    return fn(d)\n" +
+          "  }\n",
+      },
+    ],
+  },
+  {
+    id: 'M7',
+    file: 'index.js',
+    label: 'status 退回 1+3N 两次独立读取（= B02 原缺陷）',
+    replacements: [
+      {
+        from: '      const scopes = dbStore.listScopesWithSnapshot()\n',
+        to:
+          '      const scopes = dbStore.listScopesWithData().map((sc) => ({\n' +
+          '        ...sc,\n' +
+          '        snapshot: dbStore.snapshotScope(sc.scope),\n' +
+          '      }))\n',
       },
     ],
   },
@@ -634,7 +869,7 @@ async function main() {
   } else {
     check(
       '真实源码：套件产出全部断言（没有空套件假绿）',
-      Array.isArray(real.results) && real.results.length >= 24,
+      Array.isArray(real.results) && real.results.length >= 34,
       `断言数=${real.results?.length}`,
     )
     for (const r of real.results ?? []) check(`真实源码：${r.name}`, r.ok, r.detail)
@@ -713,6 +948,11 @@ async function main() {
     sha256File(INDEX),
   )
   check(
+    '生产 db-store.mjs 未被改动（SHA256 前后一致）',
+    sha256File(path.join(REPO, 'db-store.mjs')) === SRC_SHA['db-store.mjs'],
+    sha256File(path.join(REPO, 'db-store.mjs')),
+  )
+  check(
     '生产 scope-delete.mjs 未被改动（SHA256 前后一致）',
     sha256File(SCOPE_DELETE) === SRC_SHA['scope-delete.mjs'],
     sha256File(SCOPE_DELETE),
@@ -744,6 +984,7 @@ if (process.argv[2] === '--suite') {
   process.env.DSH_HOME = path.join(home, '.dsh')
   // 本进程启动即解锁删除功能（scope-delete.mjs 的既定用法），方便走真实路由
   process.env.DSH_MEMORY_ALLOW_SCOPE_DELETE = '1'
+  installReadTearHook()
   const results = await runSuite(indexPath, workRoot)
   process.stdout.write('\n' + RESULT_MARKER + JSON.stringify(results) + '\n')
   process.exit(0)

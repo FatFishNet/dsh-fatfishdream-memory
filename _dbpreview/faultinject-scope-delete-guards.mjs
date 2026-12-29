@@ -16,19 +16,12 @@
  *   M9 `hookError` 恒为 null（吞掉 onAfterDelete 错误）→ hookError 必须红
  *   M10 `vacuum` 恒为 null（不执行也不上报）→ vacuum 必须红
  *
- * ⚠️ 与其它 faultinject 一样：跑时不要并行改代码。
+ * 安全：变异只落在临时副本，真实仓库文件零改动（统一走 `lib-faultinject-temp.mjs`）。
  */
-import fs from 'node:fs'
-import path from 'node:path'
-import crypto from 'node:crypto'
-import { fileURLToPath } from 'node:url'
-import { runCaptured } from './lib-spawn-capture.mjs'
+import { createSandbox, watchRepo } from './lib-faultinject-temp.mjs'
 
-const HERE = path.dirname(fileURLToPath(import.meta.url))
-const REPO = path.resolve(HERE, '..')
-const DB_STORE = path.join(REPO, 'dsh-fatfishdream-memory', 'db-store.mjs')
-const SELFCHECK = path.join(HERE, 'selfcheck-scope-delete.mjs')
-const sha = (s) => crypto.createHash('sha256').update(s).digest('hex')
+const DB_STORE = 'dsh-fatfishdream-memory/db-store.mjs'
+const SELFCHECK = '_dbpreview/selfcheck-scope-delete.mjs'
 
 let pass = 0
 let fail = 0
@@ -44,32 +37,33 @@ function check(name, ok, detail = '') {
   }
 }
 
-function trial(label, file, from, to) {
-  const original = fs.readFileSync(file, 'utf8')
-  const originalHash = sha(original)
+function trial(box, label, from, to) {
+  const original = box.read(DB_STORE)
   const n = original.split(from).length - 1
   if (n !== 1) {
     check(`${label} 锚点唯一`, false, `实际匹配 ${n} 处`)
     return
   }
+  box.write(DB_STORE, original.replace(from, to))
+  let r
   try {
-    fs.writeFileSync(file, original.replace(from, to), 'utf8')
-    const r = runCaptured([SELFCHECK], { cwd: REPO, timeout: 180000 })
-    const ran = r.status !== null
-    check(`${label} → 期望红，实际 exit=${r.status}`, ran && r.status !== 0, ran ? '' : '子进程没跑起来')
+    r = box.run(SELFCHECK, 180000)
   } finally {
-    fs.writeFileSync(file, original, 'utf8')
-    check(`${label} 还原后 sha256 一致`, sha(fs.readFileSync(file, 'utf8')) === originalHash)
+    box.write(DB_STORE, original)
   }
+  const ran = r.status !== null
+  check(`${label} → 期望红，实际 exit=${r.status}`, ran && r.status !== 0, ran ? '' : '子进程没跑起来')
 }
 
 console.log('=== 改造 H1/H2 修复点，selfcheck 第 3 段必须变红 ===\n')
 
-// M7：去掉事务内的行数再校验（保留备份校验，只拆 H1 的修复）
-trial(
-  'M7 去掉事务内行数再校验（H1）',
-  DB_STORE,
-  `      for (const t of SCOPE_TABLES) {
+const watch = watchRepo()
+const box = createSandbox('scope-delete-guards')
+try {
+  // M7：去掉事务内的行数再校验（保留备份校验，只拆 H1 的修复）
+  trial(box,
+    'M7 去掉事务内行数再校验（H1）',
+    `      for (const t of SCOPE_TABLES) {
         if (actual[t] !== backupCounts[t]) {
           throw new Error(
             \`删除期间该工作区有新数据写入（\${t}：备份 \${backupCounts[t]} 行，\` +
@@ -79,49 +73,55 @@ trial(
         }
       }
 `,
-  '',
-)
+    '',
+  )
 
-// M8：H2 的修复失效 —— 让「FTS 里没有该 rowid」时**也照常调 removeFts**
-//     （回到修复前：脏行会让整个 scope 删不掉）
-//     ⚠️ 变异体里**不能保留 return** —— 第一版写了 `removeFts(...); return`，
-//     结果 removeFts 之后立刻 return，与「修复前的行为」不等价，
-//     测试自然绿，差点被误读成「断言没测到」。
-trial(
-  'M8 脏行保护失效（H2）',
-  DB_STORE,
-  `    if (!exists) {
-      log('fts-orphan-skipped', { table, id, scope: row?.scope ?? null })
-      return
-    }`,
-  `    if (!exists) {
-      removeFts(d, table, id, row)
-    }`,
-)
+  // M8：H2 的修复失效 —— 让「FTS 里没有该 rowid」时**也照常调 removeFts**
+  //     （回到修复前：脏行会让整个 scope 删不掉）
+  //     ⚠️ 变异体里**不能保留 return** —— 第一版写了 `removeFts(...); return`，
+  //     结果 removeFts 之后立刻 return，与「修复前的行为」不等价，
+  //     测试自然绿，差点被误读成「断言没测到」。
+  trial(box,
+    'M8 脏行保护失效（H2）',
+    // ⚠️ 2026-12-29 fix-a09-log 把 log 调用包进了 try/catch（前面还隔着注释行），
+    //    旧锚点 `if (!exists) { log(...)` 已匹配不到。改从 try+log 行起锚 ——
+    //    `log('fts-orphan-skipped'` 在 db-store 里全文件唯一。
+    `      try {
+        log('fts-orphan-skipped', { table, id, scope: row?.scope ?? null })
+      } catch {
+        /* 诊断回调异常绝不中断删除/自愈路径 */
+      }
+      return`,
+    `      removeFts(d, table, id, row)`,
+  )
 
-// M9：吞掉 onAfterDelete 的错误
-trial(
-  'M9 hookError 恒为 null',
-  DB_STORE,
-  `        hookError = String(error?.message ?? error)`,
-  `        hookError = null`,
-)
+  // M9：吞掉 onAfterDelete 的错误
+  trial(box,
+    'M9 hookError 恒为 null',
+    `        hookError = String(error?.message ?? error)`,
+    `        hookError = null`,
+  )
 
-// M10：vacuum 恒为 null（不执行也不上报）
-//     ⚠️ 锚点必须带上行首缩进：`vacuumResult = {` 在文件里出现 2 次
-//     （成功分支 6 空格缩进、失败分支也是），只写不带缩进的片段会「锚点不唯一」。
-trial(
-  'M10 vacuum 恒为 null',
-  DB_STORE,
-  `      vacuumResult = { ok: true, before: sizeBefore, after: statSync(dbPath).size }\n`,
-  `      vacuumResult = null\n`,
-)
+  // M10：vacuum 恒为 null（不执行也不上报）
+  //     ⚠️ 锚点必须带上行首缩进：`vacuumResult = {` 在文件里出现 2 次
+  //     （成功分支 6 空格缩进、失败分支也是），只写不带缩进的片段会「锚点不唯一」。
+  trial(box,
+    'M10 vacuum 恒为 null',
+    `      vacuumResult = { ok: true, before: sizeBefore, after: statSync(dbPath).size }\n`,
+    `      vacuumResult = null\n`,
+  )
 
-// 还原后必须回绿
-{
-  const r = runCaptured([SELFCHECK], { cwd: REPO, timeout: 180000 })
-  check('全部还原后 selfcheck 回绿（exit=0）', r.status === 0, `exit=${r.status}`)
+  // 还原后必须回绿
+  {
+    const r = box.run(SELFCHECK, 180000)
+    check('全部还原后 selfcheck 回绿（exit=0）', r.status === 0, `exit=${r.status}`)
+  }
+} finally {
+  box.cleanup()
 }
+
+const after = watch.check()
+check('真实仓库文件零改动（哈希前后一致）', after.ok, after.diffs.join(' | '))
 
 console.log(`\n────────────────\nPASS=${pass} FAIL=${fail}`)
 if (fail > 0) console.log('失败项: ' + bad.join(' / '))

@@ -67,7 +67,16 @@ console.log('\n=== 1. Z · 裸 ROLLBACK 必须包 try（待办 Z）===\n')
     bare === 0,
     bare ? `${bare}/${total} 处是裸的` : '',
   )
-  check('确实扫到了 ROLLBACK（否则上一条是空断言）', total >= 3, `只扫到 ${total} 处`)
+  // 2026-12-29 事务 helper 统一后：直接 `d.exec('ROLLBACK')` 收敛到
+  // `rollbackTransaction()` 一处（仍须包在 try 里，上一条断言继续守它），
+  // 各写事务改为调用 helper。因此这里同时数 helper 的引用，防止把
+  // 「只剩 helper 一处」误判成「扫不到 ROLLBACK」的空断言。
+  const rollbackUses = (STORE.match(/\brollbackTransaction\s*\(/g) || []).length
+  check(
+    '确实扫到了 ROLLBACK（否则上一条是空断言）',
+    total >= 1 && rollbackUses >= 4,
+    `直接 ROLLBACK ${total} 处、rollbackTransaction 引用 ${rollbackUses} 处`,
+  )
 
   // ★ 行为级自证：旧写法在 ROLLBACK 抛错时**会丢掉原始错误**。
   //   这条不依赖源码形态，是真正在验证「修的值不值」。

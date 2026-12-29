@@ -5,7 +5,7 @@
 > 说明列取自各脚本**源码头部第一行注释**，跟着脚本走、不会另存漂移。
 > 想要「每条脚本完整讲什么、补过哪些盲区」的手工精编说明 → 见 [`TESTING.md`](TESTING.md)。
 
-**当前脚本数：175**
+**当前脚本数：182**
 
 | 脚本 | 种类 | 首行说明 |
 |---|---|---|
@@ -134,8 +134,8 @@
 | `selfcheck-b5-migration-race` | 校验/回归 | 自检：B5 迁移窗口增强配置并发写 409、队列内检查在写盘之前与迁移前等待在途写的回归 |
 | `selfcheck-enhance-tab-status` | 校验/回归 | 自检：增强功能页两组开关状态行的真实渲染表达式行为矩阵（含故障注入自证） |
 | `selfcheck-mutation-tool-guard` | 校验/回归 | 自检：变异测试脚本的主入口守卫、单实例锁与中断恢复保护（不触发真实变异） |
-| `selfcheck-audit-a08-policy-bom` | 校验/回归 | 代码审计修复清单 A08 回归：policy.md 带 UTF-8 BOM 时读取链失效（2026-12-27） |
-| `selfcheck-audit-b09-rules-newline` | 校验/回归 | 代码审计修复清单 B09 回归：`locateRulesSection` 在 policy.md 无尾随换行时， |
+| `selfcheck-audit-a08-policy-bom` | 校验/回归 | 审计 A08 回归：policy.md 带 UTF-8 BOM 时读取链失效（2026-12-27） |
+| `selfcheck-audit-b09-rules-newline` | 校验/回归 | 审计 B09 回归：`locateRulesSection` 在 policy.md 无尾随换行时， |
 | `selfcheck-audit-b10-fallback-utf8` | 校验/回归 | 回归：B10 —— 注入兜底长命令发 UTF-8 字节；usageLines 与 /log 契约一致。 |
 | `selfcheck-audit-b08-root-paths` | 校验/回归 | B08 回归：初始记忆根目录配置只接受 auto / 绝对路径 / 精确 `~`、`~/...`、`~\...`。 |
 | `selfcheck-audit-b11-is-inside-realpath` | 校验/回归 | B11 回归：`isInside` 只是词法比较，Windows junction / 符号链接可绕过迁移守卫。 |
@@ -143,13 +143,15 @@
 | `selfcheck-audit-b12-open-db` | 校验/回归 | B12 + C18 回归：`openMemoryDb` 错误路径 close / WAL 返回值校验 / VACUUM 失败留痕。 |
 | `selfcheck-audit-a09-fts-dirty-update` | 校验/回归 | 回归：FTS 更新路径保护历史脏行（A09，2026-12-27 新增）。 |
 | `selfcheck-audit-b13-store-guards` | 校验/回归 | B13 回归：查重看状态 / setReview 校验列与行 / hardDeleteOne 拒绝 archive。 |
+| `selfcheck-audit-txn-nesting` | 校验/回归 | 回归：db-store 全部 BEGIN 站点走统一事务标记（fix-txn-nesting，2026-12-29 审计复查）。 |
 | `selfcheck-audit-a04-log-5xx` | 校验/回归 | A04 回归（行为级 + 变异自证）：`/api/dsh-memory/log` 内部错误不许再返回 400， |
 | `selfcheck-audit-a05-log-scope` | 校验/回归 | A05 回归（行为级 + 变异自证）：`/log` 必须有「已登记项目的 cwd」或「显式合法 scope」， |
 | `selfcheck-audit-a06-turn-write-accounting` | 校验/回归 | A06 回归：**本轮流水写入单一记账 + 补记判定只看写入凭据**（2026-12-27）。 |
 | `selfcheck-audit-a11-global-rule-kind` | 校验/回归 | 回归：A11 全局规则 kind 统一为 pref（D01 决策 A，2026-12-27 新增）。 |
-| `selfcheck-audit-a01-table-required` | 校验/回归 | A01 回归：四表同号 id 下强制显式 table、消除按 id 猜表、review/restore 修复。 |
+| `selfcheck-audit-a01-table-required` | 校验/回归 | A01 + R06 回归：四表同号 id 下强制显式 table、消除按 id 猜表、review/restore 修复； |
 | `selfcheck-audit-a14-marker-canonical` | 校验/回归 | A14 + C16：唯一标记规范（D02=A、D03=A）的同一语料双端一致性 + 变异自证。 |
 | `selfcheck-audit-a07-state-degrade` | 校验/回归 | A07 回归：state 读取/解析降级、注入失败声明段、resolveProjectKey 防 null、情绪分支（2026-12-27）。 |
+| `selfcheck-audit-r03-log-scope-guard` | 校验/回归 | R03 回归（A07 × A05）：流水 scope 守卫 —— 五个 appendLog 写入点逐个验，state 损坏时标记不落 __global__。 |
 | `selfcheck-audit-a12-scope-rename-state` | 校验/回归 | A12 回归：`/scope/rename` 的 state.json 同步必须按**有效 scope** 枚举所有项目。 |
 | `selfcheck-audit-a10-client-race` | 校验/回归 | 回归：A10 客户端页签/筛选竞态（2026-12-28 新增）。 |
 | `selfcheck-audit-a13-emotion-misjudge` | 校验/回归 | A13：情绪判定三处误判的回归 + 变异自证。 |
@@ -161,12 +163,12 @@
 | `selfcheck-audit-b02-scope-delete-fingerprint` | 校验/回归 | B02 回归（真实 apply + 真实路由行为级 + 变异自证）： |
 | `selfcheck-audit-b03-entry-topic-update` | 校验/回归 | B03 回归：/entry/topic 校验与批量原子性；/entry/update 校验与事务化。 |
 | `selfcheck-audit-b04-danger-routes-complete` | 校验/回归 | B04 回归：DANGER_ROUTES 清单完整 —— 所有非 /log 的写方法路由必须入列。 |
-| `selfcheck-audit-b05-root-move-edit-failure` | 校验/回归 | B05 回归：`/root/move` 在 migrateRoot / rebindDbStore 成功、仅 `editor.edit` |
+| `selfcheck-audit-b05-root-move-edit-failure` | 校验/回归 | B05/R01 回归：`/root/move` 在 migrateRoot / rebindDbStore 成功、仅配置没写成时 |
 | `selfcheck-audit-b06-scope-encoding-validation` | 校验/回归 | 回归：B06 —— 注入示例的 scope 编码、Markdown 显示转义，以及改名 / `/log` |
 | `selfcheck-audit-b07-dir-perms-verify` | 校验/回归 | B07 回归：`dir-perms.mjs` 的三处权限加固缺陷（2026-12-28）。 |
 | `selfcheck-audit-b14-collect-turn-texts` | 校验/回归 | B14 回归：补记取文本必须限定在本 turn，且只把真实用户来源当用户说。 |
 | `selfcheck-audit-b15-memory-search-scope` | 校验/回归 | B15 回归（行为级 + 变异自证）：`/memory search` 在解析不到已登记项目时 |
-| `selfcheck-audit-b16-readonly-routes-503` | 校验/回归 | B16 回归（行为级 + 变异自证）：库不可用时 6 个只读接口必须明确 503。 |
+| `selfcheck-audit-b16-readonly-routes-503` | 校验/回归 | B16 回归（行为级 + 变异自证）：库不可用时 7 个只读接口必须明确 503。 |
 | `selfcheck-audit-b17-session-map-cleanup` | 校验/回归 | B17 回归：按会话/按轮 Map 的生命周期清理（2026-12-28）。 |
 | `selfcheck-audit-b18-heartbeat-status` | 校验/回归 | B18 回归：未配置收尾语时不再每轮误报 `missing`；补齐「count===1 但不在末条」的 |
 | `selfcheck-audit-b19-user-archive-turn` | 校验/回归 | B19 回归：user 侧 archive 行必须带上本轮 turn（2026-12-28 代码审计）。 |
@@ -182,5 +184,10 @@
 | `selfcheck-audit-c11-action-message` | 校验/回归 | 回归：C11 操作提示不被 load() 成功分支清掉（2026-12-28 新增）。 |
 | `selfcheck-audit-c12-domcontentloaded-cleanup` | 校验/回归 | 回归：C12 卸载时清理未触发的 DOMContentLoaded 监听 + disposed/start 幂等。 |
 | `selfcheck-audit-c20-codepoint-budget` | 校验/回归 | C20 回归：`joinWithBudget` 码点预算 + `updateText` summary 口径。 |
-| `selfcheck-audit-b04-enhancements-get-intent` | 校验/回归 | 回归：B04 把 `/api/dsh-memory/enhancements` 纳入 DANGER_ROUTES 后， |
+| `selfcheck-audit-b04-enhancements-get-intent` | 校验/回归 | 回归：B04 把 `/api/dsh-memory/enhancements` 纳入 DANGER_ROUTES，R12 把 |
+| `selfcheck-audit-c25-project-move-guards` | 校验/回归 | C25 回归：`/api/dsh-memory/project/move` 拒绝 UNC/网络共享路径，且 project 必须与 |
+| `selfcheck-audit-c24-unlock-token-invalidation` | 校验/回归 | C24 回归（真实 apply + 真实四路由 + 变异自证）： |
+| `selfcheck-audit-c31-count-heartbeat-occurrences` | 校验/回归 | C31 回归：`countHeartbeat` 统计「出现次数」而非「含收尾语的行数」。 |
+| `selfcheck-audit-c21-list-scopes-contract` | 校验/回归 | C21 回归（行为级 + 变异自证）：`listScopes` 与 `/entries` 的 scopes 契约。 |
+| `selfcheck-audit-r11-root-pointer-mismatch` | 校验/回归 | R11 回归：启动期「指针根 ≠ 配置根」的可观测性（只加诊断，不改选址优先级）。 |
 | `scripts-list` | 校验/回归 | 脚本索引生成器 / 新鲜度检查（批 5 精简版，2026-12-13）。 |

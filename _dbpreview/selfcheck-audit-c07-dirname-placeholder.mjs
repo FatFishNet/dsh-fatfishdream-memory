@@ -3,23 +3,23 @@
  *
  * 旧实现设置页输入框 `placeholder: 'D:\\FatFishDream-memory'` 写死旧目录名，
  * 与当前默认目录名不一致，`overview().dirName`（`/state` 的 `dirName`）没被使用。
- * 现在占位符只由 `/state` 的 `dirName` 经 `rootPlaceholder()` 动态生成：
- *   - `dirName` 存在：`例如：D:\<dirName>`；
- *   - `/state` 未就绪 / `dirName` 缺失或空白：通用提示 `请输入记忆根目录的绝对路径`，
- *     不退回旧名或客户端写死的新名字。
+ * 现在占位符只由 `/state` 派生（R14-C07 去掉写死盘符 `D:\`）：
+ *   - `dirName` 与非系统盘候选 `drives` 都存在：`例如：<drives[0].root><dirName>`；
+ *   - `/state` 未就绪 / `dirName` 缺失或空白 / 无候选盘（`drives` 为空，
+ *     例如只有系统盘 `onSystemDrive:true`）：通用提示 `请输入记忆根目录的绝对路径`，
+ *     不写死盘符、不退回旧名或客户端写死的新名字。
  *
  * 用**真实 client.js 源码**在 VM 里加载（假 React hooks + 假 fetch，不启浏览器/服务、
  * 不碰真实记忆根），行为断言：
  *   ① 默认规则页不渲染根目录输入框，切到「存储设置」才渲染；
- *   ② `/state` 返回 `dirName='custom-dir'` → 占位符为 `例如：D:\custom-dir`，
+ *   ② `/state` 返回 `dirName='custom-dir', drives=[{root:'E:\\'}]` → 占位符为 `例如：E:\custom-dir`，
  *      不含旧名 `FatFishDream-memory` / 硬编码默认名 `dsh-fatfishdream-memory`；
  *   ③ `rootDraft` 回填 `/state` 的 `root`，用户输入后再次刷新 `/state`
  *      不覆盖现有草稿，且 `dirName` 变化时占位符同步更新；
  *   ④ `/state` 未就绪（pending）→ 占位符为通用文案；
  *   ⑤ `/state` 缺 `dirName` / `dirName` 为空白 → 占位符为通用文案，不回落硬编码名；
- *   ⑥ 源码不再包含 `D:\\FatFishDream-memory` 字面量、不再写死
- *      `D:\\dsh-fatfishdream-memory`，且 placeholder 由
- *      `rootPlaceholder(info?.dirName)` 接线。
+ *   ⑥ 源码不含写死盘符 `D:\\`（也不含旧/新硬编码目录名），且 placeholder 由
+ *      `rootPlaceholder(info)` 接线。
  *
  * 变异自证：系统临时目录源码副本，分别恢复硬编码旧占位符、忽略 info.dirName、
  * dirName 缺失时退回硬编码新目录名、不渲染 placeholder；每个变异至少红 1 条；
@@ -40,6 +40,7 @@ const REAL_SHA_BEFORE = crypto.createHash('sha256').update(REAL_SRC).digest('hex
 const API_STATE = '/api/dsh-memory/state'
 const OLD_LITERAL = 'D:\\\\FatFishDream-memory'
 const HARDCODED_NEW_LITERAL = 'D:\\\\dsh-fatfishdream-memory'
+const HARDCODED_DRIVE_LITERAL = 'D:\\\\'
 const FALLBACK_PLACEHOLDER = '请输入记忆根目录的绝对路径'
 const tick = () => new Promise((resolve) => setImmediate(resolve))
 
@@ -84,7 +85,7 @@ function rootInput(rt) {
       e.props.spellCheck === false &&
       typeof e.props.placeholder === 'string' &&
       (e.props.placeholder === FALLBACK_PLACEHOLDER ||
-        e.props.placeholder.startsWith('例如：D:')),
+        e.props.placeholder.startsWith('例如：')),
   )
 }
 
@@ -124,6 +125,8 @@ function mkState(overrides = {}) {
     projects: [],
     root: '',
     heartbeat: '',
+    drives: [{ letter: 'E', root: 'E:\\', free: 100000 }],
+    onSystemDrive: false,
     ...overrides,
   }
 }
@@ -405,8 +408,13 @@ async function runSuite(src) {
     !src.includes(HARDCODED_NEW_LITERAL),
   )
   check(
-    '⑥ placeholder 由 rootPlaceholder(info?.dirName) 接线',
-    src.includes('placeholder: rootPlaceholder(info?.dirName)'),
+    '⑥ R14-C07 client.js 不写死盘符 D:\\\\',
+    !src.includes(HARDCODED_DRIVE_LITERAL),
+    src.includes(HARDCODED_DRIVE_LITERAL) ? '仍含写死盘符' : '',
+  )
+  check(
+    '⑥ placeholder 由 rootPlaceholder(info) 接线',
+    src.includes('placeholder: rootPlaceholder(info),'),
   )
 
   // ① / ② dirName 存在：设置页才渲染输入框 + 占位符含 custom-dir
@@ -426,8 +434,8 @@ async function runSuite(src) {
       !!inp && inp.props.placeholder.includes('custom-dir'),
     )
     check(
-      '② placeholder 等于新公式 例如：D:\\custom-dir',
-      !!inp && inp.props.placeholder === '例如：D:\\custom-dir',
+      '② placeholder 使用 /state.drives 的动态盘符：例如：E:\\custom-dir（不写死 D:）',
+      !!inp && inp.props.placeholder === '例如：E:\\custom-dir',
       inp ? `实际=${inp.props.placeholder}` : '无输入框',
     )
     check(
@@ -437,6 +445,11 @@ async function runSuite(src) {
     check(
       '② placeholder 不含硬编码默认目录名 dsh-fatfishdream-memory',
       !!inp && !inp.props.placeholder.includes('dsh-fatfishdream-memory'),
+    )
+    check(
+      '② R14-C07 placeholder 不含写死盘符 D:\\',
+      !!inp && !inp.props.placeholder.includes('D:\\'),
+      inp ? `实际=${inp.props.placeholder}` : '无输入框',
     )
     check(
       '② rootDraft 由 /state 的 root 回填',
@@ -477,7 +490,13 @@ async function runSuite(src) {
         check('③ EntryRow 刷新确实重新请求了 /state', refreshed)
         resolveState(
           env,
-          mkJsonResp(mkState({ dirName: 'renamed-dir', root: 'D:\\server-new-root' })),
+          mkJsonResp(
+            mkState({
+              dirName: 'renamed-dir',
+              root: 'D:\\server-new-root',
+              drives: [{ letter: 'F', root: 'F:\\', free: 200000 }],
+            }),
+          ),
         )
         await settle(rt)
         clickButton(rt, '存储设置')
@@ -488,8 +507,8 @@ async function runSuite(src) {
           inp2 ? `实际=${String(inp2.props.value)}` : '无输入框',
         )
         check(
-          '③ dirName 变化后 placeholder 同步更新为 renamed-dir',
-          !!inp2 && inp2.props.placeholder === '例如：D:\\renamed-dir',
+          '③ dirName 与 drives 变化后 placeholder 同步更新为例如：F:\\renamed-dir',
+          !!inp2 && inp2.props.placeholder === '例如：F:\\renamed-dir',
           inp2 ? `实际=${inp2.props.placeholder}` : '无输入框',
         )
       }
@@ -549,6 +568,29 @@ async function runSuite(src) {
     )
   }
 
+  // ⑦ R14-C07：只有系统盘 / 无候选盘 → 通用文案，不写死任何盘符
+  for (const [label, overrides] of [
+    ['drives 为空且 onSystemDrive=true', { drives: [], onSystemDrive: true }],
+    ['drives 字段缺失', { deleteDrives: true }],
+    ['drives 无合法盘符', { drives: [{ letter: '?', root: 'invalid' }] }],
+  ]) {
+    const patch = { dirName: 'custom-dir', ...overrides }
+    const deleteDrives = patch.deleteDrives === true
+    delete patch.deleteDrives
+    const payload = mkState(patch)
+    if (deleteDrives) delete payload.drives
+    const { env, rt } = await boot()
+    resolveState(env, mkJsonResp(payload))
+    await settle(rt)
+    clickButton(rt, '存储设置')
+    const inp = rootInput(rt)
+    check(
+      `⑦ ${label} 时 placeholder 退回通用文案且不含盘符`,
+      !!inp && inp.props.placeholder === FALLBACK_PLACEHOLDER,
+      inp ? `实际=${inp.props.placeholder}` : '无输入框',
+    )
+  }
+
   return results
 }
 
@@ -565,23 +607,23 @@ const MUTATIONS = [
   {
     name: 'M1 恢复硬编码占位符 D:\\FatFishDream-memory',
     mutate(src) {
-      const from = 'placeholder: rootPlaceholder(info?.dirName),'
+      const from = 'placeholder: rootPlaceholder(info),'
       if (!src.includes(from)) throw new Error('M1 锚点不存在')
       return src.replace(from, "placeholder: 'D:\\\\FatFishDream-memory',")
     },
   },
   {
-    name: 'M2 忽略 info.dirName（写死别的目录名）',
+    name: 'M2 写死盘符 D: 而非 /state.drives',
     mutate(src) {
-      const from = 'placeholder: rootPlaceholder(info?.dirName),'
+      const from = 'return `例如：${drive}${name}`'
       if (!src.includes(from)) throw new Error('M2 锚点不存在')
-      return src.replace(from, "placeholder: rootPlaceholder('server-dir'),")
+      return src.replace(from, 'return `例如：D:\\\\${name}`')
     },
   },
   {
     name: 'M3 dirName 缺失时退回硬编码默认目录名',
     mutate(src) {
-      const from = "if (!name) return '请输入记忆根目录的绝对路径'"
+      const from = "if (!name || !drive) return '请输入记忆根目录的绝对路径'"
       if (!src.includes(from)) throw new Error('M3 锚点不存在')
       return src.replace(
         from,
@@ -592,7 +634,7 @@ const MUTATIONS = [
   {
     name: 'M4 不渲染 placeholder',
     mutate(src) {
-      const from = 'placeholder: rootPlaceholder(info?.dirName),'
+      const from = 'placeholder: rootPlaceholder(info),'
       if (!src.includes(from)) throw new Error('M4 锚点不存在')
       return src.replace(from, 'placeholder: undefined,')
     },
@@ -600,10 +642,11 @@ const MUTATIONS = [
 ]
 
 console.log('\n=== 变异自证（系统临时目录副本，每个变异须红 ≥1）===')
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-c07-dirname-placeholder-'))
 let mutPass = 0
 let mutFail = 0
-try {
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-c07-dirname-placeholder-'))
+  try {
   for (const m of MUTATIONS) {
     let mutated
     try {
@@ -631,16 +674,17 @@ try {
         (red.length ? `（例：${red[0].name}）` : '  ← 变异存活'),
     )
   }
-  const leftovers = fs.readdirSync(tmp).filter((f) => f.endsWith('.mutbak'))
-  const noBak = leftovers.length === 0
-  if (!noBak) mutFail++
-  console.log(`  ${noBak ? 'PASS' : 'FAIL'}  临时目录无 .mutbak 残留`)
-} finally {
-  fs.rmSync(tmp, { recursive: true, force: true })
+    const leftovers = fs.readdirSync(tmp).filter((f) => f.endsWith('.mutbak'))
+    const noBak = leftovers.length === 0
+    if (!noBak) mutFail++
+    console.log(`  ${noBak ? 'PASS' : 'FAIL'}  临时目录无 .mutbak 残留`)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+  const cleaned = !fs.existsSync(tmp)
+  if (!cleaned) mutFail++
+  console.log(`  ${cleaned ? 'PASS' : 'FAIL'}  临时目录已清理`)
 }
-const cleaned = !fs.existsSync(tmp)
-if (!cleaned) mutFail++
-console.log(`  ${cleaned ? 'PASS' : 'FAIL'}  临时目录已清理`)
 
 const REAL_SHA_AFTER = crypto
   .createHash('sha256')

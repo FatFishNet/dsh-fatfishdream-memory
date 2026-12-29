@@ -1,31 +1,42 @@
 /**
- * B05 回归：`/root/move` 在 migrateRoot / rebindDbStore 成功、仅 `editor.edit`
- * 失败时，**不能**返回「迁移失败…你的记忆没有动」（sourceIntact:true）。
+ * B05/R01 回归：`/root/move` 在 migrateRoot / rebindDbStore 成功、仅配置没写成时
+ * **不回滚**，继续运行在新根，并如实返回「部分成功」（D-R01 / D-R01b）。
  *
- * ## 修法（2026-12-28，回滚方案）
+ * ## 修法（2026-12-29，R01 不回滚）
  *
- * 迁移成功后源目录仍逐字节完好（migrateRoot 只读源根 + VACUUM INTO 快照）。
- * 所以 `editor.edit` 失败时把「内存 store.root / config.root / dbStore /
- * 根目录指针 / 日志落点」整体切回旧根，并如实返回
- * `rolledBack:true` + `code: ROOT_MOVE_CONFIG_WRITE_FAILED`；响应里**没有**
- * `sourceIntact` 字段，也不再套用外层 catch 的「迁移失败…记忆没有动」。
+ * 迁移成功后数据、内存 root、数据库连接、根目录指针与日志落点都已切到新根。
+ * 若配置写失败时回滚，窗口内落在新根的写入会对当前运行不可见；旧文案还诱导
+ * 用户清理目标副本（照做才会真丢数据）。因此两条配置失败路径
+ * （`editor === undefined || entry === undefined`、`editor.edit` 抛错）统一返回
+ * `200 + ok:true + configWritten:false + needsRestart:true + warning`，
+ * warning 必须含「当前运行继续使用新根」「重启会回旧根」「请手动改 root」
+ * 「不要删除目标目录」四要素；不出现 `sourceIntact` 与「迁移失败 / 你的记忆没有动」。
  *
  * ## 覆盖
  *
  * A（editor.edit 失败）：
- *   A1 迁移确实先切到了新根（editor.edit 内部读 /state、db 路径、指针、写一条
- *      目标库独有流水）—— 证明后面的回滚不是恒真；
- *   A2 响应 500 + ok:false + code=ROOT_MOVE_CONFIG_WRITE_FAILED + rolledBack:true
- *      + root=旧根，且 **不带 sourceIntact:true / 旧文案**；
- *   A3 回滚后 /state.root、db.path、指针、config.root 全部指向旧根；
- *   A4 旧库可读（种子流水搜得到）、旧库不含目标库独有的那条、目标库确实有它；
- *   A5 回滚后的 /log 写入落在旧库（可检索），目标库不再增长；
- *   A6 源根 state.json / policy.md 逐字节未变、日志落点已切回旧根（诊断在旧根）。
- * B（正常无故障迁移）：200 + ok:true + saved:true + root=新根；/state、db.path、
- *    指针、config.root 都指向新根；种子可见；editor 收到的 root=新根。
+ *   A0 前置：editor.edit 真的被调用，且 updater 收到 root=目标；
+ *   A1 失败前确实已切到新根（/state.root / db.path / 指针都指向目标）；
+ *   A2 失败前 /log 可将目标库独有流水写入新库（证明库已切新根）；
+ *   A3 失败响应 200 + ok:true + configWritten:false + needsRestart:true + root=新根
+ *      + sourceRoot=旧根 + dbRebound:true + moved/logsCopied/skippedEntries；
+ *   A4 warning 四要素齐全且明确禁止删除目标目录；
+ *   A5 响应不含 sourceIntact、不含「迁移失败 / 你的记忆没有动 / 回滚」字段或文案；
+ *   A6 失败后 /state.root=新根、db.path=新库且 db.ok；指针仍指向新根；
+ *   A7 editor.edit 期间写入的目标库独有流水在**新根**可检索（/search 命中 ≥ 1，
+ *      目标库行数 = 1）；种子流水在新根仍可检索；
+ *   A8 源根 state.json / policy.md 逐字节未变、目标库存在；
+ *   A9 失败后继续 /log 写入落新根并可检索（目标库行数 = 1、旧库 = 0）；
+ *   A10 日志落点仍在新根：root-move-config-failed 写在新根、不在旧根；
+ *   A11 模拟重启（无 root 配置，走指针）：解析出的根目录与数据库是新根；
+ *   A12 editor 失败后 rootMoveInFlight 已复位（后续请求不再 409）。
+ * B（正常无故障迁移）：200 + ok:true + saved:true + configWritten !== false + root=新根；
+ *    /state、db.path、指针都指向新根；种子可见；editor 收到的 root=新根。
  * C（C27 守卫仍在迁移之前）：目标落在已登记工作区内 → 400 +
  *    TARGET_IN_REGISTERED_WORKSPACE，editor 0 次调用、指针/源根不变、目标不产生
  *    文件；随后合法目标仍能正常迁移（守卫没把路由弄坏）。
+ * D（editor/entry 缺失路径）：与 A 返回同一形状（configWritten:false + 四要素），
+ *    /state、指针、/log 写入均在新根；模拟重启仍解析到新根。
  * 变异自证 M1–M7：改临时副本 index.js，每个变异必须至少让 1 条断言变红。
  *
  * ⚠️ 先改 USERPROFILE/HOME 再 import 插件（指针文件在 ~/.dsh/memory-root.json）。
@@ -284,12 +295,32 @@ async function restartRoot(mod) {
   const st = await waitReady(f2, appliedAt)
   return { root: st.payload?.root ?? null, dbPath: st.payload?.db?.path ?? null }
 }
+/** 配置未写入的响应形状与 warning 四要素（A / D 共用）。 */
+function assertConfigFailedShape(t, prefix, r, source, target) {
+  const p = r.payload ?? {}
+  t(`${prefix}1 配置失败响应 200 + ok:true + configWritten:false + needsRestart:true + root=新根`,
+    r.status === 200 && p.ok === true && p.configWritten === false &&
+      p.needsRestart === true && p.root === target && p.sourceRoot === source &&
+      p.dbRebound === true && typeof p.moved === 'number' &&
+      typeof p.logsCopied === 'number' && Array.isArray(p.skippedEntries),
+    `status=${r.status} body=${JSON.stringify(p).slice(0, 320)}`)
+  const w = String(p.warning ?? '')
+  t(`${prefix}2 warning 含四要素且明确禁止删除目标目录`,
+    w.includes('当前运行继续使用新根') && w.includes('重启会回旧根') &&
+      w.includes('请手动改 root') && w.includes('不要删除目标目录') &&
+      w.includes(target),
+    w.slice(0, 320))
+  t(`${prefix}3 响应不含 sourceIntact / 旧文案 / 回滚字段`,
+    !('sourceIntact' in p) && !('rolledBack' in p) && !('code' in p) && !('error' in p) &&
+      !w.includes('迁移失败') && !w.includes('你的记忆没有动') && !w.includes('回滚'),
+    JSON.stringify(Object.keys(p)))
+}
 
 // ======================================================================
 // 场景函数（干净源码与变异副本共用）
 // ======================================================================
 
-/** A：editor.edit 失败 → 回滚到旧根，如实报告（不得带 sourceIntact:true）。 */
+/** A：editor.edit 失败 → 不回滚、继续用新根，如实报「部分成功」。 */
 async function scenarioA(mod, t) {
   const source = freshDir('a-src')
   seedRoot(source)
@@ -310,7 +341,7 @@ async function scenarioA(mod, t) {
       obs.calls++
       obs.updaterNext = updater({ root: source, id: 'b05-test-entry' })
       // 此刻迁移已完成、配置尚未写入 —— 先确认「确实切到了新根」，
-      // 这样后面的回滚断言才不是恒真。
+      // 这样后面的「不回滚」断言才不是恒真。
       const mid = await call(f.routes, '/api/dsh-memory/state', { method: 'GET' })
       obs.midRoot = mid.payload?.root ?? null
       obs.midDbPath = mid.payload?.db?.path ?? null
@@ -329,7 +360,7 @@ async function scenarioA(mod, t) {
   const appliedAt = Date.now()
   mod.apply(f.ctx, config)
   await waitReady(f, appliedAt)
-  // 快照必须在 apply 初始化（policy 同步等）之后取，否则会被启动写入误判成回滚改了源根。
+  // 快照必须在 apply 初始化（policy 同步等）之后取，否则会被启动写入误判成改了源根。
   const stateBefore = fs.readFileSync(path.join(source, 'state.json'), 'utf8')
   const policyBefore = fs.readFileSync(path.join(source, 'policy.md'), 'utf8')
 
@@ -348,81 +379,69 @@ async function scenarioA(mod, t) {
   t('A2 editor.edit 失败前 /log 可将目标库独有流水写入新库（证明库已切新根）',
     obs.midLogOk === true && obs.midLogStatus === 200, `status=${obs.midLogStatus}`)
 
-  t('A3 失败响应 500 + ok:false + code=ROOT_MOVE_CONFIG_WRITE_FAILED',
-    r.status === 500 && p.ok === false && p.code === 'ROOT_MOVE_CONFIG_WRITE_FAILED',
-    `status=${r.status} code=${p.code} body=${JSON.stringify(p).slice(0, 240)}`)
-  t('A4 失败响应如实说回滚成功：rolledBack=true + root=旧根 + dbRebound=false',
-    p.rolledBack === true && p.root === source && p.sourceRoot === source && p.dbRebound === false,
-    JSON.stringify({ rolledBack: p.rolledBack, root: p.root, sourceRoot: p.sourceRoot, dbRebound: p.dbRebound }))
-  t('A5 失败响应不带 sourceIntact:true，也不套用旧文案「迁移失败/你的记忆没有动」',
-    p.sourceIntact !== true &&
-      !String(p.error ?? '').includes('迁移失败') &&
-      !String(p.error ?? '').includes('你的记忆没有动') &&
-      String(p.error ?? '').includes('回滚') &&
-      String(p.error ?? '').includes('未生效'),
-    String(p.error ?? '').slice(0, 200))
+  assertConfigFailedShape(t, 'A3', r, source, target)
 
-  // 回滚后的运行时状态
+  // 失败后的运行时状态：不回滚，仍在新根
   const st = await call(f.routes, '/api/dsh-memory/state', { method: 'GET' })
-  t('A6 回滚后 /state.root=旧根、db.path=旧库且 db.ok',
-    st.payload?.root === source &&
-      st.payload?.db?.path === path.join(source, 'memory.db') &&
-      st.payload?.db?.ok === true,
-    JSON.stringify({ root: st.payload?.root, db: st.payload?.db?.path, ok: st.payload?.db?.ok }))
-  t('A7 回滚后根目录指针文件指向旧根', readPointerRoot() === source,
-    `pointer=${readPointerRoot()}`)
+  t('A4 失败后 /state.root=新根、db.path=新库且 db.ok；指针仍指向新根',
+    st.payload?.root === target &&
+      st.payload?.db?.path === path.join(target, 'memory.db') &&
+      st.payload?.db?.ok === true && readPointerRoot() === target,
+    JSON.stringify({ root: st.payload?.root, db: st.payload?.db?.path,
+      ok: st.payload?.db?.ok, pointer: readPointerRoot() }))
 
   const sOld = await call(f.routes, '/api/dsh-memory/search', {
     method: 'GET',
     urlPath: searchPath(SEED_TEXT),
   })
-  t('A9 回滚后旧库可读：种子流水仍能搜到', sOld.status === 200 && searchHits(sOld.payload) >= 1,
-    `status=${sOld.status} hits=${searchHits(sOld.payload)}`)
   const sMarker = await call(f.routes, '/api/dsh-memory/search', {
     method: 'GET',
     urlPath: searchPath(TARGET_MARKER),
   })
-  t('A10 回滚后旧库不含目标库独有的那条（dbStore 确实切回旧库）',
-    sMarker.status === 200 && searchHits(sMarker.payload) === 0,
-    `status=${sMarker.status} hits=${searchHits(sMarker.payload)}`)
-  t('A11 目标库本身确实留下了那条独有流水（回滚没有删目标副本）',
-    countRows(path.join(target, 'memory.db'), TARGET_MARKER) === 1,
-    `rows=${countRows(path.join(target, 'memory.db'), TARGET_MARKER)}`)
-  t('A12 目标目录指针/旧根数据仍在（源 state/policy 逐字节未变）',
+  t('A5 新根可见：种子流水与 editor.edit 期间写入的目标库独有流水都可检索（落在新根）',
+    sOld.status === 200 && searchHits(sOld.payload) >= 1 &&
+      sMarker.status === 200 && searchHits(sMarker.payload) >= 1 &&
+      countRows(path.join(target, 'memory.db'), TARGET_MARKER) === 1,
+    `seed=${searchHits(sOld.payload)} marker=${searchHits(sMarker.payload)} ` +
+      `tgtRows=${countRows(path.join(target, 'memory.db'), TARGET_MARKER)}`)
+
+  t('A6 源根 state.json / policy.md 逐字节未变、目标库存在',
     fs.readFileSync(path.join(source, 'state.json'), 'utf8') === stateBefore &&
       fs.readFileSync(path.join(source, 'policy.md'), 'utf8') === policyBefore &&
       fs.existsSync(path.join(target, 'memory.db')))
 
-  // 回滚后继续写：必须落旧库
+  // 失败后继续写：必须落新根
   const w2 = await call(f.routes, '/api/dsh-memory/log', {
     method: 'POST',
-    body: { text: AFTER_MARKER, scope: 'seed', topic: '开发日志', summary: '回滚后写入' },
+    body: { text: AFTER_MARKER, scope: 'seed', topic: '开发日志', summary: '配置失败后写入' },
   })
   const sAfter = await call(f.routes, '/api/dsh-memory/search', {
     method: 'GET',
     urlPath: searchPath(AFTER_MARKER),
   })
-  t('A13 回滚后 /log 写入成功且旧库可检索（旧根可继续使用）',
-    w2.status === 200 && w2.payload?.ok === true && searchHits(sAfter.payload) >= 1,
-    `status=${w2.status} hits=${searchHits(sAfter.payload)}`)
-  t('A14 回滚后的写入没有落到目标库', countRows(path.join(target, 'memory.db'), AFTER_MARKER) === 0,
-    `rows=${countRows(path.join(target, 'memory.db'), AFTER_MARKER)}`)
+  t('A7 失败后 /log 写入成功、新根可检索，且确实落在新库（不在旧库）',
+    w2.status === 200 && w2.payload?.ok === true && searchHits(sAfter.payload) >= 1 &&
+      countRows(path.join(target, 'memory.db'), AFTER_MARKER) === 1 &&
+      countRows(path.join(source, 'memory.db'), AFTER_MARKER) === 0,
+    `status=${w2.status} hits=${searchHits(sAfter.payload)} ` +
+      `tgtRows=${countRows(path.join(target, 'memory.db'), AFTER_MARKER)} ` +
+      `srcRows=${countRows(path.join(source, 'memory.db'), AFTER_MARKER)}`)
 
-  t('A15 日志落点已切回旧根：root-move-config-failed 写在旧根、不在新根',
-    logFileText(source).includes('root-move-config-failed') &&
-      !logFileText(target).includes('root-move-config-failed'),
+  t('A8 日志落点仍在新根：root-move-config-failed 写在新根、不在旧根',
+    logFileText(target).includes('root-move-config-failed') &&
+      !logFileText(source).includes('root-move-config-failed'),
     `src=${logFileText(source).includes('root-move-config-failed')} tgt=${logFileText(target).includes('root-move-config-failed')}`)
 
   const restarted = await restartRoot(mod)
-  t('A16 模拟重启（无 root 配置，走指针）：解析出的根目录与数据库仍是旧根',
-    restarted.root === source && restarted.dbPath === path.join(source, 'memory.db'),
+  t('A9 模拟重启（无 root 配置，走指针）：解析出的根目录与数据库仍是新根',
+    restarted.root === target && restarted.dbPath === path.join(target, 'memory.db'),
     JSON.stringify(restarted))
 
   const afterFail = await raceCall(f.routes, '/api/dsh-memory/root/move', {
     method: 'POST',
     body: { root: 'relative-not-absolute' },
   })
-  t('A17 editor 失败后 rootMoveInFlight 已复位（后续请求不再 409 ROOT_MOVE_IN_PROGRESS）',
+  t('A10 editor 失败后 rootMoveInFlight 已复位（后续请求不再 409 ROOT_MOVE_IN_PROGRESS）',
     afterFail.status === 400 && afterFail.payload?.code !== 'ROOT_MOVE_IN_PROGRESS',
     `status=${afterFail.status} code=${afterFail.payload?.code}`)
 }
@@ -452,9 +471,9 @@ async function scenarioB(mod, t) {
     body: { root: target },
   })
   const p = r.payload ?? {}
-  t('B1 正常迁移仍 200 + ok:true + saved:true + root=目标 + dbRebound:true',
-    r.status === 200 && p.ok === true && p.saved === true && p.root === target &&
-      p.dbRebound === true,
+  t('B1 正常迁移仍 200 + ok:true + saved:true + configWritten !== false + root=目标 + dbRebound:true',
+    r.status === 200 && p.ok === true && p.saved === true && p.configWritten !== false &&
+      p.root === target && p.dbRebound === true,
     `status=${r.status} body=${JSON.stringify(p).slice(0, 240)}`)
   t('B2 正常迁移 editor.edit 被调用一次且 root=目标',
     obs.calls === 1 && obs.updaterNext?.root === target,
@@ -545,11 +564,57 @@ async function scenarioC(mod, t) {
     `status=${rOk.status} body=${JSON.stringify(rOk.payload)?.slice(0, 200)} calls=${obs.calls}`)
 }
 
+/** D：editor / entry 缺失的配置失败路径，与 A 返回同一形状。 */
+async function scenarioD(mod, t) {
+  const source = freshDir('d-src')
+  seedRoot(source)
+  const target = tmpPath('d-dst')
+
+  // 不传 configEditor → ctx.get('configEditor') === undefined、ctx.fiber === undefined
+  const f = makeFakeCtx()
+  const appliedAt = Date.now()
+  mod.apply(f.ctx, { root: source })
+  await waitReady(f, appliedAt)
+
+  const r = await raceCall(f.routes, '/api/dsh-memory/root/move', {
+    method: 'POST',
+    body: { root: target },
+  })
+  assertConfigFailedShape(t, 'D', r, source, target)
+
+  const st = await call(f.routes, '/api/dsh-memory/state', { method: 'GET' })
+  t('D4 editor/entry 缺失后 /state.root、db.path、指针都指向新根',
+    st.payload?.root === target &&
+      st.payload?.db?.path === path.join(target, 'memory.db') &&
+      st.payload?.db?.ok === true && readPointerRoot() === target,
+    JSON.stringify({ root: st.payload?.root, db: st.payload?.db?.path,
+      ok: st.payload?.db?.ok, pointer: readPointerRoot() }))
+
+  const w = await call(f.routes, '/api/dsh-memory/log', {
+    method: 'POST',
+    body: { text: AFTER_MARKER, scope: 'seed', topic: '开发日志', summary: 'editor 缺失后写入' },
+  })
+  const s = await call(f.routes, '/api/dsh-memory/search', {
+    method: 'GET',
+    urlPath: searchPath(AFTER_MARKER),
+  })
+  t('D5 editor/entry 缺失后继续 /log 写入落新根并可检索',
+    w.status === 200 && w.payload?.ok === true && searchHits(s.payload) >= 1 &&
+      countRows(path.join(target, 'memory.db'), AFTER_MARKER) === 1 &&
+      countRows(path.join(source, 'memory.db'), AFTER_MARKER) === 0,
+    `status=${w.status} hits=${searchHits(s.payload)}`)
+
+  const restarted = await restartRoot(mod)
+  t('D6 模拟重启（走指针）：解析出的根目录与数据库是新根',
+    restarted.root === target && restarted.dbPath === path.join(target, 'memory.db'),
+    JSON.stringify(restarted))
+}
+
 // ======================================================================
 // 正式运行：干净源码
 // ======================================================================
-console.log('=== B05 /root/move：editor.edit 失败必须回滚旧根并如实报告 ===')
-for (const scenario of [scenarioA, scenarioB, scenarioC]) {
+console.log('=== B05/R01 /root/move：配置写失败不回滚、继续用新根并如实警告 ===')
+for (const scenario of [scenarioA, scenarioB, scenarioC, scenarioD]) {
   try {
     await scenario(cleanMod, check)
   } catch (e) {
@@ -564,47 +629,45 @@ console.log(`  （干净源码阶段：${pass} 通过 / ${fail} 失败）`)
 const MUTATIONS = [
   {
     name: 'M1',
-    desc: 'editor.edit 失败不走回滚、直接抛进外层 catch（回到旧 bug：sourceIntact:true）→ 场景 A 变红',
+    desc: 'editor.edit 失败抛进外层 catch（回到旧 bug：400 + sourceIntact:true）→ 场景 A 变红',
     scenario: scenarioA,
     edits: [
       {
-        from: '              const configMessage = String(configError?.message ?? configError)\n',
-        to:
-          '              throw configError\n' +
-          '              const configMessage = String(configError?.message ?? configError)\n',
+        from: '            } catch (configError) {\n',
+        to: '            } catch (configError) {\n              throw configError\n',
       },
     ],
   },
   {
     name: 'M2',
-    desc: '回滚不重新绑定 dbStore（假装 old db 成功）→ 场景 A 的 db.path / 旧库不含目标流水变红',
+    desc: 'warning 删掉「不要删除目标目录」→ 场景 A/D 的四要素断言变红',
     scenario: scenarioA,
     edits: [
       {
-        from: '                restoredDbOk = rebindDbStore(sourceRoot)\n',
-        to: '                restoredDbOk = true\n',
+        from: '              `⚠️ 不要删除目标目录，里面有迁移后写入的数据。`,\n',
+        to: "              '',\n",
       },
     ],
   },
   {
     name: 'M3',
-    desc: '回滚不写回根目录指针 → 场景 A 的回滚成功 / 指针断言变红',
+    desc: '配置失败时把根目录指针写回旧根（半截回滚）→ 场景 A 的指针 / 重启断言变红',
     scenario: scenarioA,
     edits: [
       {
-        from: '                writePointer(sourceRoot)\n',
-        to: '                void 0\n',
+        from: '            } catch (configError) {\n',
+        to: '            } catch (configError) {\n              writePointer(sourceRoot)\n',
       },
     ],
   },
   {
     name: 'M4',
-    desc: '回滚不切 store.root → 场景 A 的 rolledBack / /state.root 断言变红',
+    desc: 'configWritten 误报为 true → 场景 A/D 的响应形状断言变红',
     scenario: scenarioA,
     edits: [
       {
-        from: '                store.setRoot(sourceRoot)\n',
-        to: '                void 0\n',
+        from: '                configWritten: false,\n',
+        to: '                configWritten: true,\n',
       },
     ],
   },
@@ -632,12 +695,12 @@ const MUTATIONS = [
   },
   {
     name: 'M7',
-    desc: '回滚不把日志落点切回旧根 → 场景 A 的日志落点断言变红',
+    desc: '配置失败诊断改名（丢 root-move-config-failed）→ 场景 A 的日志落点断言变红',
     scenario: scenarioA,
     edits: [
       {
-        from: '                retargetLogs(sourceRoot)\n',
-        to: '                void 0\n',
+        from: "              diag('root-move-config-failed', {\n",
+        to: "              diag('root-move-config-renamed', {\n",
       },
     ],
   },

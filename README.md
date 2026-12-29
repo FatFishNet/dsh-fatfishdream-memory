@@ -118,7 +118,7 @@ dsh plugin --profile <profile> add <clone 路径>/dsh-fatfishdream-memory
 `agent/created` / `agent/pre-step`）、注入层、`/memory` 命令、HTTP 路由、
 库可读、根目录可读、根目录可写、两个增强检查
 （`enhancement:batchToolCalls` / `enhancement:disableWaitAgent`）；
-无 `memory.db` 的文件回退模式下为 12 项（不含库可读）。
+SQLite 是唯一存储；库不可用时 `db:readable` 为 `ok:false`（正常 13 项不缩水），显式配置的 root 被忽略时条件追加第 14 项 `config:root-ignored`。
 任一缺失会在日志里列出失败项 —— 这是排查「DSH 升级后插件静默失效」的第一现场。
 
 > ⚠️ **判据是「全部就位」这个措辞，不是那个数字** —— 项数会随后续版本增减。
@@ -324,17 +324,30 @@ $env:DSH_BASE = $env:DSH_WEB_URL
 
 | 项 | 值 |
 |---|---|
-| 包版本 | `1.4.7`（MIT） |
+| 包版本 | `1.4.8`（MIT） |
 | schema | v6 |
-| 代码规模 | `index.js` **约 1.19 万行** / `client.js` 约 3620 / `db-store.mjs` 约 2130 / `db-schema.mjs` 约 560。⚠️ **不写死精确行数** —— 它每次改代码都会漂，且没人会记得同步（2026-12-15 实测本行原本写 9700/2800/1800/520，实际已是 11438/3403/2129/564，**四个数全偏**）。要精确值：`(Get-Content <文件>).Count` |
+| 代码规模 | `index.js` **约 1.39 万行** / `client.js` 约 3980 / `db-store.mjs` 约 2590 / `db-schema.mjs` 约 650。⚠️ **不写死精确行数** —— 它每次改代码都会漂，且没人会记得同步（2026-12-15 实测本行原本写 9700/2800/1800/520，实际已是 11438/3403/2129/564，**四个数全偏**）。要精确值：`(Get-Content <文件>).Count` |
 | HTTP 路由 | 27 条 |
-| 回归测试 | **N 个脚本 + 47 个变异**（锚点须 47/47 匹配，真跑全 KILLED）。⚠️ **脚本数不写死** —— 2026-11-29 是 88，但随时会变（这行曾写「80」，两轮改动后就成了假话），**唯一真相是 `run-all.mjs` 的 `SCRIPTS` 数组**（`node _dbpreview/run-all.mjs` 最后一行会报 `TOTAL=N`，2026-12-24 实测 **125**） |
+| 回归测试 | **N 个脚本 + 47 个变异**（锚点须 47/47 匹配，真跑全 KILLED）。⚠️ **脚本数不写死** —— 2026-11-29 是 88，但随时会变（这行曾写「80」，两轮改动后就成了假话），**唯一真相是 `run-all.mjs` 的 `SCRIPTS` 数组**（`node _dbpreview/run-all.mjs` 最后一行会报 `TOTAL=N`，2026-12-30 实测 **182**） |
 | 每轮注入 | **6~8 KB**（`injectedBytes` 实测 6037~8153，1434 个样本；随记忆数据量浮动，**不是固定值**） |
 | 第三方依赖 | 零（仅 Node 内置模块） |
-| 平台 | Windows 已实测；macOS / POSIX 有平台分支与 31 条回归，**未在真机验证** |
-| 宿主兼容 | **DSH 0.3.0-rc.5 已实测**；`engines.dsh` 要求 `>=0.3.0-rc.0`（**DSH 0.2.2 及更早会被拒绝安装**）。**只适配 DSH 0.3.0 及以上**；1.4.5 是最后一版「代码同时兼容两代宿主」的版本，之后不再保留旧宿主兼容代码 |
-| 健康自检 | 启动后核验 13 项挂载点（5 个事件 + 注入 + 命令 + 路由 + 库 + 根目录可读 + 根目录可写 + 两个增强检查 `enhancement:batchToolCalls` / `enhancement:disableWaitAgent`；无 `memory.db` 的文件回退模式为 12 项，不含库可读）；`registrationErrors` 在 `/state` 的 health 里可见。⚠️ 项数随后续版本增减，**判据是「全部就位」这个措辞，不是那个数字** |
-| 覆盖度 | 顶层函数 **129/219 被回归真正执行**（另有 61 个只被按名定位、29 个零覆盖 —— `meta-audit-coverage.mjs` 现算，2026-12-18 实测）。⚠️ 这个数**每次加删函数都会变**，以脚本现算为准 |
+| 平台 | Windows 已实测；macOS / POSIX 有平台分支与 43 条回归（`selfcheck-posix-paths` 36 + `faultinject-posix-paths` 7），**未在真机验证** |
+| 宿主兼容 | **DSH 0.4.0-rc.2 已实测（2026-12-30）**；`engines.dsh` 要求 `>=0.3.0-rc.0`（**DSH 0.2.2 及更早会被拒绝安装**）。**只适配 DSH 0.3.0 及以上**；1.4.5 是最后一版「代码同时兼容两代宿主」的版本，之后不再保留旧宿主兼容代码 |
+| 健康自检 | 启动后核验 13 项挂载点（5 个事件 + 注入 + 命令 + 路由 + 库 + 根目录可读 + 根目录可写 + 两个增强检查 `enhancement:batchToolCalls` / `enhancement:disableWaitAgent`）；SQLite 是唯一存储，库不可用时 `db:readable` 为 `ok:false` 但**总项数仍是 13**（不会缩水成 12）。显式配置的 root 被忽略时条件追加第 14 项 `config:root-ignored`（`ok:false`，经 `/state.health` 与面板可见）；`registrationErrors` 在 `/state` 的 health 里可见。⚠️ 项数随后续版本增减，**判据是「全部就位」这个措辞，不是那个数字** |
+| 覆盖度 | 顶层函数 **201/273 被回归真正执行**（另有 51 个只被按名定位、21 个零覆盖 —— `meta-audit-coverage.mjs` 现算，2026-12-30 实测）。⚠️ 这个数**每次加删函数都会变**，以脚本现算为准 |
+
+### 相对 1.4.7 的变更（1.4.8，2026-12-30）
+
+> **本版是 2026-12-27～30 的全量代码审计与两批复查修复，没有新增功能或开关；schema 仍是 v6，无迁移，升级无需任何操作。** 路由仍 27 条；`engines.dsh` 仍为 `>=0.3.0-rc.0`；DSH 0.4.0-rc.2 已实测（四层确认、health 13/13）。
+
+| 类别 | 内容 |
+|---|---|
+| **安全与边界加固** | 标记通道两端统一为行首严格 `<!--mem-log`（服务端保持 5 捕获组，流式/CRLF 一致）；危险路由改方法级意图头（写方法需 `x-dsh-memory-intent: 1`，`POST /heartbeat` 仍强制）；`resolveRealPath`/`assertNoPathLinks` 拒绝符号链接与 junction，`moveProject` 拒绝 UNC，`resolveRoot` 拒绝 Windows 相对路径与 `~foo`；目录权限只授当前用户 F 并加真读校验/回读重试/失败快照回滚；补 scope、会话与 backfill nonce 校验 |
+| **数据、迁移与记账** | `migrateRoot` 增加 `.dsh-migrate-journal.json` 日志、启动恢复与 `.dsh-migrate-in-progress` 哨兵安全重试；`state.json` 损坏显式降级；FTS 脏行自愈；开库失败先关句柄、事务统一 helper；写入记账统一 `recordTurnLogWrite`，`collectTurnTexts` 按真实 seq 取本轮文本，会话 Map 统一清理并设容量上限 |
+| **情绪与归档** | 修正 `不太`、礼貌语与否定语境的情绪判据；附件/图片消息在 `archive` 写带 `role` 的占位而非丢弃；启动期「指针根 ≠ 配置根」记录 `root-pointer-config-mismatch` 并在 `/state` 暴露 |
+| **接口与行为变化** | `/root/move` 配置写失败不再回滚：返回 `200`、`ok:true`、`configWritten:false`、`needsRestart:true` 与四要素 warning；`/state` 新增 `heartbeatMaxBytes` / `pointerRoot` / `rootIgnoredReason`，显式 root 被忽略时条件追加第 14 项 `config:root-ignored`；6 个只读路由库不可用时统一 503；`/entry/topic` 单条 404 与批量零部分写入一致；`/search` 显式拒绝 `topic` 参数，`/entries` 与 `/archive` 空查询不再退化成全量；`/log` 增加会话格式与生命周期门 |
+| **GUI / 客户端** | 修复请求竞态与过期响应覆盖；补非流水页截断提示、页码钳制、scope 选择失效回退、`loadInfo` 三态、操作提示不被 `load()` 清掉、确认态随预览/武装失效重置、心跳按 UTF-8 字节限额、根目录占位符由 `overview().dirName` 派生、`DOMContentLoaded` 清理、码点预算截断与 `summary` 兜底对齐 SQLite |
+| **回归与文档** | 测试脚本 125 → **182**（净增 57：56 个 `selfcheck-audit-*` + `faultinject-migrate-sentinel`），15 个既有 `faultinject-*` 改临时副本模式，47 个变异锚点全匹配，`run-all` **TOTAL=182 FAIL=0**；`docs/项目地图.md` 升 v61、`docs/TESTING.md` / `TESTING-INDEX.md` 同步；`docs-dsh-api/v0.4.0-rc.2` 归档 353 文件 |
 
 ### 相对 1.4.6 的变更（1.4.7，2026-12-24）
 
@@ -523,7 +536,7 @@ $env:DSH_BASE = $env:DSH_WEB_URL
 
 | 限制 | 说明 |
 |---|---|
-| macOS 未验证 | 有平台分支与 31 条回归（`selfcheck-posix-paths` 24 + `faultinject-posix-paths` 7），在 Windows 上用假 `platform` + `path.posix` 复现 POSIX 语义；**不含真机的权限 / APFS / TCC** |
+| macOS 未验证 | 有平台分支与 43 条回归（`selfcheck-posix-paths` 36 + `faultinject-posix-paths` 7），在 Windows 上用假 `platform` + `path.posix` 复现 POSIX 语义；**不含真机的权限 / APFS / TCC** |
 | `archive` 只增不减 | 无保留期、无体积上限，膨胀比约 6× |
 | 旧会话仍会闪 | 换通道前产生的历史消息里还有标记，切过去会闪一下。**不会再增加** |
 | 情绪无法识别反讽 | 词典 + 规则，识别不了客套、压抑、委婉否定 |

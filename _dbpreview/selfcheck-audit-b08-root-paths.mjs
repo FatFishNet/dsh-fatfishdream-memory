@@ -128,6 +128,10 @@ function expectRejected(env, raw, label) {
   const warned = env.logs.some((l) => l.includes('已忽略它并改用自动选址'))
   check(`${label}：拒绝 ${JSON.stringify(raw)}，不走 configured`, r.reason !== 'configured', `实际 reason=${r.reason} root=${r.root}`)
   check(`${label}：拒绝 ${JSON.stringify(raw)} 时有明确告警`, warned, `日志=${JSON.stringify(env.logs)}`)
+  check(`${label}：拒绝 ${JSON.stringify(raw)} 时 rootIgnoredReason 非空且说明原因`,
+    typeof r.rootIgnoredReason === 'string' && r.rootIgnoredReason.length > 0 &&
+      (r.rootIgnoredReason.includes('已忽略') || r.rootIgnoredReason.includes('自动选址')),
+    `实际 rootIgnoredReason=${JSON.stringify(r.rootIgnoredReason)}`)
   check(`${label}：拒绝 ${JSON.stringify(raw)} 后不把 cwd 写进指针`,
     env.written.length === before || env.written.slice(before).every((p) => env.isOutsideWorkspace(p)),
     `新写指针=${JSON.stringify(env.written.slice(before))}`)
@@ -139,6 +143,8 @@ function expectConfigured(env, raw, expectedRoot, label) {
   check(`${label}：放行 ${JSON.stringify(raw)} → configured`, r.reason === 'configured', `实际 reason=${r.reason} root=${r.root}`)
   check(`${label}：${JSON.stringify(raw)} 解析结果正确`, r.root === expectedRoot, `期望 ${expectedRoot} 实际 ${r.root}`)
   check(`${label}：${JSON.stringify(raw)} 在工作区外`, env.isOutsideWorkspace(r.root), `实际 root=${r.root}`)
+  check(`${label}：合法显式 root 的 rootIgnoredReason 为 null`,
+    r.rootIgnoredReason === null, `实际 rootIgnoredReason=${JSON.stringify(r.rootIgnoredReason)}`)
 }
 
 console.log('=== 1. Windows：相对路径与 ~foo 必须拒绝 ===\n')
@@ -175,6 +181,8 @@ console.log('\n=== 3. 合法绝对路径、auto 与精确 ~ 形态仍正常 ===\
     const r = win.run(v)
     check(`Windows：${JSON.stringify(v)} 仍走自动选址（D 盘探测）`, r.reason === 'first-install-on-D', `实际 reason=${r.reason}`)
     check(`Windows：${JSON.stringify(v)} 落点 D:\\dsh-fatfishdream-memory`, r.root === 'D:\\dsh-fatfishdream-memory', `实际 root=${r.root}`)
+    check(`Windows：${JSON.stringify(v)} 自动选址的 rootIgnoredReason 为 null`, r.rootIgnoredReason === null,
+      `实际 rootIgnoredReason=${JSON.stringify(r.rootIgnoredReason)}`)
   }
 
   const pos = buildEnv('posix')
@@ -186,6 +194,8 @@ console.log('\n=== 3. 合法绝对路径、auto 与精确 ~ 形态仍正常 ===\
     const r = pos.run(v)
     check(`POSIX：${JSON.stringify(v)} 仍走自动选址`, r.reason === 'first-install-system-fallback', `实际 reason=${r.reason}`)
     check(`POSIX：${JSON.stringify(v)} 落 ~/.dsh`, r.root === '/Users/sampleuser/.dsh/dsh-fatfishdream-memory', `实际 root=${r.root}`)
+    check(`POSIX：${JSON.stringify(v)} 自动选址的 rootIgnoredReason 为 null`, r.rootIgnoredReason === null,
+      `实际 rootIgnoredReason=${JSON.stringify(r.rootIgnoredReason)}`)
   }
 }
 
@@ -199,6 +209,7 @@ console.log('\n=== 4. 回退 / 自动根行为不回归（临时模拟指针与�
   expectRejected(pos, '~foo', 'POSIX-有指针')
   const r = pos.run('auto')
   check('POSIX：指针有效时 auto 仍走 pointer', r.reason === 'pointer' && r.root === pointerRoot, `实际 reason=${r.reason} root=${r.root}`)
+  check('POSIX：指针有效时 rootIgnoredReason 为 null', r.rootIgnoredReason === null)
 
   const winPointer = 'E:\\b08-fake-pointer\\dsh-fatfishdream-memory'
   const winWithPointer = buildEnv('win32', {
@@ -208,6 +219,7 @@ console.log('\n=== 4. 回退 / 自动根行为不回归（临时模拟指针与�
   expectRejected(winWithPointer, 'dsh-memory', 'Windows-有指针')
   const rw = winWithPointer.run('auto')
   check('Windows：指针有效时 auto 仍走 pointer', rw.reason === 'pointer' && rw.root === winPointer, `实际 reason=${rw.reason} root=${rw.root}`)
+  check('Windows：指针有效时 rootIgnoredReason 为 null', rw.rootIgnoredReason === null)
 
   const winDrive = buildEnv('win32', {
     existingPaths: ['D:\\dsh-fatfishdream-memory\\state.json'],
@@ -215,6 +227,7 @@ console.log('\n=== 4. 回退 / 自动根行为不回归（临时模拟指针与�
   expectRejected(winDrive, 'dsh-memory', 'Windows-盘符探测')
   const rd = winDrive.run('auto')
   check('Windows：拒绝相对路径后仍能从盘符探测到老安装', rd.reason === 'discovered-on-D' && rd.root === 'D:\\dsh-fatfishdream-memory', `实际 reason=${rd.reason} root=${rd.root}`)
+  check('Windows：拒绝相对路径后自动选址的 rootIgnoredReason 为 null（理由只在非法配置分支）', rd.rootIgnoredReason === null)
   check('Windows：listCandidateDrives 仍含 D 盘', winDrive.listCandidateDrives().some((d) => d.letter === 'D'))
   check('POSIX：listCandidateDrives 仍返回空数组', buildEnv('posix').listCandidateDrives().length === 0)
   check('POSIX：systemFallbackRoot 仍落 ~/.dsh', buildEnv('posix').systemFallbackRoot() === '/Users/sampleuser/.dsh/dsh-fatfishdream-memory')
@@ -227,6 +240,15 @@ check('index.js 从 node:path 导入 isAbsolute', /import \{[^}]*\bisAbsolute\b[
 check('resolveRoot 保留 isPosixAcceptable 正向判据', /const isPosixAcceptable =/.test(SRC))
 check('resolveRoot 保留 rejectOnPosix 分支', /const rejectOnPosix =/.test(SRC))
 check('resolveRoot 含精确 ~ 白名单', /const isExactTilde = explicit === '~' \|\| explicit\.startsWith\('~\/'\) \|\| explicit\.startsWith\('~\\\\'\)/.test(SRC))
+
+console.log('\n=== 6. R16：rootIgnoredReason 从 resolveRoot 透传到 /state ===\n')
+check('resolveRoot 在忽略非法显式 root 时记录 rootIgnoredReason',
+  (BODIES.resolveRoot.match(/rootIgnoredReason/g) ?? []).length >= 3,
+  `出现次数=${(BODIES.resolveRoot.match(/rootIgnoredReason/g) ?? []).length}`)
+check('apply 把 resolvedRoot.rootIgnoredReason 写入 config', /config\.rootIgnoredReason = resolvedRoot\.rootIgnoredReason/.test(SRC))
+check('createStore 暴露 rootIgnoredReason getter', /get rootIgnoredReason\(\) \{\s*\n\s*return rootIgnoredReason/.test(SRC))
+check('/state 响应包含 rootIgnoredReason: store.rootIgnoredReason',
+  /rootIgnoredReason: store\.rootIgnoredReason/.test(SRC))
 
 console.log(`\n结果：PASS=${pass} FAIL=${fail}`)
 if (fail > 0) {

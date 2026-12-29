@@ -158,10 +158,10 @@ try {
   // M2：只对 emotion 跳过 FTS 同步 —— 证明 ① 的 FTS 断言不恒真
   const M2_FROM =
     '      syncFts(dd, table, id,\n' +
-    '        { text, topic: row.topic, summary: nextSummary, keywords: row.keywords }, row)'
+    '        { text, topic: row.topic, summary: nextSummary, keywords: row.keywords }, row, log)'
   const M2_TO =
     "      if (table !== 'emotion') syncFts(dd, table, id,\n" +
-    '        { text, topic: row.topic, summary: nextSummary, keywords: row.keywords }, row)'
+    '        { text, topic: row.topic, summary: nextSummary, keywords: row.keywords }, row, log)'
   const m2 = await mutatedStore('m2', M2_FROM, M2_TO)
   if (m2) {
     const r = coreAssertions(m2)

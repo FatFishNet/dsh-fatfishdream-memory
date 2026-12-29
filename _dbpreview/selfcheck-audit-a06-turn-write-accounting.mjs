@@ -171,6 +171,16 @@ function extractMarkerFragment(src) {
   return src.slice(a, b)
 }
 
+/** 抽出 `if (head) { ... }` 整块文本（从 if 到匹配的闭合花括号）。 */
+function extractIfBlock(masked, src, head) {
+  const at = src.indexOf(head)
+  if (at < 0) throw new Error(`找不到分支：${head}`)
+  const open = masked.indexOf('{', at + head.length - 1)
+  const end = braceEnd(masked, open)
+  if (end < 0) throw new Error(`分支括号没配对：${head}`)
+  return src.slice(at, end + 1)
+}
+
 /** 抽出 turn/end 补记监听器的函数体文本。 */
 function extractTurnEndBody(masked, src) {
   const anchor = "diag('backfill-check', { turn, wroteCount, routeHits"
@@ -201,6 +211,8 @@ async function runSuite(sourceText) {
   const helperExpr = step('抽 recordTurnLogWrite', () => extractFunctionDecl(masked, sourceText, 'recordTurnLogWrite'))
   const logHandlerExpr = step('抽 /log handler', () => extractLogHandlerExpr(masked, sourceText))
   const markerFragment = step('抽标记通道片段', () => extractMarkerFragment(sourceText))
+  const appendBlock = step('抽 /memory append 分支', () =>
+    extractIfBlock(masked, sourceText, "if (action === 'append') {"))
   const turnEndBody = step('抽 turn/end 片段', () => extractTurnEndBody(masked, sourceText))
   const validateLogScopeName = step('抽 validateLogScopeName', () =>
     new Function(`return (${extractFunctionDecl(masked, sourceText, 'validateLogScopeName')})`)())
@@ -251,6 +263,13 @@ async function runSuite(sourceText) {
     'recordTurnLogWrite',
   ]
   const makeMarker = new Function(...MARKER_PARAMS, `"use strict";\n${helperExpr}\n${markerFragment}`)
+  const APPEND_PARAMS = [
+    'diag', 'dbStoreExists', 'dbStore', 'store', 'noteMigrateWindowWrite',
+    'currentTurn', 'turnActivity', 'turnLogWrites', 'logRouteHits',
+    'isValidSessionId', 'capSessionMap', 'SESSION_STATE_LIMIT',
+  ]
+  const makeAppend = new Function(...APPEND_PARAMS,
+    `"use strict";\n${helperExpr}\nreturn (words, invocation, cwd) => (async (action) => { ${appendBlock} })('append')`)
   const makeTurnEnd = new Function(
     'diag', 'fatfishSteerGuard', 'FATFISH_STEER_GUARD_KEY', 'turnLogWrites', 'logRouteHits',
     'collectTurnTexts', 'store', 'readStateSync', 'enqueueBackfill', 'backfillQueue',
@@ -260,8 +279,9 @@ async function runSuite(sourceText) {
   )
 
   eq('抽取前提：真实 recordTurnLogWrite / /log / 标记片段 / turn/end 都在',
-    helperExpr.length > 200 && logHandlerExpr.length > 1000 && markerFragment.length > 1000 && turnEndBody.length > 500,
-    `长度 ${helperExpr.length}/${logHandlerExpr.length}/${markerFragment.length}/${turnEndBody.length}`)
+    helperExpr.length > 200 && logHandlerExpr.length > 1000 && markerFragment.length > 1000 &&
+    appendBlock.length > 500 && turnEndBody.length > 500,
+    `长度 ${helperExpr.length}/${logHandlerExpr.length}/${markerFragment.length}/${appendBlock.length}/${turnEndBody.length}`)
 
   /** 每场景一套全新假状态（绝不复用，避免串场景）。 */
   function fresh() {
@@ -344,6 +364,22 @@ async function runSuite(sourceText) {
       st.turnActivity, st.currentTurn, st.turnLogWrites, st.logRouteHits,
       () => false, // A03：重放账 stub（窗口闸恒关）
     )
+  }
+
+  /** 用真实 /memory append 分支跑一次，返回 { r, appendCalls }。 */
+  function callAppend(st, opts = {}) {
+    const { sid = null, words = ['A06', '/memory', 'append', '正文'] } = opts
+    const invocation = {
+      agent: { session: { ...(sid !== null ? { id: sid } : {}), header: { cwd: 'C:\\fake\\a06-probe' } } },
+    }
+    const fn = makeAppend(
+      diagOf(st), () => true, { appendLog: defaultAppend(st) },
+      { readState: async () => ({}), resolveProjectKey: () => ({ key: 'a06-probe', scope: 'a06-probe' }) },
+      () => {},
+      st.currentTurn, st.turnActivity, st.turnLogWrites, st.logRouteHits,
+      isValidSessionId, capSessionMap, SESSION_STATE_LIMIT,
+    )
+    return fn(words, invocation, 'C:\\fake\\a06-probe').then((r) => ({ r, appendCalls: st.appendCalls }))
   }
 
   async function callTurnEnd(st, opts = {}) {
@@ -543,6 +579,117 @@ async function runSuite(sourceText) {
     eq('S7：多标记轮次不补记（enqueue=0）', te.enqueued.length === 0, String(te.enqueued.length))
   }
 
+  // ============================================================
+  // S8（R17/A06）：/memory append 真实会话成功写库 → 统一记账入口递增
+  // ============================================================
+  {
+    const st = fresh()
+    st.currentTurn.set(SID1, 11)
+    st.turnLogWrites.set(SID1, { turn: 11, writes: 0 })
+    const { r, appendCalls } = await callAppend(st, { sid: SID1 })
+    eq('S8：/memory append 成功写库 1 条',
+      r?.kind === 'success' && appendCalls.length === 1 && appendCalls[0].scope === 'a06-probe',
+      JSON.stringify({ r, appendCalls }))
+    eq('S8：turnLogWrites 递增为 {turn:11,writes:1}',
+      st.turnLogWrites.get(SID1)?.turn === 11 && st.turnLogWrites.get(SID1)?.writes === 1,
+      JSON.stringify(st.turnLogWrites.get(SID1) ?? null))
+    eq('S8：turnActivity.wroteLog = true',
+      st.turnActivity.get(SID1)?.wroteLog === true,
+      JSON.stringify(st.turnActivity.get(SID1) ?? null))
+    eq('S8：不误增 logRouteHits（/memory append 不是 /log 路由）',
+      st.logRouteHits.has(SID1) === false, JSON.stringify([...st.logRouteHits]))
+    eq('S8：同轮仅 1 次写入，不打 log-same-turn-multi',
+      diagsNamed(st, 'log-same-turn-multi').length === 0, JSON.stringify(namesOf(st)))
+    const te = await callTurnEnd(st, { sid: SID1, turn: 11 })
+    eq('S8：turn/end 判定 wroteCount=1', te.checkDiag?.wroteCount === 1, JSON.stringify(te.checkDiag))
+    eq('S8：/memory append 成功后不补记（enqueue=0）', te.enqueued.length === 0, String(te.enqueued.length))
+  }
+
+  // ============================================================
+  // S9：/memory append 与 /log 同轮混用 → 共用入口累加
+  // ============================================================
+  {
+    const st = fresh()
+    st.currentTurn.set(SID2, 12)
+    st.turnLogWrites.set(SID2, { turn: 12, writes: 0 })
+    await callAppend(st, { sid: SID2 })
+    await callLog(st, { sid: SID2, turn: 12 })
+    eq('S9：/memory append + /log 同轮 writes=2',
+      st.turnLogWrites.get(SID2)?.turn === 12 && st.turnLogWrites.get(SID2)?.writes === 2,
+      JSON.stringify(st.turnLogWrites.get(SID2) ?? null))
+    eq('S9：logRouteHits 仍只记 /log 的 1 次', st.logRouteHits.get(SID2) === 1,
+      String(st.logRouteHits.get(SID2)))
+    eq('S9：log-same-turn-multi 恰 1 次且带 via=log',
+      diagsNamed(st, 'log-same-turn-multi').length === 1 &&
+      diagsNamed(st, 'log-same-turn-multi')[0]?.via === 'log',
+      JSON.stringify(diagsNamed(st, 'log-same-turn-multi')))
+    const te = await callTurnEnd(st, { sid: SID2, turn: 12 })
+    eq('S9：混用后不重复补记（enqueue=0）', te.enqueued.length === 0, String(te.enqueued.length))
+  }
+
+  // ============================================================
+  // S10：/memory append 未知/伪造 sid → 照常落库但不建任何 Map 键、不记账
+  // ============================================================
+  {
+    const st = fresh()
+    st.currentTurn.set('other', 1)
+    st.turnLogWrites.set('other', { turn: 1, writes: 0 })
+    st.turnActivity.set('other', { writes: 0, wroteMemory: false, wroteLog: false })
+    st.logRouteHits.set('other', 3)
+    const fakeSid = 'session-11111111-1111-4111-8111-111111111111'
+    const { r, appendCalls } = await callAppend(st, { sid: fakeSid })
+    eq('S10：未知 sid 仍正常落库（不丢记忆）',
+      r?.kind === 'success' && appendCalls.length === 1, JSON.stringify({ r, appendCalls }))
+    eq('S10：未知 sid 不创建任何 Map 键（size 全为 1，只有 other）',
+      st.turnActivity.size === 1 && st.logRouteHits.size === 1 &&
+      st.turnLogWrites.size === 1 && st.currentTurn.size === 1 &&
+      !st.turnActivity.has(fakeSid) && !st.turnLogWrites.has(fakeSid) &&
+      !st.logRouteHits.has(fakeSid) && !st.currentTurn.has(fakeSid),
+      JSON.stringify({
+        activity: [...st.turnActivity.keys()], hits: [...st.logRouteHits.keys()],
+        writes: [...st.turnLogWrites.keys()], turns: [...st.currentTurn.keys()],
+      }))
+    eq('S10：留 log-sid-rejected 诊断（reason=unknown-session）',
+      diagsNamed(st, 'log-sid-rejected').length === 1 &&
+      diagsNamed(st, 'log-sid-rejected')[0]?.reason === 'unknown-session',
+      JSON.stringify(diagsNamed(st, 'log-sid-rejected')))
+    eq('S10：其它 sid 的记账原封不动',
+      st.turnActivity.get('other').wroteLog === false &&
+      st.turnLogWrites.get('other').writes === 0 && st.logRouteHits.get('other') === 3, '')
+
+    const st2 = fresh()
+    const { r: r2, appendCalls: calls2 } = await callAppend(st2, { sid: 'fake-sid-not-uuid' })
+    eq('S10b：非法格式 sid 仍正常落库',
+      r2?.kind === 'success' && calls2.length === 1, JSON.stringify(r2))
+    eq('S10b：非法格式 sid 不建键 + log-sid-rejected{reason:invalid-format}',
+      st2.turnActivity.size === 0 && st2.turnLogWrites.size === 0 &&
+      st2.logRouteHits.size === 0 && st2.currentTurn.size === 0 &&
+      diagsNamed(st2, 'log-sid-rejected')[0]?.reason === 'invalid-format',
+      JSON.stringify(namesOf(st2)))
+  }
+
+  // ============================================================
+  // S11：/memory append 无 sid → 不建键、打 log-no-sid
+  // ============================================================
+  {
+    const st = fresh()
+    st.turnActivity.set('other', { writes: 1, wroteMemory: false, wroteLog: false })
+    st.turnLogWrites.set('other', { turn: 1, writes: 1 })
+    st.currentTurn.set('other', 1)
+    const { r, appendCalls } = await callAppend(st, { sid: undefined })
+    eq('S11：无 sid 仍正常落库且返回 success',
+      r?.kind === 'success' && appendCalls.length === 1, JSON.stringify(r))
+    eq('S11：无 sid 不新建任何 Map 键',
+      st.turnActivity.size === 1 && st.turnLogWrites.size === 1 &&
+      st.logRouteHits.size === 0 && st.currentTurn.size === 1 &&
+      !st.turnActivity.has('') && !st.turnLogWrites.has(''),
+      JSON.stringify({ activity: [...st.turnActivity.keys()], writes: [...st.turnLogWrites.keys()] }))
+    eq('S11：输出 log-no-sid 诊断（via=memory-append）',
+      diagsNamed(st, 'log-no-sid').length === 1 &&
+      diagsNamed(st, 'log-no-sid')[0]?.via === 'memory-append',
+      JSON.stringify({ r, names: namesOf(st), noSid: diagsNamed(st, 'log-no-sid') }))
+  }
+
   return results
 }
 
@@ -602,6 +749,23 @@ const MUTANTS = [
     label: '标记通道按 1 条记账而非 markerWritten',
     from: "{ via: 'marker', count: markerWritten }",
     to: "{ via: 'marker', count: 1 }",
+  },
+  {
+    id: 'M7',
+    label: '/memory append 写库后不调统一记账入口（R17/A06 修复前形态）',
+    from: `                      recordTurnLogWrite(sid, currentTurn.get(sid), {
+                        via: 'memory-append',
+                        count: 1,
+                        logId: r.id,
+                      })`,
+    to: '                      void 0',
+  },
+  {
+    id: 'M8',
+    label: '/memory append 会话守卫恒真（未知/伪造 sid 也能建键）',
+    from: `                    const sidKnown = !sidFormatBad &&
+                      (currentTurn.has(sid) || turnLogWrites.has(sid) || turnActivity.has(sid))`,
+    to: '                    const sidKnown = true',
   },
 ]
 

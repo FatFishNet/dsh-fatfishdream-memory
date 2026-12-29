@@ -215,6 +215,9 @@ for (const [name, re] of [
   ['写流水：给了可执行命令（USAGE）', /Invoke-RestMethod[\s\S]{0,200}api\/dsh-memory\/log/],
   ['写流水：明说 cwd 必带（USAGE）', /cwd 会写错项目/],
   ['写流水：明说 sessionId 必带（USAGE）', /sessionId 会被误判/],
+  // D-R18：POLICY_TEMPLATE / policy.md 不改，改在每轮注入的 usageLines 补这句，
+  // 否则未登记目录会被按目录名猜 scope、静默写错项目。
+  ['写流水：明说 cwd 必须是已登记项目的目录（USAGE）', /cwd 必须是\*\*已登记\*\*项目的目录/],
 ]) {
   check(name, re.test(USAGE), '')
 }

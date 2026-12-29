@@ -84,6 +84,7 @@ const NEEDED_CONSTS = [
   'POST_LIMITERS', 'ADVERSATIVES', 'MENTION_MARKERS',
   'META_DISCUSSION_MARKERS', 'WEAK_CUES', 'NON_EMOTION_COMPOUNDS',
   'IRONY_MARKERS', 'NEGATIVE_CONTEXT', 'POSITIVE_SURFACE',
+  'POLITE_SARCASM_WORDS', 'RESOLUTION_MARKERS',
 ]
 const NEEDED_FNS = [
   'modifierBefore', 'limiterAfter', 'capScore', 'negatedBefore',
@@ -206,6 +207,48 @@ function coreAssertions(src) {
     stripNoise('"开心"他说"') === '他说"',
     `out=${JSON.stringify(stripNoise('"开心"他说"'))}`)
 
+  // ---- ③b C30 补（R18）：前导未闭合引号不做同类奇偶配对 ----
+  // 首个字符是未闭合引号（其后是长叙述文本而非短引号对），
+  // 纯奇偶配对会把真正的「"嗯"」错位成「叙述 + 嗯"」；
+  // 应从第一个能配对的引号（第 2 个引号）开始配对。
+  const leadUnclosed = '"今天天气不错，好开心"嗯"'
+  const outLead = stripNoise(leadUnclosed)
+  eq('前导未闭合引号：从第一个能配对的引号开始，「嗯」仍按被讨论词剥离',
+    outLead === '"今天天气不错，好开心', `out=${JSON.stringify(outLead)}`)
+  eq('前导未闭合引号：前导引号原样保留、末尾闭合引号不被误留',
+    outLead.startsWith('"') && !outLead.includes('嗯') && !outLead.endsWith('"'),
+    `out=${JSON.stringify(outLead)}`)
+
+  // ---- ③c R18-C30 复查：偶数引号、两组长引文中间夹短词不能错位配对 ----
+  const evenMixed = '他说"今天天气特别好"好开心"明天一起去公园"'
+  const outEvenMixed = stripNoise(evenMixed)
+  eq('偶数引号：两段长引文之间的真实情绪词「好开心」保留',
+    outEvenMixed.includes('好开心'), `out=${JSON.stringify(outEvenMixed)}`)
+  eq('偶数引号：两段长引文内容都保留且正常配对（引号去掉）',
+    outEvenMixed.includes('今天天气特别好') &&
+      outEvenMixed.includes('明天一起去公园') &&
+      !outEvenMixed.includes('"'),
+    `out=${JSON.stringify(outEvenMixed)}`)
+  eq('偶数引号：输出稳定为「他说 今天天气特别好 好开心 明天一起去公园」',
+    outEvenMixed === '他说 今天天气特别好 好开心 明天一起去公园',
+    `out=${JSON.stringify(outEvenMixed)}`)
+  // 端到端用例换一段不带否定字边界的长引文：「特别好」末尾的「别」
+  // 会被 negatedBefore 的 3 字窗口当成否定词，那是另一个既有口径，不是 C30。
+  const evenMixed2 = '他说"今天天气真晴朗"好开心"明天一起去公园"'
+  const rEvenMixed = analyzeEmotion(evenMixed2)
+  const joyEvenMixed = hitOf(rEvenMixed, '喜悦')
+  eq('偶数引号端到端：仍识别出 strong 喜悦（好开心）',
+    rEvenMixed.strong === true && joyEvenMixed !== undefined && joyEvenMixed.evidence === '好开心',
+    show(rEvenMixed))
+
+  const evenLong = `他说"${LONG}"好开心"${LONG}"`
+  const outEvenLong = stripNoise(evenLong)
+  eq('偶数引号 + 两段 >40 字长引文：中间「好开心」保留',
+    outEvenLong.includes('好开心'), `out=${JSON.stringify(outEvenLong)}`)
+  eq('偶数引号 + 两段 >40 字长引文：长引文原样保留',
+    outEvenLong === `他说"${LONG}"好开心"${LONG}"`,
+    `out=${JSON.stringify(outEvenLong)}`)
+
   // ---- ④ 引号不跨对乱配对（相邻多对） ----
   eq('相邻 ASCII 引号不跨对配对（"A"他说"B" → 他说）',
     stripNoise('"A"他说"B"') === '他说', `out=${JSON.stringify(stripNoise('"A"他说"B"'))}`)
@@ -260,59 +303,38 @@ for (const a of base.assertions) check(a.name, a.ok, a.detail)
 // ---------------------------------------------------------------- 变异自证
 const MUTATIONS = [
   {
-    name: 'M1 长引文的收尾引号被当成下一对开头（复现旧跨对缺陷）',
+    name: 'M1 恢复旧同形引号纯奇偶配对（前导未闭合引号错位 / 长引文跨对）',
     edits: [{
-      from: `        else {
-          pairs.push([openAt, i])
-          openAt = -1
-        }`,
-      to: `        else {
-          const gap = out.slice(openAt + 1, i)
-          if ([...gap].length > 40 || gap.includes('\\n')) {
-            openAt = i
-            continue
-          }
-          pairs.push([openAt, i])
-          openAt = -1
-        }`,
+      from: `      const startAt =
+        positions.length >= 3 && positions.length % 2 === 1 && score(1) > score(0) ? 1 : 0`,
+      to: `      const startAt = 0 // M1：恢复纯奇偶配对`,
     }],
   },
   {
     name: 'M2 去掉元指称标记判定（「…」这句话 不再剥离）',
     edits: [{
-      from: `        if (MENTION_MARKERS.some((marker) => after.includes(marker))) rebuilt += ' '`,
-      to: `        if (false && MENTION_MARKERS.some((marker) => after.includes(marker))) rebuilt += ' '`,
+      from: `      MENTION_MARKERS.some((marker) => after.includes(marker)) ||`,
+      to: `      false && MENTION_MARKERS.some((marker) => after.includes(marker)) ||`,
     }],
   },
   {
     name: 'M3 去掉短术语剥离分支（短引号内情绪词不再被剥）',
     edits: [{
-      from: `        else if (trimmed.length <= 6 && !/[\\s，。！？、；：,.!?;:]/u.test(trimmed)) rebuilt += ' '`,
-      to: `        else if (false && trimmed.length <= 6 && !/[\\s，。！？、；：,.!?;:]/u.test(trimmed)) rebuilt += ' '`,
+      from: `      (trimmed.length <= 6 && !/[\\s，。！？、；：,.!?;:]/u.test(trimmed))`,
+      to: `      (false && trimmed.length <= 6 && !/[\\s，。！？、；：,.!?;:]/u.test(trimmed))`,
     }],
   },
   {
     name: 'M4 未闭合引号被当作配对到字符串结尾',
     edits: [{
-      from: `      let openAt = -1
-      for (let i = 0; i < out.length; i += 1) {
-        if (out[i] !== open) continue
-        if (openAt === -1) openAt = i
-        else {
-          pairs.push([openAt, i])
-          openAt = -1
-        }
+      from: `      for (let i = startAt; i + 1 < positions.length; i += 2) {
+        pairs.push([positions[i], positions[i + 1]])
       }`,
-      to: `      let openAt = -1
-      for (let i = 0; i < out.length; i += 1) {
-        if (out[i] !== open) continue
-        if (openAt === -1) openAt = i
-        else {
-          pairs.push([openAt, i])
-          openAt = -1
-        }
+      to: `      for (let i = startAt; i + 1 < positions.length; i += 2) {
+        pairs.push([positions[i], positions[i + 1]])
       }
-      if (openAt !== -1) pairs.push([openAt, out.length])`,
+      const consumed = startAt + 2 * Math.floor((positions.length - startAt) / 2)
+      if (consumed < positions.length) pairs.push([positions[consumed], out.length])`,
     }],
   },
   {
@@ -364,8 +386,16 @@ const MUTATIONS = [
   {
     name: 'M8 短术语阈值 6 改小为 5（边界退化）',
     edits: [{
-      from: `        else if (trimmed.length <= 6 && !/[\\s，。！？、；：,.!?;:]/u.test(trimmed)) rebuilt += ' '`,
-      to: `        else if (trimmed.length <= 5 && !/[\\s，。！？、；：,.!?;:]/u.test(trimmed)) rebuilt += ' '`,
+      from: `      (trimmed.length <= 6 && !/[\\s，。！？、；：,.!?;:]/u.test(trimmed))`,
+      to: `      (trimmed.length <= 5 && !/[\\s，。！？、；：,.!?;:]/u.test(trimmed))`,
+    }],
+  },
+  {
+    name: 'M9 恢复偶数引号也按 score 偏移的旧启发式（R18-C30 复查回归）',
+    edits: [{
+      from: `      const startAt =
+        positions.length >= 3 && positions.length % 2 === 1 && score(1) > score(0) ? 1 : 0`,
+      to: `      const startAt = positions.length >= 3 && score(1) > score(0) ? 1 : 0`,
     }],
   },
 ]

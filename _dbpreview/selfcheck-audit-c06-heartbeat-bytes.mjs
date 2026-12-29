@@ -34,6 +34,51 @@ const tick = () => new Promise((resolve) => setImmediate(resolve))
 
 const utf8Bytes = (s) => Buffer.byteLength(String(s), 'utf8')
 
+/**
+ * R14-C06：与 index.js `writeHeartbeat` 完全一致的归一规则。
+ * 客户端必须先按同规则归一草稿再计 UTF-8 字节，否则会把服务端会放行的
+ * 多行/空白草稿误拒，或把归一后超限的草稿误放行。
+ */
+const normalizeHeartbeat = (s) =>
+  String(s ?? '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '')
+    .join(' ')
+    .trim()
+
+const NORM_CASES = [
+  {
+    id: 'C16',
+    // 原始 >80 字节，但归一后 26 汉字 + 1 空格 = 79 字节 → 应放行
+    raw: '  ' + '汉'.repeat(13) + '   \r\n\r\n   ' + '汉'.repeat(13) + '   \r\n',
+    normBytes: 79,
+    allowed: true,
+  },
+  {
+    id: 'C17',
+    // 归一后 27 汉字 + 1 空格 = 82 字节 → 必须拒绝，不能误放行
+    raw: '  ' + '汉'.repeat(14) + '   \r\n\r\n   ' + '汉'.repeat(13) + '   \r\n',
+    normBytes: 82,
+    allowed: false,
+  },
+  {
+    id: 'C18',
+    // 含 \r\n 的 80 字节边界：归一后 20 emoji = 80 字节 → 应放行
+    raw: '  \r\n  ' + '😀'.repeat(20) + '  \r\n',
+    normBytes: 80,
+    allowed: true,
+  },
+  {
+    id: 'C19',
+    // 含 \r\n 的两行 20 emoji：归一后 40+1+40 = 81 字节 → 必须拒绝
+    raw: '  ' + '😀'.repeat(10) + ' \r\n  ' + '😀'.repeat(10) + ' \r\n',
+    normBytes: 81,
+    allowed: false,
+  },
+]
+
 function createElement(type, props, ...children) {
   const p = { ...(props || {}) }
   if (children.length === 1) p.children = children[0]
@@ -602,6 +647,16 @@ async function runSuite(clientSrc, indexSrc) {
       rEmpty.kind === 'reached-io',
       rEmpty.kind === 'rejected' ? rEmpty.message : rEmpty.kind,
     )
+    for (const c of NORM_CASES) {
+      const r = await call(c.raw)
+      check(
+        `S10-${c.id} writeHeartbeat 归一后 ${c.normBytes} 字节${c.allowed ? '放行' : '拒绝'}（对照客户端同规则）`,
+        c.allowed
+          ? r.kind === 'reached-io'
+          : r.kind === 'rejected' && r.message.includes(`${c.normBytes} 字节`),
+        r.kind === 'rejected' ? r.message : r.kind,
+      )
+    }
   }
 
   // ---------- 客户端：80 字节默认上限 ----------
@@ -790,6 +845,33 @@ async function runSuite(clientSrc, indexSrc) {
     check('C15 清除后草稿为空且提示已清除', heartbeatInput(rt).props.value === '' && text(rt).includes('收尾语已清除'))
   }
 
+  // ---------- R14-C06：客户端按服务端同规则归一后再计字节 ----------
+  for (const c of NORM_CASES) {
+    check(
+      `C16-${c.id} 夹具归一后字节数为 ${c.normBytes}（原始 ${utf8Bytes(c.raw)} 字节）`,
+      utf8Bytes(normalizeHeartbeat(c.raw)) === c.normBytes,
+    )
+    const { env, rt } = await boot()
+    type(rt, c.raw)
+    check(
+      `C16-${c.id} 客户端计数显示归一后 ${c.normBytes} / 上限 80 字节`,
+      text(rt).includes(`已输入 ${c.normBytes} / 上限 80 字节`),
+    )
+    await save(rt)
+    if (c.allowed) {
+      check(
+        `C16-${c.id} 归一后 ${c.normBytes} 字节可保存且发出 POST`,
+        hbPosts(env).length === 1 && lastPostText(env) === c.raw,
+      )
+    } else {
+      check(`C16-${c.id} 归一后 ${c.normBytes} 字节不能保存且不发 POST`, hbPosts(env).length === 0)
+      check(
+        `C16-${c.id} 拒绝提示按归一后 ${c.normBytes} 字节 / 上限 80 字节`,
+        text(rt).includes(`收尾语太长（${c.normBytes} 字节，上限 80 字节）`),
+      )
+    }
+  }
+
   return results
 }
 
@@ -808,7 +890,7 @@ const MUTATIONS = [
     target: 'client',
     mutate(src) {
       const from =
-        '          const bytes = utf8ByteLength(value)\n' +
+        '          const bytes = utf8ByteLength(normalized)\n' +
         '          if (bytes > maxBytes) {\n' +
         '            setMessage({\n' +
         "              kind: 'err',\n" +
@@ -896,13 +978,26 @@ const MUTATIONS = [
       return src.replace(from, '      if (bytes >= HEARTBEAT_MAX_BYTES) {')
     },
   },
+  {
+    name: 'M9 client 去掉 C06 归一（改回按原始草稿计字节）',
+    target: 'client',
+    mutate(src) {
+      const from1 = 'utf8ByteLength(normalizeHeartbeat(heartbeatDraft))'
+      const from2 = 'const normalized = normalizeHeartbeat(value)'
+      if (!src.includes(from1) || !src.includes(from2)) throw new Error('M9 锚点不存在')
+      return src
+        .replace(from1, 'utf8ByteLength(heartbeatDraft)')
+        .replace(from2, 'const normalized = value')
+    },
+  },
 ]
 
 console.log('\n=== 变异自证（系统临时目录副本，每个变异须红 ≥1）===')
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-c06-heartbeat-bytes-'))
 let mutPass = 0
 let mutFail = 0
-try {
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-c06-heartbeat-bytes-'))
+  try {
   for (const m of MUTATIONS) {
     let mutated
     try {
@@ -941,16 +1036,17 @@ try {
         (red.length ? `（例：${red[0].name}）` : '  ← 变异存活'),
     )
   }
-  const leftovers = fs.readdirSync(tmp).filter((f) => f.endsWith('.mutbak'))
-  const noBak = leftovers.length === 0
-  if (!noBak) mutFail++
-  console.log(`  ${noBak ? 'PASS' : 'FAIL'}  临时目录无 .mutbak 残留`)
-} finally {
-  fs.rmSync(tmp, { recursive: true, force: true })
+    const leftovers = fs.readdirSync(tmp).filter((f) => f.endsWith('.mutbak'))
+    const noBak = leftovers.length === 0
+    if (!noBak) mutFail++
+    console.log(`  ${noBak ? 'PASS' : 'FAIL'}  临时目录无 .mutbak 残留`)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+  const cleaned = !fs.existsSync(tmp)
+  if (!cleaned) mutFail++
+  console.log(`  ${cleaned ? 'PASS' : 'FAIL'}  临时目录已清理`)
 }
-const cleaned = !fs.existsSync(tmp)
-if (!cleaned) mutFail++
-console.log(`  ${cleaned ? 'PASS' : 'FAIL'}  临时目录已清理`)
 
 console.log(
   `\n汇总：基线 ${basePass} 通过 / ${baseFail} 失败；变异 ${mutPass} 通过 / ${mutFail} 失败（共 ${MUTATIONS.length} 个变异）`,

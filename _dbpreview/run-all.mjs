@@ -991,6 +991,9 @@ export const SCRIPTS = [
   'selfcheck-audit-b12-open-db',
   'selfcheck-audit-a09-fts-dirty-update',
   'selfcheck-audit-b13-store-guards',
+  // ★ 2026-12-29 审计复查第二批（fix-txn-nesting）：db-store 全部 BEGIN 站点走统一事务标记
+  //   （beginTransaction/commitTransaction/rollbackTransaction；15 断言；临时副本注入嵌套调用）。
+  'selfcheck-audit-txn-nesting',
   // ★ 2026-12-27 阶段 2 审计修复回归（A04/A05/A06，全部临时目录 + 真实源码行为断言）：
   //   A04 /log 内部错误 503/500 + retryable 与补记重试（51/0；4 变异自证）；
   //   A05 /log 显式 scope 校验、删 process.cwd() 回落与补记无 scope 不入队（48/48；6 变异自证）；
@@ -1012,6 +1015,9 @@ export const SCRIPTS = [
   // ★ 2026-12-27 阶段 6：A07 state.json 损坏/读取失败的安全降级（43 断言，6 变异自证）。
   //   覆盖损坏 state、null cwd、注入失败最小声明段、db 不可用情绪分支；不碰真实记忆根。
   'selfcheck-audit-a07-state-degrade',
+  // ★ 2026-12-29 代码审计 R03（A07 × A05）：流水 scope 守卫，五个 appendLog 写入点逐个验；
+  //   state 损坏时标记跳过 appendLog 且不给本轮记账（D-R03），journal 重放与 testWindow 仍走 legacy。
+  'selfcheck-audit-r03-log-scope-guard',
   // ★ 2026-12-27 阶段 7：A12 /scope/rename state.json 同步枚举所有有效 scope（48 断言，4 变异自证）。
   //   覆盖共用 scope、键名撞 scope、合并到已有 scope、cleanup 不误删、stateSynced 兼容；不碰真实记忆根。
   'selfcheck-audit-a12-scope-rename-state',
@@ -1085,6 +1091,17 @@ export const SCRIPTS = [
   // 2026-12-28 补：B04 回归补漏——增强页 GET 读配置也需带 x-dsh-memory-intent
   //   （8/0，M1–M4 全红：去头 / 错值 / 错名 / 同类 GET 漏头）。
   'selfcheck-audit-b04-enhancements-get-intent',
+  // ★ 2026-12-28 阶段 6 第一批：P2 剩余 3 个条件性 bug（C25/C24/C31）——
+  //   C25 /project/move 拒绝 UNC + project 精确匹配（42/0，M1–M9 全红）；
+  //   C24 解锁门手动/超时关锁作废令牌（26/0，M1–M3 全红）；
+  //   C31 countHeartbeat 按行内非重叠出现次数（31/0，M1–M4 全红）。
+  'selfcheck-audit-c25-project-move-guards',
+  'selfcheck-audit-c24-unlock-token-invalidation',
+  'selfcheck-audit-c31-count-heartbeat-occurrences',
+  // ★ 2026-12-28 第二批：C21 listScopes 契约（20/0，M1–M6 全红）。
+  'selfcheck-audit-c21-list-scopes-contract',
+  // ★ 2026-12-29 R11：启动期「指针根 ≠ 配置根」可观测性（diag + logger.warn + /state.pointerRoot）
+  'selfcheck-audit-r11-root-pointer-mismatch',
   // ★ 2026-12-15 批 5：脚本索引生成物新鲜度检查。生成 docs/TESTING-INDEX.md；
   //   SCRIPTS 或脚本首行注释变了却没 `--write`，这里就会红（生成物只能由生成器产出）。
   'scripts-list',

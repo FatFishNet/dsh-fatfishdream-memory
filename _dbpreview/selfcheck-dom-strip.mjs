@@ -14,13 +14,14 @@
 //   未闭合标记后面那些行本来就在标记正文里，改了会把它们露到界面上。
 //   现有用例「未闭合标记整段擦除」当场变红。修好上游那条，这条不需要动。
 // ⚠️ 2026-12-27 A14/C16 唯一标记规范（D02=A、D03=A，与 client.js 同源一致性断言）：
-//   · 行首严格 `^<!--mem-log\b`（无缩进、只认 mem-log）；
-//   · STRIP 收尾为第一个 `-->`，不要求行尾，不吞 `-->` 后同行正文；
-//   · PARTIAL /gm + tempered：流式未闭合整段擦，遇下一条行首标记即停，
+//   · 行首严格 `^<!--mem-log` + 后缀「参数或换行/`-->`」判据（R15，不认 mem-log-topic= 类畸形后缀）；
+//   · STRIP 与 server `MEM_MARKER_RE` 完整标记区间一致（含开标签自带 `-->` 后正文再收盘 `-->` 的整段），
+//     单 `-->` 紧凑单行服务端不解析 → 客户端也不擦；多行完整标记不吞收尾 `-->` 后同行正文；
+//   · PARTIAL /gm + tempered：流式未闭合整段擦（含文末未带 `=` 的部分参数名中间态、CRLF），遇下一条行首标记即停，
 //     且前置断言保证已闭合标记不被它碰（避免吞后文）。
 //   · 剥除顺序改为 PARTIAL → STRIP → COMMENT_LIKE（见 client.js 注释）。
-const MEM_STRIP_RE = /^<!--mem-log\b(?:(?!^<!--mem-log)[\s\S]){0,5000}?-->/gm
-const MEM_PARTIAL_RE = /^<!--mem-log\b(?!(?:(?!^<!--mem-log)[\s\S])*?-->)(?:(?!^<!--mem-log)[\s\S])*/gm
+const MEM_STRIP_RE = /^<!--mem-log(?=[ \t]*(?:\r?\n|-->|$)|[ \t]+(?:topic|summary|keywords)=|[ \t]+(?:t(?:o(?:p(?:i(?:c)?)?)?)?|s(?:u(?:m(?:m(?:a(?:r(?:y)?)?)?)?)?)?|k(?:e(?:y(?:w(?:o(?:r(?:d(?:s)?)?)?)?)?)?)?)(?![\s\S]))(?:[ \t]+topic=[^\n]*?)?(?:[ \t]+summary=[^\n]*?)?(?:[ \t]+keywords=[^\n]*?)?[ \t]*(?:\r?\n|-->)(?:(?!^<!--mem-log)[\s\S])*?-->/gm
+const MEM_PARTIAL_RE = /^<!--mem-log(?=[ \t]*(?:\r?\n|-->|$)|[ \t]+(?:topic|summary|keywords)=|[ \t]+(?:t(?:o(?:p(?:i(?:c)?)?)?)?|s(?:u(?:m(?:m(?:a(?:r(?:y)?)?)?)?)?)?|k(?:e(?:y(?:w(?:o(?:r(?:d(?:s)?)?)?)?)?)?)?)(?![\s\S]))(?!(?:(?!^<!--mem-log)[\s\S])*?-->)(?:(?!^<!--mem-log)[\s\S])*/gm
 
 /**
  * 「假装是标记的命令式注释」—— 2026-11-21 用户实报后新增。
@@ -38,9 +39,10 @@ function strip(src, opts = {}) {
   //   于是 client.js 里两条路径（延迟全量擦 / 切会话快擦）只有一条被测，
   //   另一条走 `skipPartial:true` 的缺陷永远看不见。与 client.js 保持同序同构。
   if (opts.skipPartial !== true) {
-    MEM_PARTIAL_RE.lastIndex = 0
-    const partial = MEM_PARTIAL_RE.exec(after)
-    if (partial) {
+    for (;;) {
+      MEM_PARTIAL_RE.lastIndex = 0
+      const partial = MEM_PARTIAL_RE.exec(after)
+      if (!partial) break
       after = after.slice(0, partial.index) + after.slice(partial.index + partial[0].length)
     }
   }
@@ -84,15 +86,40 @@ check(
 )
 
 check(
-  '只认 mem-log，旧 kind fact/note/fix 不擦（D02=A）',
+  '只认 mem-log，旧 kind fact/note/fix 不擦（D02=A）；R15 后畸形后缀 <!--mem-log a 也不擦不入库',
   strip('<!--mem-log a\n1\n-->\n<!--mem-fact b\n2\n-->\n<!--mem-note c\n3\n-->\n<!--mem-fix d\n4\n-->'),
-  '\n<!--mem-fact b\n2\n-->\n<!--mem-note c\n3\n-->\n<!--mem-fix d\n4\n-->',
+  '<!--mem-log a\n1\n-->\n<!--mem-fact b\n2\n-->\n<!--mem-note c\n3\n-->\n<!--mem-fix d\n4\n-->',
 )
 
 check(
   '闭合标记后同行正文保留，只剥标记（A14）',
-  strip('<!--mem-log topic=开发日志 summary=摘要 --> 后文'),
+  strip('<!--mem-log topic=开发日志 summary=摘要\n正文\n--> 后文'),
   ' 后文',
+)
+check(
+  '单行紧凑只有一个 -->（服务端不解析）→ 客户端也不擦（R15 复查修复）',
+  strip('<!--mem-log topic=开发日志 summary=摘要 --> 后文'),
+  '<!--mem-log topic=开发日志 summary=摘要 --> 后文',
+)
+check(
+  '开标签自带 --> + 正文 + 收盘 --> → 与服务端同口径整段擦除（R15 复查修复）',
+  strip('前\n<!--mem-log topic=测试 -->\n这是一条正文\n-->\n后'),
+  '前\n\n后',
+)
+check(
+  'CRLF 标准标记 → 整段擦除（R15 复查修复）',
+  strip('前\r\n<!--mem-log topic=开发日志 summary=CRLF\r\n正文\r\n-->\r\n后'),
+  '前\r\n\r\n后',
+)
+check(
+  '流式部分参数名 <!--mem-log topic（未带 =）→ 延迟路径擦除、快擦不碰',
+  strip('结论\n<!--mem-log topic'),
+  '结论\n',
+)
+check(
+  '流式部分参数名快擦路径（skipPartial:true）不碰',
+  strip('结论\n<!--mem-log topic', { skipPartial: true }),
+  '结论\n<!--mem-log topic',
 )
 
 console.log('\n=== 1.1 ★ 标记正文含反引号（2026-11-28 补，原 FOR-A2 零覆盖）===\n')
@@ -374,12 +401,12 @@ check(
 )
 check(
   '不误伤：真实 mem-log 标记仍由 MEM_STRIP_RE 处理',
-  strip('<!--mem-log topic=开发日志 summary=测试 -->'),
+  strip('<!--mem-log topic=开发日志 summary=测试\n正文\n-->'),
   '',
 )
 
 // ★ 2026-12-14 C1 修（O(n²) 回溯）后的行为锚点。
-//   新惰性体 = `(?!^[ \t]*<!--mem-)` 阻断 + `{0,5000}?` 上界。
+//   惰性体 = `(?!^<!--mem-log)` 阻断；R15 去掉 `{0,5000}?` 上界与服务端对齐。
 //   下面几条守的是「优化没有改变合法标记的匹配结果」（与旧版逐字节一致）——
 //   24 形态 corpus 比对的**落库版本**，阻断方案（不限 mem- 的写法）会在这里红。
 console.log('\n=== 3.1 ★ C1 锚点：新惰性体的等价边界（2026-12-14）===\n')
@@ -402,9 +429,9 @@ check(
   strip('前文\n\t<!--mem-log topic=闲聊\n缩进标记正文\n-->\n后文'),
   '前文\n\t<!--mem-log topic=闲聊\n缩进标记正文\n-->\n后文',
 )
-// N=5000 上界的边界锚点：正文 2580 字符（纪律 ≤150 字的 17 倍）仍在 N 内。
+// R15 去掉 5000 字上限后的行为锚点：正文 2580 字符（纪律 ≤150 字的 17 倍）完整标记仍整段擦。
 check(
-  'C1 锚点：超长正文（2580 字符 < 5000）完整标记仍整段擦、尾段保留',
+  'C1 锚点：超长正文（2580 字符）完整标记仍整段擦、尾段保留',
   strip('<!--mem-log topic=开发日志 summary=超长\n' + '很长的正文。'.repeat(430) + '\n-->\n尾段'),
   '\n尾段',
 )
@@ -426,7 +453,7 @@ check(
 
   check(
     '源码一致性：client.js 里的 MEM_STRIP_RE 与本脚本相同',
-    src.includes('const MEM_STRIP_RE = /^<!--mem-log\\b(?:(?!^<!--mem-log)[\\s\\S]){0,5000}?-->/gm'),
+    src.includes('const MEM_STRIP_RE = ' + MEM_STRIP_RE.toString()),
     true,
   )
   check(
@@ -440,7 +467,7 @@ check(
   //   同口径纪律：client.js 改它，这里必须同步；两边不同步这条就红。
   check(
     '源码一致性：client.js 里的 MEM_PARTIAL_RE 与本脚本相同',
-    src.includes('const MEM_PARTIAL_RE = /^<!--mem-log\\b(?!(?:(?!^<!--mem-log)[\\s\\S])*?-->)(?:(?!^<!--mem-log)[\\s\\S])*/gm'),
+    src.includes('const MEM_PARTIAL_RE = ' + MEM_PARTIAL_RE.toString()),
     true,
   )
   // 接线核对：新正则必须**真的被用上**，不能只是定义了

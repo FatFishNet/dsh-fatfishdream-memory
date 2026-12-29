@@ -149,6 +149,17 @@ async function runSuite(sourceText) {
       (key) => path.join(tmpRoot, 'mem', key), avoidReservedScope,
     )
     const cmdExpr = extractCommandHandlerExpr(masked, sourceText)
+    // R17/A06：/memory append 统一记账入口所需的夹具参数
+    const SESSION_ID_MAX_LEN = Number(/const SESSION_ID_MAX_LEN = (\d+)/.exec(masked)?.[1] ?? NaN)
+    const SESSION_STATE_LIMIT = Number(/const SESSION_STATE_LIMIT = (\d+)/.exec(masked)?.[1] ?? NaN)
+    const isValidSessionId = new Function(
+      'SESSION_ID_MAX_LEN',
+      `${extractFunctionDecl(masked, sourceText, 'isValidSessionId')}\nreturn isValidSessionId`,
+    )(SESSION_ID_MAX_LEN)
+    const capSessionMap = new Function(
+      `${extractFunctionDecl(masked, sourceText, 'capSessionMap')}\nreturn capSessionMap`,
+    )()
+    const recordTurnLogWriteDecl = extractFunctionDecl(masked, sourceText, 'recordTurnLogWrite')
 
     eq('抽取前提：真实 handler 与 resolveProjectKey 都在',
       cmdExpr.length > 3000 && resolveProjectKeyDecl.length > 300,
@@ -199,8 +210,14 @@ async function runSuite(sourceText) {
     }
     const command = new Function(
       'dbStoreExists', 'dbStore', 'store',
-      `"use strict";\nreturn (${cmdExpr})`,
-    )(() => true, dbStore, store)
+      'currentTurn', 'turnActivity', 'turnLogWrites',
+      'isValidSessionId', 'capSessionMap', 'SESSION_STATE_LIMIT',
+      `"use strict";\n${recordTurnLogWriteDecl}\nreturn (${cmdExpr})`,
+    )(
+      () => true, dbStore, store,
+      new Map(), new Map(), new Map(),
+      isValidSessionId, capSessionMap, SESSION_STATE_LIMIT,
+    )
 
     const call = async (rawInput, invocation = {}) => {
       searchCalls = []

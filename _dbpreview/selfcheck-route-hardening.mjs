@@ -636,17 +636,32 @@ function stripComments(src) {
 const CODE = stripComments(INDEX)
 
 {
-  // D-1 UNC 守卫必须在 looksAbsolute 之前
-  const guardRe = /if \(rawTarget\.startsWith\('\\\\\\\\'\) \|\| rawTarget\.startsWith\('\/\/'\)\)/
+  // D-1 UNC 守卫必须在 looksAbsolute 之前，且复用平台感知的 isUncPath（R16）
+  const guardRe = /if \(isUncPath\(rawTarget\)\)/
   const guard = CODE.match(guardRe)
   const looks = CODE.indexOf('const looksAbsolute = isAbsolute(rawTarget)')
-  check('D1 源码里存在 UNC 守卫（\\\\ 或 // 开头）', guard !== null)
+  check('D1 源码里存在 UNC 守卫（复用平台感知 isUncPath）', guard !== null)
   check('D1 守卫位置在 looksAbsolute 之前',
     guard !== null && looks > 0 && guard.index < looks,
     `guard=${guard?.index} looksAbsolute=${looks}`)
-  check('D1 守卫只拒双反斜杠（单 `\\\\server\\\\share` 不在这条判据里）',
-    guard !== null && !guard[0].includes("startsWith('\\\\server") ,
+  check('D1 守卫不写死 startsWith 前缀判据（改由 isUncPath 按平台分叉）',
+    guard !== null && !guard[0].includes('startsWith'),
     guard?.[0])
+  check('D1 isUncPath 按平台分叉（win32 拒 //，POSIX 放行 //）',
+    /function isUncPath\(value,\s*platform = process\.platform\)\s*\{\s*\n\s*if \(platform === 'win32'\)/.test(CODE))
+  const uncBody = INDEX.match(/function isUncPath\(value, platform = process\.platform\) \{[\s\S]*?\n\}/)?.[0]
+  if (uncBody) {
+    // eslint-disable-next-line no-new-func
+    const isUncPath = new Function(`${uncBody}\nreturn isUncPath`)()
+    check('D1 行为：POSIX isUncPath("//server/share") === false（路由放行）',
+      isUncPath('//server/share', 'darwin') === false)
+    check('D1 行为：Windows isUncPath("//server/share") === true（C2 拒）',
+      isUncPath('//server/share', 'win32') === true)
+    check('D1 行为：Windows isUncPath("\\\\server\\share") === true（C1 拒）',
+      isUncPath('\\\\server\\share', 'win32') === true)
+  } else {
+    check('D1 isUncPath 函数体可抽出作行为断言', false)
+  }
   // 反向：`~` 仍在校验白名单里（防止有人「顺手把 ~ 也删了」）
   check('D1 `~` 三种写法仍在校验白名单里',
     /rawTarget === '~'[\s\S]{0,160}rawTarget\.startsWith\('~\/'\)/.test(CODE),

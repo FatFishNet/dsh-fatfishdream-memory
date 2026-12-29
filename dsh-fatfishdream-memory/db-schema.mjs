@@ -407,8 +407,18 @@ function ftsValues(table, row) {
  * contentless 表（content=''）不能 DELETE，必须用 'delete' 命令并带原值。
  * 更新时先按旧值 delete 再插新值；但若该 rowid 本就没索引（历史脏行），
  * 跳过 delete 直接插新值自愈（见函数体注释）。
+ *
+ * @param {object} db
+ * @param {string} table
+ * @param {number} id
+ * @param {object|string} row
+ * @param {object|null} [oldRow] 更新路径的旧行（有它才走 delete / 自愈分支）
+ * @param {(level: string, detail: object) => void} [log]
+ *   可选诊断回调：db-store.mjs 传入 createDbStore 的 log（index.js 接到 diag）。
+ *   自愈跳过 delete 时发 `fts-orphan-skipped`，与 removeFtsRowSafe 同事件同字段口径。
+ *   不传时保持静默，不破坏既有调用方签名。
  */
-export function syncFts(db, table, id, row, oldRow = null) {
+export function syncFts(db, table, id, row, oldRow = null, log = null) {
   const fts = FTS_TABLE[table]
   if (!fts) throw new Error(`未知的记忆表：${table}`)
   const cols = FTS_COLUMNS[table]
@@ -421,11 +431,31 @@ export function syncFts(db, table, id, row, oldRow = null) {
     // 'delete' 会抛 database disk image is malformed（FTS 表为空时必现，
     // 非空时静默 no-op）。先确认 rowid 在不在，不在就跳过 delete，
     // 直接插新值自愈（正常行仍是 delete-insert）。
+    // 跳过时留 fts-orphan-skipped 诊断，与 db-store 的 removeFtsRowSafe
+    // 同事件、同字段口径（table / id / scope）。
     const exists = db.prepare(`SELECT rowid FROM ${fts} WHERE rowid=?`).get(id) !== undefined
     if (exists) {
       db.prepare(
         `INSERT INTO ${fts}(${fts}, rowid, ${cols.join(',')}) VALUES('delete', ${ph})`,
       ).run(id, ...ftsValues(table, asRow(oldRow)))
+    } else {
+      let scope = asRow(oldRow)?.scope ?? null
+      // updateText / setTopic 传给 syncFts 的 oldRow 是列投影（不含 scope），
+      // 而 removeFtsRowSafe 的 diag 带主表 scope；补查一次保证同口径。
+      // 只在自愈跳过 delete 时发生，且查询失败绝不中断自愈。
+      if (scope === null && ['logs', 'rules', 'archive'].includes(table)) {
+        try {
+          scope = db.prepare(`SELECT scope FROM ${table} WHERE id=?`).get(id)?.scope ?? null
+        } catch {
+          // 查不到就保持 null
+        }
+      }
+      const detail = { table, id, scope }
+      try {
+        if (typeof log === 'function') log('fts-orphan-skipped', detail)
+      } catch {
+        // 诊断回调异常绝不能中断自愈
+      }
     }
   }
   db.prepare(
@@ -503,11 +533,19 @@ export function removeFts(db, table, id, row) {
  * @param {(level: string, detail: object) => void} [onWarn]
  *   可选诊断回调：db-store.mjs 传入 createDbStore 的 log，由 index.js 接到 diag。
  *   不传时退到 console.warn，保证直接调用者也不会静默。
+ *   回调抛错会被 warn() 自身吞掉，绝不影响已打开的健康库（R17-B12）。
  */
 export function openMemoryDb(DatabaseSync, dbPath, onWarn = null) {
   const warn = (stage, detail) => {
-    if (typeof onWarn === 'function') onWarn(stage, detail)
-    else console.warn?.(`[db-schema] ${stage}`, detail)
+    // R17-B12：warn() 处于外层 try 内，onWarn 是外部回调，若让它抛错冒泡，
+    // 外层 catch 会 close 掉刚打开的健康库并让整个记忆库停摆（硬约束 15）。
+    // 因此这里独立兜底，诊断通道故障绝不能影响数据库可用性。
+    try {
+      if (typeof onWarn === 'function') onWarn(stage, detail)
+      else console.warn?.(`[db-schema] ${stage}`, detail)
+    } catch {
+      /* 吞掉告警回调异常：不依赖回调成功，也不关掉健康库 */
+    }
   }
 
   const db = new DatabaseSync(dbPath)
@@ -593,7 +631,10 @@ export function openMemoryDb(DatabaseSync, dbPath, onWarn = null) {
         warn('vacuum-FAILED', {
           dbPath,
           message: String(e?.message ?? e),
-          note: '迁移已提交，仅空间未回收，不阻止启动',
+          // C18 复查修复（2026-12-29）：/api/dsh-memory/vacuum 在 DANGER_ROUTES，
+          // POST 除 body confirm:true 外**还必须带请求头 x-dsh-memory-intent: 1**，
+          // 否则 403 —— 提示只写前者，照做的人会被挡在门外（复查记录 §3.1）。
+          note: '迁移已提交，仅空间未回收，不阻止启动；可手动调用 /api/dsh-memory/vacuum（POST confirm:true，并带请求头 x-dsh-memory-intent: 1）回收',
         })
       }
     }

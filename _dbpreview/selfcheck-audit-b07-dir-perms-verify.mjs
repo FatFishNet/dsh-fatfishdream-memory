@@ -417,8 +417,21 @@ async function main() {
   for (const sid of ['*S-1-5-32-545', '*S-1-5-11', '*S-1-1-0', '*S-1-5-18', '*S-1-5-32-544']) {
     check(`代码使用 well-known SID ${sid}`, CODE.includes(sid))
   }
-  check('回滚授权也用 SID（*S-1-5-11:(OI)(CI)M）',
-    CODE.includes("'*S-1-5-11:(OI)(CI)M'"))
+  // R19：紧急授权只授当前用户 F，不再把 Authenticated Users / Users / Everyone
+  // 加回（外部共享锁导致读失败时，旧实现会反向放宽 ACL）。
+  const emergencyBlock = (() => {
+    const m = CODE.match(
+      /const\s+EMERGENCY_GRANT_DIR\s*=[\s\S]*?function\s+emergencyGrantArgs\s*\([^)]*\)\s*\{[\s\S]*?\n\}/,
+    )
+    return m ? m[0] : ''
+  })()
+  check('紧急授权只授当前用户 F（目录 (OI)(CI)F / 文件 F），不含 AU/BU/WD SID',
+    emergencyBlock !== '' &&
+      emergencyBlock.includes('(OI)(CI)F') &&
+      emergencyBlock.includes('${user}:F') &&
+      !/(?:S-1-5-11|S-1-5-32-545|S-1-1-0)/.test(emergencyBlock) &&
+      !/:M\b/.test(emergencyBlock),
+    emergencyBlock === '' ? '(紧急授权代码块未定位到)' : emergencyBlock.slice(0, 300))
   check('宽松判据是 SDDL（语言无关），不再对 stdout 匹配英文组名',
     /const\s+LOOSE_ACL_SDDL\s*=\s*\/;;;\(\?:BU\|S-1-5-32-545/.test(CODE))
 
@@ -566,6 +579,28 @@ async function main() {
     check('打桩模块能被 import（真实源码 + fake execFile）', typeof stubMod.securePathPerms === 'function')
 
     for (const row of await secureRows(stubMod, TARGET_DIR)) check(row.name, row.ok, row.detail)
+
+    // R19：读失败后的紧急授权只授当前用户 F，不得把普通用户组（AU/BU/WD）加回
+    if (FIX.unreadableAvailable) {
+      setPlan({ saves: ['loose'] })
+      let rb = null
+      let rbThrew = null
+      try {
+        rb = await stubMod.securePathPerms(FIX.unreadDir)
+      } catch (e) {
+        rbThrew = e
+      }
+      const grants = fakeState.calls.filter((c) => c.args.length === 3 && c.args[1] === '/grant')
+      const grantArg = grants.length > 0 ? grants[grants.length - 1].args[2] : ''
+      check('R19 读不了 → DEGRADED / read-back-failed-rolled-back',
+        rbThrew === null && rb?.status === 'degraded' &&
+          rb?.reason === 'read-back-failed-rolled-back',
+        rbThrew ? String(rbThrew?.message ?? rbThrew) : JSON.stringify(rb))
+      check('R19 紧急授权只授当前用户 F（目录 (OI)(CI)F），不含 AU/BU/WD',
+        grants.length === 1 && grantArg === `${USER}:(OI)(CI)F` &&
+          !/(?:S-1-5-11|S-1-5-32-545|S-1-1-0)/i.test(grantArg),
+        `grants=${JSON.stringify(grants.map((g) => g.args))}`)
+    }
 
     // promoteIntegrityLevel 在 verify 读不到时的契约
     setPlan({ integrityApply: 'ok', plain: ['fail'] })

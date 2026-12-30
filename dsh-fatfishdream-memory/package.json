@@ -3,6 +3,7 @@
   "version": "1.4.8",
   "type": "module",
   "description": "FatFishDream（大肥鱼的梦）— DeepSeek Harness (DSH) 长期记忆插件 / Memory Plugin ；本地单文件 SQLite（memory.db），零外部依赖，npm i dsh-fatfishdream-memory ；DeepSeek Harness memory plugin. DSH long-term memory. local SQLite memory agent.",
+  "icon": "icon.png",
   "engines": {
     "dsh": ">=0.3.0-rc.0"
   },
@@ -11,7 +12,7 @@
     "./client": "./client.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.png"
   },
   "files": [
     "index.js",
@@ -23,7 +24,7 @@
     "dir-perms.mjs",
     "cordis.patch.yml",
     "locale/*.json",
-    "icon.svg",
+    "icon.png",
     "assets/banner.png",
     "README.md",
     "STORAGE.md",

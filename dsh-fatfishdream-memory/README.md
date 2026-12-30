@@ -1,6 +1,6 @@
 # FatFishDream（大肥鱼的梦）· DSH 长期记忆插件
 
-![FatFishDream（大肥鱼的梦）DSH 长期记忆插件宣传图：跨会话记忆、本地 SQLite、零依赖](assets/banner.png)
+![FatFishDream（大肥鱼的梦）DSH 长期记忆插件宣传图：跨会话记忆、本地 SQLite、零依赖](https://raw.githubusercontent.com/FatFishNet/dsh-fatfishdream-memory/master/dsh-fatfishdream-memory/assets/banner.png)
 
 给 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（下称 DSH）用的长期记忆插件。包名 `dsh-fatfishdream-memory`。
 

@@ -295,8 +295,8 @@ window.__ModuleLoader__.load({
         const p = (n) => String(n).padStart(2, '0')
         const hm = `${p(d.getHours())}:${p(d.getMinutes())}`
         const now = new Date()
-        const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate())
-        const diffDays = Math.floor((startOfToday - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 86400000)
+        const startOfToday = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())
+        const diffDays = (startOfToday - Date.UTC(d.getFullYear(), d.getMonth(), d.getDate())) / 86400000
         if (diffDays === 0) return `今天 ${hm}`
         if (diffDays === 1) return `昨天 ${hm}`
         const sameYear = d.getFullYear() === now.getFullYear()

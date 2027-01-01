@@ -521,6 +521,16 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
   /**
    * 路由表：告诉模型「记忆里有什么主题、去查哪个词」。
    * 用 GROUP BY 现算而不是存储 —— 存下来会过期，聚合永远准确。
+   *
+   * ⚠️ 2027-01-01 注入稳定化：只输出**主题集合**（`- ${topic}`），不显示条数，
+   * 排序固定 `ORDER BY topic COLLATE NOCASE, topic COLLATE BINARY`（NOCASE 主序 + BINARY 兜底）。
+   *
+   * ## 为什么不再显示条数
+   *
+   * 每写一笔流水，对应 topic 的条数就会 +1（`（365 条）` → `（366 条）`），
+   * 注入文本随之变化 → 宿主会把 runtime-context 快照重发给模型（触发缓存失效与重发）。
+   * 而索引的职责只是告诉模型「有哪些主题可查」，精确条数对检索没有帮助。
+   * 只保留主题集合后，同一主题下继续写流水不会改变注入的任何一个字节。
    */
   function routeTable(projectName) {
     const d = open()
@@ -540,16 +550,16 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
     //
     // 历史修复 `search()`（2026-11-17 第 L 条）加了同一个条件，理由是
     // 「用户明确撤销的规则仍被当有效结论检索给模型」。`routeTable` 是**同一类通道**
-    // —— 它告诉模型「记忆里有哪些主题、各多少条」，撤销的规则仍然算在数字里，
-    // 等于**用户撤销了但索引还在替他数**。这是 L 的漏网之鱼。
+    // —— 它告诉模型「记忆里有哪些主题」，撤销的规则仍可能独占一个主题，
+    // 等于**用户撤销了但索引还在替他列**。这是 L 的漏网之鱼。
     //
     // ## 判据
     //
-    // 造一条 `review='retracted'` 的 rules 记录，`routeTable` 的计数**不应**包含它；
+    // 造一条 `review='retracted'` 的 rules 记录（独占一个 topic），`routeTable` **不应**列出它；
     // 同时造一条 `status='deleted'` 的，也不应包含（原有行为，别改坏）。
     const rows = d
       .prepare(
-        `SELECT topic, COUNT(*) n FROM (
+        `SELECT topic FROM (
            SELECT topic, scope FROM rules
             WHERE status='active' AND topic IS NOT NULL
               AND review IS NOT 'retracted'
@@ -557,11 +567,11 @@ export function createDbStore(dbPath, config = {}, log = () => {}) {
            UNION ALL
            SELECT topic, scope FROM logs
             WHERE status='active' AND topic IS NOT NULL AND (scope=? OR scope=?)
-         ) GROUP BY topic ORDER BY n DESC`,
+         ) GROUP BY topic ORDER BY topic COLLATE NOCASE, topic COLLATE BINARY`,
       )
       .all(projectName ?? '', GLOBAL, projectName ?? '', GLOBAL)
     if (rows.length === 0) return ''
-    return rows.map((r) => `- ${r.topic}（${r.n} 条）`).join('\n')
+    return rows.map((r) => `- ${r.topic}`).join('\n')
   }
 
   // ================================================================ 写入

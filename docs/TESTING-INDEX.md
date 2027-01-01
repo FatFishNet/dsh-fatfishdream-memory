@@ -5,7 +5,7 @@
 > 说明列取自各脚本**源码头部第一行注释**，跟着脚本走、不会另存漂移。
 > 想要「每条脚本完整讲什么、补过哪些盲区」的手工精编说明 → 见 [`TESTING.md`](TESTING.md)。
 
-**当前脚本数：182**
+**当前脚本数：183**
 
 | 脚本 | 种类 | 首行说明 |
 |---|---|---|
@@ -107,6 +107,7 @@
 | `selfcheck-logps1-output` | 校验/回归 | 回归测试：工作区脚本 `log.ps1` 的**输出必须足以判断「写对没有」**。 |
 | `selfcheck-miss-audit` | 校验/回归 | 回归：真实漏记数据夹具 + 审计工具的**统计口径**。 |
 | `selfcheck-client-local-date` | 校验/回归 | 回归：`client.js` 的日期筛选必须用**本地日期**，不能用 `toISOString()` 取 UTC。 |
+| `selfcheck-client-fmttime-dst` | 校验/回归 | 回归：client.js 的 fmtTime 在夏令时切换日仍按本地日历日显示「昨天/前天」。 |
 | `selfcheck-policy-first-two-lines` | 校验/回归 | 回归：`policy.md` 的**前两行格式**是硬性的，任何写入操作都不许动。 |
 | `selfcheck-backfill-base-url` | 校验/回归 | 回归测试：补记的**根地址解析**（`resolveLocalBaseUrl` 三层回退）。 |
 | `selfcheck-backfill-accounting` | 校验/回归 | 回归测试：**补记写入不许污染主会话的轮次记账**（2026-11-20）。 |

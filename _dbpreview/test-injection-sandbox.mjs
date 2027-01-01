@@ -101,9 +101,9 @@ const PROD_SEG = {
 /**
  * 现算真实库里 `routeTable` 本体的字节数（`## 记忆索引` 那段正文）。
  *
- * 为什么必须现算：topic 分布**随使用变化** —— 每写一条流水，对应 topic 的
- * 计数就可能 +1（`（484 条）` → `（485 条）` 是变长字符串），
- * 新增/删空一个 topic 更是整行增减。任何写死的值都会漂。
+ * 为什么必须现算：topic 集合**随使用变化** —— 新增/清空一个 topic 是整行增减。
+ * 2027-01-01 注入稳定化后，同一 topic 下流水条数每笔 +1 不再改变字节
+ * （仍不写死绝对值，避免topic 集合变化时假红）。
  *
  * ## ⚠️ SQL 必须与 `db-store.mjs` 的 `routeTable` **逐条对齐**（2026-11-20 实踩）
  *
@@ -116,6 +116,8 @@ const PROD_SEG = {
  *      （而 `logs` **没有 review 列**，加它会报 `no such column`）
  *   ③ **必须按 `scope` 过滤**（`scope=? OR scope=?`，即本项目 + `__global__`）——
  *      不加就把别的项目的流水也算进来了。
+ *   ④ **排序固定 `ORDER BY topic COLLATE NOCASE, topic COLLATE BINARY`**，
+ *      只输出 `- ${topic}` 行、不显示条数（与 `db-store.mjs` 同口径）。
  *
  * 判据：「现算基准」与「沙箱渲染」必须逐字节相等。两者口径不一致时，
  * 这个断言会变成一个**永远对不上**的假红 —— 而且看起来像渲染坏了。
@@ -133,7 +135,7 @@ function prodRouteTableBytes(projectName) {
       const GLOBAL = '__global__'
       const rows = db
         .prepare(
-          `SELECT topic, COUNT(*) n FROM (
+          `SELECT topic FROM (
              SELECT topic, scope FROM rules
               WHERE status='active' AND topic IS NOT NULL
                 AND review IS NOT 'retracted'
@@ -141,11 +143,11 @@ function prodRouteTableBytes(projectName) {
              UNION ALL
              SELECT topic, scope FROM logs
               WHERE status='active' AND topic IS NOT NULL AND (scope=? OR scope=?)
-           ) GROUP BY topic ORDER BY n DESC`,
+           ) GROUP BY topic ORDER BY topic COLLATE NOCASE, topic COLLATE BINARY`,
         )
         .all(projectName ?? '', GLOBAL, projectName ?? '', GLOBAL)
       if (rows.length === 0) return null
-      return Buffer.byteLength(rows.map((r) => `- ${r.topic}（${r.n} 条）`).join('\n'), 'utf8')
+      return Buffer.byteLength(rows.map((r) => `- ${r.topic}`).join('\n'), 'utf8')
     } finally {
       try { db.close() } catch {}
     }
@@ -633,8 +635,7 @@ function seedTempDb(dbPath, blueprint) {
  * 把 `parts` 数组按段归组。
  *
  * ⚠️ 必须按**标题**归组，不能按固定下标取：项目段为空时 parts 会整体前移，
- * 按下标取会把「记忆索引」标成「项目结论」（2026-11-14 踩过，
- * 见 `show-injection.mjs` 的注释）。
+ * 按下标取会把「记忆索引」标成「项目结论」（2026-11-14 踩过）。
  */
 function decompose(parts) {
   const groups = []
@@ -731,39 +732,39 @@ function expectedProjectBytes(blueprint, project) {
 /**
  * 按蓝图独立重算 routeTable（与 db-store.mjs 的 SQL 同口径），返回**行数组**。
  *
- * ⚠️ 返回数组而不是字符串，因为 `ORDER BY n DESC` **没有 tiebreaker**：
- *    n 相同的 topic 谁在前由 SQLite 内部顺序决定，不是稳定排序。
- *    实测（2026-11-19）：真实库里 n=1 的两个 topic 出的是
- *    `格式/编码` → `构建/编译`，而临时库里出的是反的 ——
- *    两行字节数相同（都是 27），所以**总字节不变、段字节不变**，
- *    但这种顺序差异会让 sha256 不同。
+ * 2027-01-01 注入稳定化：只输出主题集合（`- ${topic}`），不显示条数，
+ * 排序固定 `ORDER BY topic COLLATE NOCASE, topic COLLATE BINARY`：
+ * NOCASE 主序（ASCII 大小写折叠，与 SQLite 同）+ BINARY 兜底（真正 UTF-8 字节序）。
+ * 兜底必须用 `Buffer.compare(Buffer.from(s, 'utf8'))`，不能用 JS `<`/`>` ——
+ * 后者按 UTF-16 码元比较，对 BMP 之外字符与 SQLite 的 UTF-8 字节序不等价。
+ * 因此可以直接逐行严格比对，不再有「并列项顺序不保证」的妥协。
  *
- *    对「本库连续 300 次是否相同」这个命题没有影响（同一个库文件、同一份
- *    索引，SQLite 每次都给出同一顺序）；但**不能**拿它去和另一个库逐字比对。
- *    所以这里按「集合相同」断言，把顺序差异单独报出来。
+ * 同时补齐 `rules.review IS NOT 'retracted'` 过滤（与生产一致）：
+ * 撤销规则即使独占一个 topic，也不应出现在索引里。
  */
+function sqliteNocaseCompare(a, b) {
+  const fold = (s) => s.replace(/[A-Z]/g, (c) => c.toLowerCase())
+  const x = fold(a)
+  const y = fold(b)
+  const ci = Buffer.compare(Buffer.from(x, 'utf8'), Buffer.from(y, 'utf8'))
+  if (ci !== 0) return ci
+  // NOCASE 折叠后相等（如 'ALPHA' / 'Alpha' / 'alpha'）时，
+  // 按 SQLite BINARY 的 UTF-8 字节序兜底，保证顺序确定。
+  return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'))
+}
+
 function expectedRoutes(blueprint, project) {
-  const tally = new Map()
-  const bump = (topic) => tally.set(topic, (tally.get(topic) ?? 0) + 1)
+  const topics = new Set()
   for (const r of blueprint.rules) {
-    if (r.status !== 'active' || r.topic === null || r.topic === undefined) continue
-    if (r.scope === project || r.scope === '__global__') bump(r.topic)
+    if (r.status !== 'active' || r.review === 'retracted') continue
+    if (r.topic === null || r.topic === undefined) continue
+    if (r.scope === project || r.scope === '__global__') topics.add(r.topic)
   }
   for (const r of blueprint.logs) {
     if (r.status !== 'active' || r.topic === null || r.topic === undefined) continue
-    if (r.scope === project || r.scope === '__global__') bump(r.topic)
+    if (r.scope === project || r.scope === '__global__') topics.add(r.topic)
   }
-  return [...tally.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .map(([t, n]) => `- ${t}（${n} 条）`)
-}
-
-/** 某 topic 在注入口径下的 active 条数（本项目 + 全局）。 */
-function countActive(blueprint, project, topic) {
-  const rows = [...blueprint.logs, ...blueprint.rules]
-  return rows.filter(
-    (r) => r.topic === topic && r.status === 'active' && (r.scope === project || r.scope === '__global__'),
-  ).length
+  return [...topics].sort(sqliteNocaseCompare).map((t) => `- ${t}`)
 }
 
 // ============================================================ 主流程
@@ -805,6 +806,21 @@ try {
     console.log(`⚠️ 真实库不可读（${error?.message ?? error}），改用 2026-11-19 只读快照蓝图`)
     blueprint = fallbackBlueprint()
   }
+
+  // 夹具：往**临时库蓝图**里加一条 `rules.review='retracted'` 且独占 topic 的记录。
+  // 用来证明撤销规则不进索引（而不是「恰好库里没有撤销规则」导致断言恒真）。
+  // 真实库只读，不动它；这条只进 seedTempDb 的临时库。
+  const RETRACTED_TOPIC = '撤销规则独占主题_沙箱夹具'
+  blueprint.rules.push({
+    scope: PROJECT, kind: 'pref', topic: RETRACTED_TOPIC,
+    status: 'active', review: 'retracted', bytes: 60,
+  })
+  check(
+    '夹具前提：撤销规则独占主题在其余 active 行里不存在（否则过滤断言恒真）',
+    [...blueprint.logs, ...blueprint.rules].filter(
+      (r) => r.topic === RETRACTED_TOPIC && r.status === 'active' && r.review !== 'retracted',
+    ).length === 0,
+  )
 
   // ---- 2. policy.md：只读复制到临时目录 ----
   const tmpPolicy = path.join(tmpRoot, 'policy.md')
@@ -975,6 +991,10 @@ try {
   const droppedDeleted = blueprint.logs.filter(
     (r) => r.scope === PROJECT && r.status === 'deleted',
   ).length
+  const droppedRetracted = blueprint.rules.filter(
+    (r) => r.review === 'retracted' && r.topic !== null && r.topic !== undefined &&
+      (r.scope === PROJECT || r.scope === '__global__'),
+  ).length
 
   // ---- 7. 断言 ----
   check(
@@ -1057,21 +1077,16 @@ try {
     constant(routesBodies) && routesBodies[0] > 0,
     `实际 ${unique(routesBodies).join(' / ')}`,
   )
-  // 路由表逐行比对：按「行集合 + 顺序」两层分开断言。
-  //
-  // 为什么不写一条 `routesInRender === routesExpected`：
-  //   `ORDER BY n DESC` 没有 tiebreaker，n 相同的 topic 顺序由 SQLite 内部
-  //   决定（真实库 n=1 出 `格式/编码→构建/编译`，临时库出反的）。
-  //   一条混在一起的断言失败时，看不出是「topic 或条数错了」还是
-  //   「只是两个同值行的先后不同」—— 而后者不影响任何字节数。
-  //   实测确认：两者 bytes 都是 27，所以段字节完全一致。
+  // 路由表逐行比对：按「主题集合 + 确定顺序」两层分开断言。
+  // 2027-01-01 起排序固定 `topic COLLATE NOCASE, topic COLLATE BINARY`，
+  // 不再有「并列项顺序不保证」的妥协；逐行严格一致是硬判据。
   const setEq = (a, b) => {
     const sa = [...a].sort()
     const sb = [...b].sort()
     return sa.length === sb.length && sa.every((x, i) => x === sb[i])
   }
   check(
-    '`## 记忆索引` 的 topic 与条数集合与独立重算完全一致（12 类以上，含并列值）',
+    '`## 记忆索引` 的主题集合与独立重算完全一致（含撤销规则过滤）',
     setEq(renderLines, routeLines) && renderLines.length === routeLines.length,
     setEq(renderLines, routeLines)
       ? ''
@@ -1080,30 +1095,15 @@ try {
         `缺少 ${JSON.stringify(routeLines.filter((l) => !renderLines.includes(l)))}`,
   )
   check(
-    '`## 记忆索引` 行顺序与重算一致（count 降序；并列项顺序不保证，见注释）',
-    (() => {
-      const counts = renderLines.map((l) => Number(/（(\d+) 条）/.exec(l)?.[1] ?? -1))
-      const descending = counts.every((c, i) => i === 0 || counts[i - 1] >= c)
-      // 并列项允许顺序不同，逐位比对只在「不等值」位置上做
-      const mismatchAt = renderLines.findIndex((l, i) => {
-        if (l === routeLines[i]) return false
-        const a = Number(/（(\d+) 条）/.exec(l)?.[1] ?? -1)
-        const b = Number(/（(\d+) 条）/.exec(routeLines[i] ?? '')?.[1] ?? -1)
-        return a !== b // 条数不同才算错位；并列互换不算
-      })
-      return descending && mismatchAt === -1
-    })(),
-    `渲染顺序 ${JSON.stringify(renderLines.map((l) => l.slice(0, 8)))}`,
+    '`## 记忆索引` 行顺序确定性（NOCASE 主序 + BINARY 兜底，逐行严格一致）',
+    renderLines.join('\n') === routesExpected,
+    `渲染 ${JSON.stringify(renderLines.slice(0, 6))} vs 期望 ${JSON.stringify(routeLines.slice(0, 6))}`,
   )
-  // 并列顺序是否与生产一致：单独一条，**不参与总体 PASS/FAIL 判定**，只报告。
-  if (renderLines.join('\n') !== routesExpected) {
-    const tieOnly = setEq(renderLines, routeLines)
-    console.log(
-      tieOnly
-        ? 'ℹ️ 路由表行序与生产库在「同 count 的并列项」上不同（字节数不受影响，非失败）'
-        : '⚠️ 路由表内容与生产库不同（上面已判失败）',
-    )
-  }
+  check(
+    '`## 记忆索引` 只列主题、不显示条数（注入字节不随流水条数变化）',
+    renderLines.length > 0 && renderLines.every((l) => /^- /.test(l) && !/（\d+ 条）/.test(l)),
+    `实际首行 ${JSON.stringify(renderLines[0])}`,
+  )
 
   // 现算基准：取不到就**不产生断言**（AGENTS.md：没有断言可写就不要产生断言）
   const prodIdx = prodRouteTableBytes(PROJECT)
@@ -1194,10 +1194,16 @@ try {
     `实际 ${droppedNullTopic} 条`,
   )
   check(
-    `status=deleted 未污染索引：开发日志 = ${countActive(blueprint, PROJECT, '开发日志')} 条（不是 +${droppedDeleted}）`,
+    `status=deleted 未污染索引：纯主题「- 开发日志」在列（未靠 ${droppedDeleted} 条 deleted 撑条数）`,
     droppedDeleted > 0 &&
-      routesInRender.includes(`- 开发日志（${countActive(blueprint, PROJECT, '开发日志')} 条）`),
+      routesInRender.split('\n').includes('- 开发日志'),
     `渲染首行 ${JSON.stringify(routesInRender.split('\n')[0])}`,
+  )
+  check(
+    `rules.review='retracted' 未污染索引：${droppedRetracted} 条撤销规则（含独占主题「${RETRACTED_TOPIC}」）未出现`,
+    droppedRetracted > 0 && !routesInRender.includes(RETRACTED_TOPIC) &&
+      !renderLines.includes(`- ${RETRACTED_TOPIC}`),
+    `droppedRetracted=${droppedRetracted}，渲染含独占主题=${routesInRender.includes(RETRACTED_TOPIC)}`,
   )
 
   if (blueprint.tableInfo) {
@@ -1266,24 +1272,39 @@ try {
     )
   }
 
-  // ② 库加一条流水 → sha256 变、索引段变，而 policy 与使用说明段纹丝不动。
-  //
-  // ⚠️ 必须挑一个**会改变字节数**的 topic：条数 365→366 是同一个位数，
-  //    `- 开发日志（365 条）` 与 `- 开发日志（366 条）` 都是 27 字节 ——
-  //    索引段字节数不变（2026-11-19 初版就栽在这，表面上像"库变了输出没变"）。
-  //    选一个 count 会增加**位数**的 topic 才行，所以这里挑 `格式/编码`：
-  //    它原本 1 条，+1 变 2 条仍是 1 位 —— 不够。
-  //    正确做法：直接断言 **sha256 变 + 路由表文本变**（文本里数字变了），
-  //    字节数不变是允许的，不该当成"索引段变"的必要条件。
-  {
-    const beforeRoutes = routesOf(first.full)
-    const ins = new DatabaseSync(tmpDb)
+  /** 只读查临时库 logs 行数（证明「插入真的发生了」，防负向对照恒真） */
+  const logsCount = (dbPath) => {
+    const q = new DatabaseSync(dbPath, { readOnly: true })
+    try { return q.prepare('SELECT COUNT(*) n FROM logs').get().n } finally { q.close() }
+  }
+  /** 往临时目录里的库插一条 active 流水（硬闸门：不许碰临时目录之外的库） */
+  const insertLog = (dbPath, topic) => {
+    if (!path.resolve(dbPath).startsWith(path.resolve(tmpRoot) + path.sep)) {
+      throw new Error(`拒绝写入临时目录之外的库：${dbPath}`)
+    }
+    const ins = new DatabaseSync(dbPath)
     try {
       ins.prepare(`INSERT INTO logs(scope,ts,topic,text,status,writer) VALUES(?,?,?,?,?,?)`)
-        .run(PROJECT, '2026-11-19T00:00:00.000Z', '开发日志', makeText(120, 999), 'active', 'model')
+        .run(PROJECT, '2026-11-19T00:00:00.000Z', topic, makeText(120, 999), 'active', 'model')
     } finally {
       ins.close()
     }
+  }
+
+  // ② 已有主题再加一条流水 → DB 行数 +1，但路由表与完整注入 sha256 **纹丝不动**。
+  //
+  // 2027-01-01 注入稳定化的核心回归：以前 `- 开发日志（N 条）` 每笔 +1 都会改注入，
+  // 导致宿主 runtime-context 快照重发；现在索引只列主题集合，同主题写流水不再扰动注入。
+  {
+    const beforeRoutes = routesOf(first.full)
+    const n0 = logsCount(tmpDb)
+    insertLog(tmpDb, '开发日志')
+    const n1 = logsCount(tmpDb)
+    check(
+      '负向对照的前提：插入确实使 DB logs 行数 +1（否则下一条恒真）',
+      n1 === n0 + 1,
+      `${n0} → ${n1}`,
+    )
     const parts2 = []
     sandbox.renderFromDb(dbStore, projectName, parts2)
     const full2 = sandbox.finishInjection(parts2, config, projectName)
@@ -1292,14 +1313,13 @@ try {
     const g2 = (label, key) => segs2.find((s) => s.label === label)?.[key]
     const afterRoutes = routesOf(full2)
     check(
-      '负向对照：库加一条流水 → sha256 变化（sha 比较确实在看库内容）',
-      sha2 !== first.sha,
+      '负向对照：已有主题再写一条流水 → 完整注入 sha256 不变（不触发宿主快照重发）',
+      sha2 === first.sha,
+      `前 ${first.sha.slice(0, 12)} → 后 ${sha2.slice(0, 12)}`,
     )
     check(
-      '负向对照：库加一条流水 → 路由表文本变化（开发日志计数 +1 出现在注入里）',
-      afterRoutes !== beforeRoutes &&
-        afterRoutes.includes('- 开发日志（') &&
-        afterRoutes.includes(`${countActive(blueprint, PROJECT, '开发日志') + 1} 条`),
+      '负向对照：已有主题再写一条流水 → 路由表文本不变（主题集合未变）',
+      afterRoutes === beforeRoutes,
       `前 ${JSON.stringify(beforeRoutes.split('\n')[0])} → 后 ${JSON.stringify(afterRoutes.split('\n')[0])}`,
     )
     check(
@@ -1312,6 +1332,134 @@ try {
       `policy ${g2('## 全局规则', 'bodyBytes')} / ${policyBodies[0]}；` +
         `usage ${g2('## 记忆使用说明', 'bytes')} / ${usageSeg[0]}`,
     )
+  }
+
+  // ③ 新增一个**全新主题** → 主题集合变化，注入必须跟着变（防上面两条「恒不变」假绿）。
+  {
+    const NEW_TOPIC = '新主题_沙箱探针'
+    const beforeRoutes = routesOf(first.full)
+    const n0 = logsCount(tmpDb)
+    insertLog(tmpDb, NEW_TOPIC)
+    const n1 = logsCount(tmpDb)
+    check(
+      '负向对照的前提：新主题插入确实使 DB logs 行数 +1',
+      n1 === n0 + 1,
+      `${n0} → ${n1}`,
+    )
+    const parts3 = []
+    sandbox.renderFromDb(dbStore, projectName, parts3)
+    const full3 = sandbox.finishInjection(parts3, config, projectName)
+    const afterRoutes = routesOf(full3)
+    const sha3 = crypto.createHash('sha256').update(full3, 'utf8').digest('hex')
+    check(
+      '负向对照：新增一个主题 → 路由表文本变化（新主题行出现）',
+      afterRoutes !== beforeRoutes && afterRoutes.includes(`- ${NEW_TOPIC}`),
+      `前 ${JSON.stringify(beforeRoutes.split('\n')[0])} → 后 ${JSON.stringify(afterRoutes.split('\n')[0])}`,
+    )
+    check(
+      '负向对照：新增一个主题 → 完整注入 sha256 变化（防「恒不变」假绿）',
+      sha3 !== first.sha,
+      `前 ${first.sha.slice(0, 12)} → 后 ${sha3.slice(0, 12)}`,
+    )
+  }
+
+  // ④ 名次交叉稳定性：独立小库造 A=1、B=2，再写两条 A 使 A=3 > B=2。
+  //    若误留旧 `ORDER BY n DESC`，两次路由表行序会从 B→A 翻成 A→B；
+  //    这条断言要求逐字节不变，能当场抓住「计数排序」复活。
+  {
+    const crossDb = path.join(tmpRoot, 'cross.db')
+    const crossStore = createDbStore(crossDb, config, () => {})
+    try {
+      crossStore.open()
+      insertLog(crossDb, 'Alpha')
+      insertLog(crossDb, 'Beta')
+      insertLog(crossDb, 'Beta')
+      const countTopic = (t) => {
+        const q = new DatabaseSync(crossDb, { readOnly: true })
+        try { return q.prepare('SELECT COUNT(*) n FROM logs WHERE topic=?').get(t).n } finally { q.close() }
+      }
+      const c0 = [countTopic('Alpha'), countTopic('Beta')]
+      const partsA = []
+      sandbox.renderFromDb(crossStore, projectName, partsA)
+      const fullA = sandbox.finishInjection(partsA, config, projectName)
+      const routesA = routesOf(fullA)
+      check(
+        '名次交叉前提：初始 A=1、B=2（旧 count 排序会给出 B→A）',
+        c0[0] === 1 && c0[1] === 2,
+        `A=${c0[0]} B=${c0[1]}`,
+      )
+      check(
+        '名次交叉前提：初始路由表按主题序给出 A→B',
+        routesA === '- Alpha\n- Beta',
+        JSON.stringify(routesA),
+      )
+
+      insertLog(crossDb, 'Alpha')
+      insertLog(crossDb, 'Alpha')
+      const c1 = [countTopic('Alpha'), countTopic('Beta')]
+      const partsB = []
+      sandbox.renderFromDb(crossStore, projectName, partsB)
+      const fullB = sandbox.finishInjection(partsB, config, projectName)
+      const routesB = routesOf(fullB)
+      check(
+        '名次交叉前提：写入后 A=3 > B=2（计数名次确实翻转）',
+        c1[0] === 3 && c1[1] === 2,
+        `A=${c1[0]} B=${c1[1]}`,
+      )
+      check(
+        '名次交叉：A 从 1 涨到 3 超过 B，路由表逐字节不变（抓住误留 ORDER BY n DESC）',
+        routesB === routesA,
+        `前 ${JSON.stringify(routesA)} → 后 ${JSON.stringify(routesB)}`,
+      )
+      check(
+        '名次交叉：完整注入逐字节不变（sha256 相同）',
+        fullB === fullA,
+        `前 ${crypto.createHash('sha256').update(fullA, 'utf8').digest('hex').slice(0, 12)} → ` +
+          `后 ${crypto.createHash('sha256').update(fullB, 'utf8').digest('hex').slice(0, 12)}`,
+      )
+    } finally {
+      crossStore.close?.()
+    }
+  }
+
+  // ⑤ 大小写并列主题的 BINARY 兜底：'ALPHA' / 'Alpha' / 'alpha' 在 NOCASE 下全相等，
+  //    必须由 BINARY（UTF-8 字节序）给出确定顺序；插入顺序刻意打乱，防止「恰好按插入序」。
+  {
+    const caseDb = path.join(tmpRoot, 'case.db')
+    const caseStore = createDbStore(caseDb, config, () => {})
+    try {
+      caseStore.open()
+      const tieTopics = ['alpha', 'Alpha', 'ALPHA']
+      for (const t of tieTopics) insertLog(caseDb, t)
+      const synthetic = {
+        rules: [],
+        logs: tieTopics.map((topic) => ({ scope: PROJECT, topic, status: 'active' })),
+      }
+      const expectedTie = expectedRoutes(synthetic, PROJECT)
+      const partsA = []
+      sandbox.renderFromDb(caseStore, projectName, partsA)
+      const routesA = routesOf(sandbox.finishInjection(partsA, config, projectName))
+      check(
+        '大小写并列：NOCASE 折叠相等后按 UTF-8 BINARY 给出确定顺序（ALPHA→Alpha→alpha）',
+        routesA === '- ALPHA\n- Alpha\n- alpha',
+        JSON.stringify(routesA),
+      )
+      check(
+        '大小写并列：独立重算 expectedRoutes 与生产 SQL 逐行一致',
+        routesA === expectedTie.join('\n'),
+        `渲染 ${JSON.stringify(routesA)} vs 重算 ${JSON.stringify(expectedTie.join('\n'))}`,
+      )
+      const partsB = []
+      sandbox.renderFromDb(caseStore, projectName, partsB)
+      const routesB = routesOf(sandbox.finishInjection(partsB, config, projectName))
+      check(
+        '大小写并列：重复渲染逐字节一致（顺序确定，不依赖插入序/内部顺序）',
+        routesB === routesA,
+        `前 ${JSON.stringify(routesA)} → 后 ${JSON.stringify(routesB)}`,
+      )
+    } finally {
+      caseStore.close?.()
+    }
   }
 
   // ---- 9. 清理 + 清理断言（必须在汇总之前计数）----
@@ -1379,7 +1527,7 @@ try {
   cmp('项目结论正文', projBodies[0], PROD_SEG.项目结论正文, false)
   console.log(`  ${pad('总字节', 14)} ${pad(first.total, 5)}（序号已关闭，应与分段账加总相同）`)
 
-  console.log(`\n临时库 routeTable（${indexSegBytes} 字节，与生产同 topic / 同条数）：`)
+  console.log(`\n临时库 routeTable（${indexSegBytes} 字节，与生产同 topic 集合、同确定排序）：`)
   for (const line of routesInRender.split('\n')) console.log(`  ${line}`)
 
   console.log(`\nsha256：${RUNS} 次里出现 ${shas.length} 种` +

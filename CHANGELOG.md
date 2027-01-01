@@ -4,6 +4,34 @@
 > 记录的是「那次修的是哪一处」，不是「现在在哪一行」—— 请**按符号名搜**定位。
 > 本文件是历史记录，按规矩不改写已发布的段落。
 
+## 1.4.9（2027-01-01）
+
+> **本版是注入稳定性修复与客户端日期显示修复，没有新增功能、页签、路由或依赖。**
+> **schema 仍是 v6，没有迁移，升级无需任何操作。** 包导出、HTTP 请求/响应、事件与补记链路均未改变。
+
+### 修复
+
+- `routeTable` 只输出主题集合，不再显示逐笔变化的条数；排序从 `COUNT(*) DESC` 改为 `topic COLLATE NOCASE, topic COLLATE BINARY`，主题集合不变时注入逐字节稳定。
+- 每写一条流水不再改变记忆注入，避免宿主重发 runtime-context 快照而触发多余续步、空回复和额外 token 消耗。
+- 注入沙箱新增写流水后 SHA 不变、新主题打破恒定、名次交叉、大小写并列确定顺序、撤销规则独占主题等回归；旧计数渲染与旧 count 排序两种变异分别触发 12 / 6 条断言失败。
+- `client.js` 的 `fmtTime` 改用本地日历年月日构造 UTC 午夜计算日差，修复有夏令时（DST）时区在春季切换日后的 1–2 天里「昨天」显示成「今天」、「前天」显示成「昨天」的问题；同时消除 `client.js` 的 TS2362/TS2363 两条类型诊断。只改客户端显示，不涉及存储与接口。
+
+### 兼容性与验证
+
+- 补记判定仍只认 `recordTurnLogWrite` 的真实写入凭据；`prepareCall` 生成、内部 nonce 写入、scope 传递与重试链路未改。
+- 6 条补记/记账相关回归共 464 条断言通过；全量回归 `TOTAL=183 FAIL=0`；注入沙箱 `PASS=45 FAIL=0`；类型基线 `125/125`（无新增）。
+- 重启后 `include:dsh-memory` 为 active、健康检查 13/13；连续写入三条流水未出现「仅 system-reminder、无用户问题」的空快照唤醒。
+
+### 开发工具与测试
+
+- 新增 `_dbpreview/typecheck.mjs` 与 `_dbpreview/typecheck-baseline.json`：按 `jsconfig.json` 调 TypeScript 引擎并与基线对比，手动运行、不在 `run-all`；当前 125 条诊断，`client.js` 剩 3 条类型声明噪音。
+- 新增 `_dbpreview/selfcheck-client-fmttime-dst.mjs`（18 断言；子进程按 `TZ=America/New_York` / `Asia/Hong_Kong` 执行真实 `fmtTime`；3 个临时副本变异均 exit=1），并登记 `run-all`（脚本数 182 → 183）。
+- 移除过期的 `show-injection.mjs`（原 `_dbpreview` 手工辅助脚本），现行文档（`TESTING.md`、`维护手册.md`、`test-injection-sandbox.mjs` 注释）已清理引用。
+
+### 文档
+
+- 根 README、包内 README 增加 1.4.9 说明；项目地图升 v66（`fmtTime` 修复、类型检查工具与新回归）；踩坑清单、踩坑详录、维护手册、TESTING 中「记忆索引仍显示条数」的旧描述同步为「只列主题、不显示条数」；TESTING 增加类型检查用法与 DST 回归条目。
+
 ## 1.4.8（2026-12-30）
 
 > **本版是 2026-12-27～30 的全量代码审计（A/B/C 系列）与两批复查（R 系列）修复；没有新增功能、页签或开关。**

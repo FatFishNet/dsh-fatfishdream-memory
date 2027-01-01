@@ -4,7 +4,7 @@
 
 面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（下称 DSH）的长期记忆插件。让模型在新会话里仍记得：用户画像、项目约定、上次进度。
 
-> 包版本 `1.4.8` · MIT · [npm](https://www.npmjs.com/package/dsh-fatfishdream-memory) · schema v6 · 零第三方运行时依赖（只用 DSH 客户端自带的 Node 内置 `node:sqlite`）
+> 包版本 `1.4.9` · MIT · [npm](https://www.npmjs.com/package/dsh-fatfishdream-memory) · schema v6 · 零第三方运行时依赖（只用 DSH 客户端自带的 Node 内置 `node:sqlite`）
 > `engines.dsh >=0.3.0-rc.0`（DSH 0.2.2 及更早拒绝安装；当前实测 `0.4.0-rc.2`）
 > Windows 已实测；macOS / POSIX 有平台分支与回归用例，未真机验证。
 > **跨版本策略**：尽量只依赖 DSH 的公开插件契约，收缩对宿主内部实现的依赖，为后续版本升级留出余量。
@@ -147,14 +147,16 @@ dsh plugin --profile <profile> add <clone 路径>/dsh-fatfishdream-memory
 - `batchToolCalls`：注册 `systemPrompt.section` 提示段，引导互不依赖的只读调用同步并发；不写对话、不注册工具，关闭时零注入。
 - `disableWaitAgent`：DSH 原生 `tools.restrict({ deny: ['wait_agent'] })` 从工具表隐藏 `wait_agent`，覆盖新会话 / 恢复会话 / 子代理；不注册工具、不改系统提示。失败是进程级 sticky，界面如实提示，健康自检对「开启但未生效」报异常。
 
-## 当前版本（1.4.8）
+## 当前版本（1.4.9）
 
-全量代码审计与复查修复版，**无新增功能、页签或路由，schema 仍 v6，升级无需任何操作**。要点：
+注入稳定性与客户端日期显示修复版，**无新增功能、页签或路由，schema 仍 v6，升级无需任何操作**。要点：
 
-- **安全与边界**：意图头改方法级；拒绝符号链接 / junction / UNC 目标 / 非法 root 写法；目录权限只授当前用户并加真读校验与失败回滚；补 scope、会话与补记来源校验。
-- **数据与迁移**：迁移增加日志、启动恢复与哨兵安全重试；`state.json` 损坏显式降级不再静默清空；FTS 脏行自愈；写入记账统一收口。
-- **接口行为**：迁移配置写失败不再回滚（返回 `configWritten:false` + 重启提示）；`/state` 暴露指针根与配置忽略原因；只读路由库不可用统一 503；`/search` 显式拒绝 `topic` 参数。
-- **客户端**：修复请求竞态与过期响应覆盖，补截断提示、页码钳制、确认态重置等一批界面缺陷。
+- **注入索引稳定化**：`routeTable` 只列主题集合，不再显示逐笔变化的条数；排序改为 `topic COLLATE NOCASE, topic COLLATE BINARY`，主题集合不变时注入逐字节稳定。
+- **消除写流水打嗝**：每写一条流水不再改变记忆注入，避免宿主重发 runtime-context 快照而触发多余续步、空回复和额外 token 消耗。
+- **客户端相对日期修复**：`fmtTime` 改用本地日历年月日构造 UTC 午夜计算日差，有夏令时的时区在春季切换日后不再把「昨天」显示成「今天」；同时消除 2 条 TypeScript 类型诊断（纯客户端显示修复）。
+- **补记与漏记防线不变**：补记判定仍只认真实写入凭据，`prepareCall` 生成与内部 nonce 写入链路未改；6 条补记/记账回归共 464 条断言通过。
+- **兼容性**：包导出、HTTP 路由与响应、事件、schema、第三方依赖均未变化；对外可见变化仅为 `## 记忆索引` 的展示格式与有 DST 时区客户端的相对日期显示。
+- **验证**：全量回归 `TOTAL=183 FAIL=0`；注入沙箱 `PASS=45 FAIL=0`；类型基线 `125/125`；新增 DST 回归 18 断言；旧计数渲染/旧 count 排序两种变异分别触发 12/6 条断言变红；重启后连续三条流水未出现空快照唤醒。
 
 历史版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 

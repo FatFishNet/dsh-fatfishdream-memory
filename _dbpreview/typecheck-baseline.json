@@ -1,0 +1,428 @@
+{
+  "version": 1,
+  "typescript": "5.9.3",
+  "generatedAt": "2027-01-01T18:34:46.429Z",
+  "total": 125,
+  "diagnostics": [
+    {
+      "file": "dsh-fatfishdream-memory/client.js",
+      "category": "error",
+      "code": 2307,
+      "message": "Cannot find module 'react' or its corresponding type declarations.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/client.js",
+      "category": "error",
+      "code": 2339,
+      "message": "Property '__ModuleLoader__' does not exist on type 'Window & typeof globalThis'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/client.js",
+      "category": "error",
+      "code": 2339,
+      "message": "Property '__dshMemoryReportDom' does not exist on type 'Window & typeof globalThis'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 1005,
+      "message": "';' expected.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 2322,
+      "message": "Type '{}' is not assignable to type 'Record<string, number>'. Index signature for type 'string' is missing in type '{}'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 2339,
+      "message": "Property '_beforeTransaction' does not exist on type '{ backupDir: string; dryRun?: boolean; onAfterDelete?: () => void | Promise<void>; now?: Date; rand?: string; }'.",
+      "count": 2
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'code' does not exist on type 'Error'.",
+      "count": 7
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'id' does not exist on type '{ sessionId?: null; turn?: null; step?: null; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'kind' does not exist on type '{ status?: string; includeAll?: boolean; limit?: number; offset?: number; cap?: number; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'q' does not exist on type '{ limit?: number; offset?: number; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'q' does not exist on type '{ status?: string; includeAll?: boolean; limit?: number; offset?: number; cap?: number; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'role' does not exist on type '{ limit?: number; offset?: number; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'role' does not exist on type '{ sessionId?: null; turn?: null; step?: null; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'scope' does not exist on type '{ limit?: number; offset?: number; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'scope' does not exist on type '{ sessionId?: null; turn?: null; step?: null; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'scope' does not exist on type '{ status?: string; includeAll?: boolean; limit?: number; offset?: number; cap?: number; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'text' does not exist on type '{ sessionId?: null; turn?: null; step?: null; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'tsFrom' does not exist on type '{ limit?: number; offset?: number; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'tsFrom' does not exist on type '{ status?: string; includeAll?: boolean; limit?: number; offset?: number; cap?: number; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'tsTo' does not exist on type '{ limit?: number; offset?: number; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'tsTo' does not exist on type '{ status?: string; includeAll?: boolean; limit?: number; offset?: number; cap?: number; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'updated' does not exist on type 'Error'.",
+      "count": 7
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 2554,
+      "message": "Expected 0 arguments, but got 2.",
+      "count": 3
+    },
+    {
+      "file": "dsh-fatfishdream-memory/db-store.mjs",
+      "category": "error",
+      "code": 2741,
+      "message": "Property 'backupDir' is missing in type '{}' but required in type '{ backupDir: string; dryRun?: boolean; onAfterDelete?: () => void | Promise<void>; now?: Date; rand?: string; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/dir-perms.mjs",
+      "category": "error",
+      "code": 2307,
+      "message": "Cannot find module 'node:child_process' or its corresponding type declarations.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/dir-perms.mjs",
+      "category": "error",
+      "code": 2307,
+      "message": "Cannot find module 'node:util' or its corresponding type declarations.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/dir-perms.mjs",
+      "category": "error",
+      "code": 2322,
+      "message": "Type '{ ok: boolean; acl: string; loose: boolean; }' is not assignable to type '{ ok: true; acl: string; loose: boolean; } | { ok: false; stage: string; }'. Type '{ ok: boolean; acl: string; loose: boolean; }' is not assignable to type '{ ok: true; acl: string; loose: boolean; }'. Types of property 'ok' are incompatible. Type 'boolean' is not assignable to type 'true'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/dir-perms.mjs",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'mode' does not exist on type '{ size: number; mtimeMs: number; isDirectory(): boolean; isFile(): boolean; }'.",
+      "count": 2
+    },
+    {
+      "file": "dsh-fatfishdream-memory/dir-perms.mjs",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'stage' does not exist on type '{ ok: true; acl: string; loose: boolean; } | { ok: false; stage: string; }'. Property 'stage' does not exist on type '{ ok: true; acl: string; loose: boolean; }'.",
+      "count": 3
+    },
+    {
+      "file": "dsh-fatfishdream-memory/dir-perms.mjs",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'stage' does not exist on type '{ ok: true; dir: string; file: string; sddl: string; acl: string; loose: boolean; } | { ok: false; stage: string; }'. Property 'stage' does not exist on type '{ ok: true; dir: string; file: string; sddl: string; acl: string; loose: boolean; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/dir-perms.mjs",
+      "category": "error",
+      "code": 2345,
+      "message": "Argument of type '{ log?: Function; }' is not assignable to parameter of type '{ log?: (msg: string, detail?: any) => void; }'. Types of property 'log' are incompatible. Type 'Function' is not assignable to type '(msg: string, detail?: any) => void'. Type 'Function' provides no match for the signature '(msg: string, detail?: any): void'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/dir-perms.mjs",
+      "category": "error",
+      "code": 2614,
+      "message": "Module '\"node:fs\"' has no exported member 'chmodSync'. Did you mean to use 'import chmodSync from \"node:fs\"' instead?",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/dir-perms.mjs",
+      "category": "error",
+      "code": 2614,
+      "message": "Module '\"node:fs\"' has no exported member 'closeSync'. Did you mean to use 'import closeSync from \"node:fs\"' instead?",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/dir-perms.mjs",
+      "category": "error",
+      "code": 2614,
+      "message": "Module '\"node:fs\"' has no exported member 'mkdtempSync'. Did you mean to use 'import mkdtempSync from \"node:fs\"' instead?",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/dir-perms.mjs",
+      "category": "error",
+      "code": 2614,
+      "message": "Module '\"node:fs\"' has no exported member 'openSync'. Did you mean to use 'import openSync from \"node:fs\"' instead?",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/dir-perms.mjs",
+      "category": "error",
+      "code": 2614,
+      "message": "Module '\"node:fs\"' has no exported member 'readSync'. Did you mean to use 'import readSync from \"node:fs\"' instead?",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2305,
+      "message": "Module '\"node:crypto\"' has no exported member 'timingSafeEqual'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2307,
+      "message": "Cannot find module 'node:async_hooks' or its corresponding type declarations.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2307,
+      "message": "Cannot find module 'node:url' or its corresponding type declarations.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'code' does not exist on type 'Error'.",
+      "count": 8
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'code' does not exist on type 'unknown'.",
+      "count": 2
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'delete' does not exist on type 'string | Map<any, any>'. Property 'delete' does not exist on type 'string'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'detail' does not exist on type '{ status: string; reason?: string; }'.",
+      "count": 4
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'ironic' does not exist on type '{ hits: { cls: string; score: number; evidence: string; }[]; strong: boolean; weak: boolean; candidates: string[]; weakCue: string[]; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'message' does not exist on type 'unknown'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'onSerializeReentry' does not exist on type '{ root: string; factsBytes: number; policyBytes: number; projectBytes: number; consolidateDays: number; logMonths: number; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'pointerRoot' does not exist on type '{ root: string; factsBytes: number; policyBytes: number; projectBytes: number; consolidateDays: number; logMonths: number; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'rootIgnoredReason' does not exist on type '{ root: string; factsBytes: number; policyBytes: number; projectBytes: number; consolidateDays: number; logMonths: number; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'rootReason' does not exist on type '{ root: string; factsBytes: number; policyBytes: number; projectBytes: number; consolidateDays: number; logMonths: number; }'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'toolsEnabled' does not exist on type 'object'.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2339,
+      "message": "Property 'unref' does not exist on type 'number'.",
+      "count": 8
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2353,
+      "message": "Object literal may only specify known properties, and 'ironic' does not exist in type '{ hits: { cls: string; score: number; evidence: string; }[]; strong: boolean; weak: boolean; candidates: string[]; weakCue: string[]; }'.",
+      "count": 3
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2554,
+      "message": "Expected 0 arguments, but got 2.",
+      "count": 27
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2554,
+      "message": "Expected 1 arguments, but got 2.",
+      "count": 2
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2554,
+      "message": "Expected 2 arguments, but got 1.",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2614,
+      "message": "Module '\"node:fs\"' has no exported member 'realpathSync'. Did you mean to use 'import realpathSync from \"node:fs\"' instead?",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2614,
+      "message": "Module '\"node:fs\"' has no exported member 'renameSync'. Did you mean to use 'import renameSync from \"node:fs\"' instead?",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2614,
+      "message": "Module '\"node:fs\"' has no exported member 'unlinkSync'. Did you mean to use 'import unlinkSync from \"node:fs\"' instead?",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/index.js",
+      "category": "error",
+      "code": 2724,
+      "message": "'\"node:fs\"' has no exported member named 'lstatSync'. Did you mean 'statSync'?",
+      "count": 1
+    },
+    {
+      "file": "dsh-fatfishdream-memory/scope-delete.mjs",
+      "category": "error",
+      "code": 2554,
+      "message": "Expected 1 arguments, but got 2.",
+      "count": 1
+    }
+  ]
+}

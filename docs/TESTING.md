@@ -277,6 +277,7 @@ $env:DSH_BASE = 'http://127.0.0.1:<当前端口>'   # 端口每重启都变，�
 | **`selfcheck-audit-r03-log-scope-guard`** | **36** | **R03 流水 scope 守卫（2026-12-29 A07×A05）**。`requireLogScope` 拒绝空/非字符串/`__global__`；`appendLog` 默认过守卫、内部 Symbol legacy 通道仅 journal/测试窗口；标记通道 state 损坏跳过 appendLog、archive 仍写、不记账；`/memory append` 无效 scope 返回 error；`/log` 纵深守卫；3 变异自证全红。 |
 | **`selfcheck-dir-perms`** | **120** | **记忆目录 / 数据库文件权限收窄（2026-12-04；2026-12-29 R19/R09 扩展）**。四类判据（失败降级不抛 / 改完仍可读 / 确实收窄 / 发布不漏文件）+ R1–R5 反向验证；R19 起 R3 的降级夹具断言 ACL 不含 AU/BU/WD（紧急授权只授当前用户 F）；R09 起补 4 条静态协同断言（`permsReport`/`migratedPermsNote` 均带 `detail`，两处 diag 原样传对象）；不碰真实记忆根 |
 | **`selfcheck-audit-r11-root-pointer-mismatch`** | **20**（基线；变异自证 13/0） | **启动期「指针根 ≠ 配置根」可观测性（2026-12-29 R11；复查补告警文案与大小写比较）**。父子进程隔离临时 HOME/USERPROFILE/DSH_HOME：配置根与指针根不一致时 `diag('root-pointer-config-mismatch', { configRoot, pointerRoot, root })` + `logger.warn`（如实说明指针已回写、告警引用启动前快照）；`/state.pointerRoot` 正确；两一致/无指针时不告警；Windows 下仅大小写不同不误报；不改选址优先级；内嵌变异自证 M1–M4（去 mismatch diag / 去 `logger.warn` / `/state.pointerRoot` 缺失 / `sameRootPath` 退化成大小写敏感比较），4 变异、7 个预期红点全红；整包临时副本，不碰真实源码 |
+| **`selfcheck-client-fmttime-dst`** | **18** | **`client.js` 的 `fmtTime` 夏令时日期差（2027-01-02）**。从源码抽真实 `fmtTime`，在子进程显式 `TZ=America/New_York`（2027 春/秋切换）与 `Asia/Hong_Kong`（无 DST 对照）执行，覆盖昨天/前天/当天/跨年/跨日边界/空与非法输入；3 个临时副本故障注入（回退旧本地午夜相减、昨天分支错位、关闭 `sameYear`）均 exit=1；不碰真实记忆根 |
 
 > **哪些不需要 DSH**（2026-11-15 实测：清空 `DSH_BASE` / `DSH_WEB_URL` 后全跑，
 > 只有 3 个失败）：**硬依赖只有 `tool-e2e-memory` / `selfcheck-entry-by-id` /
@@ -287,9 +288,6 @@ $env:DSH_BASE = 'http://127.0.0.1:<当前端口>'   # 端口每重启都变，�
 > 其余全是纯静态或自建临时库，插件没跑也能验证。
 > ⚠️ `selfcheck-log-alive` 跳过后**等于没查流水** —— 它守的就是「通道还活着」，
 > 所以流水相关的排查必须在 `DSH_BASE` 有值的前提下跑，别把跳过当通过。
->
-> **改注入文案后**额外跑 `show-injection.mjs`：它打印分段字节账 + token 估算
-> （2026-11-16 实测：5470 字节 / 约 1209 token；改文案前后各跑一次对比）。
 
 ## 0.01 完整自检（`audit-full`）—— 阶段性的全面体检
 
@@ -738,6 +736,20 @@ node --check dsh-fatfishdream-memory/db-schema.mjs
 > ⚠️ **临时脚本用 `write` 工具落盘，不要用 pwsh 的 `Set-Content`**：
 > 2026-11-14 实测两次「写完 `Test-Path=True`，node 却报 `MODULE_NOT_FOUND`」，
 > 会让人误判成脚本语法错。详见 [`维护手册.md`](维护手册.md) §3。
+
+### 类型检查（基线对比，手动跑）
+
+`jsconfig.json` 已开启 `checkJs`，所以 TypeScript 引擎能报类型错误。改完代码后跑：
+
+```powershell
+node _dbpreview\typecheck.mjs                          # 与基线对比；新增诊断 exit 1
+node _dbpreview\typecheck.mjs --file client.js --show  # 只看某个文件并打印当前诊断
+node _dbpreview\typecheck.mjs --update-baseline        # 确认要接受当前结果后再更新基线
+```
+
+- 基线文件：`_dbpreview/typecheck-baseline.json`。按「文件 + TS 编号 + 严重级 + 消息」分组计数、不存行号，所以代码上下移动不会产生假新增；同一组有多条时按条数比较。
+- 引擎自动寻找：`--engine <typescript.js>` / `DSH_TYPECHECK_ENGINE` → `$DSH_HOME/tools/lsp-ts/node_modules/typescript/lib/typescript.js`（DSH LSP 用的 TS 5.9.3）→ VS2026 自带 TSServer（经 vswhere 定位）→ 本仓库可解析到的 `typescript` 包。2027-01-02 实测：DSH 的 TS 5.9.3 与 VS2026 的 TS 6.0.0-dev 对同一份 `jsconfig.json` 结果一致。
+- **不在 `run-all.mjs` 的 `SCRIPTS` 里**：TypeScript 引擎不是本项目的运行时依赖，其他机器可能没有；有引擎时手动跑，或通过 `--engine` 显式指定。
 
 ## 0.5 确认跑的是最新代码
 
@@ -1329,7 +1341,7 @@ foreach ($q in '爱意','用户表达','高置信','喜欢') {
    - `COMMIT` → `VACUUM`
 4. 校验：`logs=0`、`logs_fts=0`、profile / rules / emotion 条数不变、`integrity_check=ok`；
 5. 重新启用插件，确认日志 `health-check-verdict 通过：N 项全部就位`（N 以实测为准，2026-12-24 数据库模式是 13、文件模式是 12），
-   注入里的「记忆索引」仍在（只剩 rules 的 topic 计数）。
+   注入里的「记忆索引」仍在，只剩 rules 的主题列表（不显示条数）。
 
 > **不要逐行 `DELETE` + FTS `'delete'`**：整表清空时 DROP 重建更简单，也不会留残索引。
 > **更不要用 `UPDATE ... SET status='deleted'` 冒充清空** —— 那是软删，行还在、FTS 还在。

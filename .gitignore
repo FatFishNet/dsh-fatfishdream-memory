@@ -133,3 +133,9 @@ fatfishpic/
 _market/
 
 /docs/代码审计修复清单.md
+
+# ---- 本机私有文档（★ 不进仓库）----
+# `/docs/升级兼容基线.md`：DSH 升级兼容评估与核对记录，只给本机自己看。
+# 里面有本机源码绝对路径（`F:\deepseek-harness-master`），不能公开。
+# 文件留在 docs/ 原地（本机照常读），只是不跟随 git 上传。
+/docs/升级兼容基线.md

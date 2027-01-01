@@ -6,7 +6,7 @@
  * 这样运行中的会话不会因为开关切换而改变系统提示前缀。
  *
  * 现有两个开关：
- *   - `batchToolCalls`：给系统提示追加「一步内并发调用」提示段；
+ *   - `batchToolCalls`：给系统提示追加「一步内并发调用」提示段（PTC 模式不注入）；
  *   - `disableWaitAgent`：给每个 agent 用 `tools.restrict({ deny: ['wait_agent'] })`
  *     隐藏 wait_agent 工具（不改系统提示、不注册工具）。
  *
@@ -30,6 +30,37 @@ export const DEFAULT_ENHANCEMENTS = Object.freeze({
 export const BATCH_TOOL_CALLS_TEXT = `## 省步数：一步内并发互不依赖的调用
 每步都会重发整个上下文（命中缓存也计费）。互不依赖的只读调用（read / grep / glob / 只读命令）尽量同一步发 3–5 个；多条互不依赖的 shell 合并成一次；要拿两条结果用 ; 或分开调用，只有后一条依赖前一条成功时才用 &&。
 需要上一步结果、同文件 edit、read→edit、破坏性操作都照旧单步。`
+
+/**
+ * PTC 预设 id（0.4.0-rc.2 / 0.4.1-alpha.1 的 web-app 预设均为 `ptc`）。
+ *
+ * PTC 模式下模型只能直接调用 `run_code`，工具并发规则已由宿主生成在 SDK 说明里；
+ * 我们这段传统「直接并发调用 read/grep/glob」的提示段不再适用，按预设跳过注入。
+ */
+export const PTC_PRESET_ID = 'ptc'
+
+/** 当前会话预设是否需要注入 batchToolCalls 提示段：PTC 返回 false。 */
+export function shouldInjectBatchToolCalls(agentPreset) {
+  return agentPreset !== PTC_PRESET_ID
+}
+
+/** 按会话预设返回提示段文本：PTC 返回空字符串（零注入），其余返回固定文案。 */
+export function buildBatchSectionTextForPreset(agentPreset) {
+  return shouldInjectBatchToolCalls(agentPreset) ? BATCH_TOOL_CALLS_TEXT : ''
+}
+
+/**
+ * 读取会话当前生效的 agent preset。
+ *
+ * ⚠️ `session.header.agentPreset` 是会话创建时的冻结值；会话中途切换 preset
+ * 只追加 `agent-preset/selected` 事件（当前会话 header=standard、实际=ptc）。
+ * 必须优先读宿主 `agentPresets.presetForSession(session)` 的投影值；
+ * 服务不可用（老会话 / 无 registry）时才退回 header。
+ */
+export function resolveAgentPreset(agent) {
+  const live = agent?.ctx?.get?.('agentPresets')?.presetForSession?.(agent.session)
+  return live ?? agent?.session?.header?.agentPreset
+}
 
 /** 固定文案的读取入口（测试与注册点共用，保证逐字节一致）。 */
 export function buildBatchSectionText() {

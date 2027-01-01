@@ -1806,7 +1806,8 @@ window.__ModuleLoader__.load({
             'div',
             { key: 'desc', style: S.sub },
             '默认关闭。开关改动保存到 enhancements.json，重启 DSH 后生效；' +
-              '只注册系统提示段，不写对话、不注册工具。',
+              '只注册系统提示段，不写对话、不注册工具。' +
+              'PTC 模式（agentPreset=ptc）下不生效：该模式由 run_code 内置并发规则负责。',
           ),
         ]
         if (enhanceDisabled) {

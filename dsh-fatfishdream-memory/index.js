@@ -68,6 +68,7 @@ import { promoteIntegrityLevel, readIntegrityLevel } from './dir-perms.mjs'
 // 增强功能（2026-12-18）：纯逻辑放独立模块，index.js 只做 IO 与注册。
 import {
   BATCH_TOOL_CALLS_TEXT,
+  buildBatchSectionTextForPreset, resolveAgentPreset,
   normalizeEnhancements,
   isBatchToolCallsEnabled,
   isDisableWaitAgentEnabled,
@@ -6062,7 +6063,9 @@ export function apply(ctx, rawConfig = {}) {
         const dispose = ctx.systemPrompt.section({
           name: 'fatfish:batch-tool-calls',
           order: 9500,
-          text: BATCH_TOOL_CALLS_TEXT,
+          // PTC 模式只允许 run_code 直接调用，传统并发文案不注入（按会话预设返回空串）。
+          text: (assembleCtx) =>
+            buildBatchSectionTextForPreset(resolveAgentPreset(assembleCtx?.agent)),
         })
         batchToolCallsEffective = true
         batchToolCallsSectionError = null

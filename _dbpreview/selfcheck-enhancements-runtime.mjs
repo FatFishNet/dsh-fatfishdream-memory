@@ -365,9 +365,26 @@ console.log('\n=== A. 装载时 enabled=true（含未知键） ===')
   check('A apply 不抛错', threw === null, String(threw && threw.message))
   check('A 注册了 1 个 section', f.sections.length === 1, String(f.sections.length))
   const sec = f.sections[0] || {}
-  check('A section name=order=text 正确',
-    sec.name === 'fatfish:batch-tool-calls' && sec.order === 9500 && sec.text === BATCH_TOOL_CALLS_TEXT)
-  check('A section 文本不含 mem-log 标记', !String(sec.text || '').includes('mem-log'))
+  check('A section name=order 正确，text 为按 preset 过滤的函数',
+    sec.name === 'fatfish:batch-tool-calls' && sec.order === 9500 &&
+      typeof sec.text === 'function')
+  check('A section 在非 PTC preset 下返回原文案',
+    typeof sec.text === 'function' &&
+      sec.text({ agent: { session: { header: { agentPreset: 'standard' } } } }) === BATCH_TOOL_CALLS_TEXT)
+  check('A section 在 PTC 投影下返回空字符串（header=standard 也必须按投影=ptc 跳过）',
+    typeof sec.text === 'function' &&
+      sec.text({ agent: {
+        session: { header: { agentPreset: 'standard' } },
+        ctx: { get: (name) => name === 'agentPresets'
+          ? { presetForSession: () => 'ptc' }
+          : undefined },
+      } }) === '')
+  check('A section 在缺失 preset 时仍返回原文案',
+    typeof sec.text === 'function' && sec.text({}) === BATCH_TOOL_CALLS_TEXT)
+  check('A section 文本不含 mem-log 标记',
+    !String(typeof sec.text === 'function'
+      ? sec.text({ agent: { session: { header: { agentPreset: 'standard' } } } })
+      : sec.text || '').includes('mem-log'))
   check('A 记忆注入 context 仍注册', f.contexts.length === 1 && f.contexts[0].name === 'plugin:dsh-fatfishdream-memory')
   check('A section 与 context 名称不冲突', sec.name !== (f.contexts[0] || {}).name)
   check('A 路由已捕获 enhancements 与 state',

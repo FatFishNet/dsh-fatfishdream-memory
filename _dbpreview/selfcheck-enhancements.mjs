@@ -48,7 +48,7 @@
  * ⑪ payload 的 disableWaitAgent `restartRequired` 退回比较 `disableWaitAgentEffective`
  *    → A2 断言必须变红（2026-12-24 补）。锚点唯一性另计 1 条断言。
  *
- * 共 101 条断言（含 11 个故障注入）。
+ * 共 108 条断言（含 12 个故障注入；2027-01-01 加 PTC 过滤与当前 preset 投影读取）。
  *
  * 用法：node _dbpreview/selfcheck-enhancements.mjs
  */
@@ -60,6 +60,10 @@ import {
   DEFAULT_ENHANCEMENTS,
   BATCH_TOOL_CALLS_TEXT,
   buildBatchSectionText,
+  buildBatchSectionTextForPreset,
+  shouldInjectBatchToolCalls,
+  resolveAgentPreset,
+  PTC_PRESET_ID,
   normalizeEnhancements,
   isBatchToolCallsEnabled,
   isDisableWaitAgentEnabled,
@@ -206,6 +210,23 @@ check(
 check('文案不含旧的「都跑用 a; b」', !BATCH_TOOL_CALLS_TEXT.includes('a; b'))
 check('文案逐字节稳定', buildBatchSectionText() === BATCH_TOOL_CALLS_TEXT &&
   buildBatchSectionText() === buildBatchSectionText())
+check('PTC 预设不注入 batch 提示段', PTC_PRESET_ID === 'ptc' &&
+  shouldInjectBatchToolCalls('ptc') === false &&
+  buildBatchSectionTextForPreset('ptc') === '')
+check('非 PTC 预设仍注入原文案（standard / undefined）',
+  shouldInjectBatchToolCalls('standard') === true &&
+    buildBatchSectionTextForPreset('standard') === BATCH_TOOL_CALLS_TEXT &&
+    buildBatchSectionTextForPreset(undefined) === BATCH_TOOL_CALLS_TEXT)
+check('resolveAgentPreset 优先取 agentPresets 投影（header=standard 但投影=ptc）',
+  resolveAgentPreset({
+    session: { header: { agentPreset: 'standard' } },
+    ctx: { get: (name) => name === 'agentPresets'
+      ? { presetForSession: () => 'ptc' }
+      : undefined },
+  }) === 'ptc')
+check('resolveAgentPreset 服务不可用时退回 header',
+  resolveAgentPreset({ session: { header: { agentPreset: 'standard' } } }) === 'standard' &&
+    resolveAgentPreset(undefined) === undefined)
 check('token 估算为正整数', Number.isInteger(estimateTextTokens(BATCH_TOOL_CALLS_TEXT)) &&
   estimateTextTokens(BATCH_TOOL_CALLS_TEXT) > 0)
 
@@ -317,7 +338,9 @@ function sourceChecks(index, client, pkg, moduleSrc) {
   add('index.js 从 ./enhancements.mjs 导入', /from ['"]\.\/enhancements\.mjs['"]/.test(index))
   add('section 名称 fatfish:batch-tool-calls', index.includes("name: 'fatfish:batch-tool-calls'"))
   add('section order=9500', /order:\s*9500/.test(index))
-  add('section text 使用固定常量', /text:\s*BATCH_TOOL_CALLS_TEXT/.test(index))
+  add('section text 按当前生效 preset 过滤（PTC 返回空串）',
+    /text:\s*\(assembleCtx\)\s*=>\s*buildBatchSectionTextForPreset\(resolveAgentPreset\(assembleCtx\?\.agent\)\)/.test(index) &&
+      /agent\?\.ctx\?\.get\?\.\('agentPresets'\)\?\.presetForSession\?\.\(agent\.session\)/.test(moduleSrc))
   add('section 注册包在 ctx.effect 内', sectionBefore.includes('ctx.effect(() => {'))
   add('section 只在 batchToolCallsAtMount 为真时注册',
     sectionBefore.includes('if (batchToolCallsAtMount) {'))
@@ -341,6 +364,7 @@ function sourceChecks(index, client, pkg, moduleSrc) {
     client.includes('function renderEnhance()') &&
       client.includes("h('div', { key: 'title', style: S.title }, '工具并发调用')"))
   add('client.js 提示重启后生效', client.includes('重启 DSH 后生效'))
+  add('client.js 说明 PTC 模式下不生效', client.includes('PTC 模式（agentPreset=ptc）下不生效'))
   add('client.js 提示段错误读顶层 sectionError（不读 batchToolCalls 里的）',
     /const sectionError = enhanceData\?\.sectionError/.test(client) &&
       !/info\?\.sectionError/.test(client))
@@ -459,6 +483,18 @@ for (const r of real) check(r.label, r.ok)
 
 // ============================================================ ③ 故障注入
 console.log('\n=== ③ 故障注入：撤掉修复后断言必须变红 ===\n')
+
+{
+  // ⑫ 去掉 section text 的 preset 过滤，退回固定常量
+  const mutated = INDEX.replace(
+    /text:\s*\(assembleCtx\)\s*=>\s*\n?\s*buildBatchSectionTextForPreset\(\s*resolveAgentPreset\(\s*assembleCtx\?\.agent\s*\)\s*\),/,
+    'text: BATCH_TOOL_CALLS_TEXT,',
+  )
+  const res = sourceChecks(mutated, CLIENT, PKG, MODULE_SRC)
+  const target = res.find((r) => r.label === 'section text 按当前生效 preset 过滤（PTC 返回空串）')
+  check('故障注入⑫：去掉 PTC 过滤 → preset 断言变红', target && target.ok === false)
+  check('故障注入⑫：改动确实生效（真实源码与变异不同）', mutated !== INDEX)
+}
 
 {
   // ① 关闭时仍注册 section：把装载时闸门改成恒真

@@ -292,7 +292,7 @@ node backup.mjs "<记忆根>/memory.db" "<备份目录>/memory-backup.db"
 
 「增强功能」页签有两组开关，配置存记忆根目录的 `enhancements.json`，**保存后重启 DSH 才生效**——运行中的会话不会因拨动开关而改变行为。
 
-- **工具并发调用**（`batchToolCalls`）：在系统提示里加一段提示，让互不依赖的只读调用尽量同一步发出、多条独立 shell 合并成一次；有依赖或破坏性操作照旧单步。不写对话、不注册工具，关闭时零注入。
+- **工具并发调用**（`batchToolCalls`）：在系统提示里加一段提示，让互不依赖的只读调用尽量同一步发出、多条独立 shell 合并成一次；有依赖或破坏性操作照旧单步。不写对话、不注册工具，关闭时零注入。**PTC 模式（`agentPreset=ptc`）下不生效**：该模式由 `run_code` 内置并发规则负责，本段不注入。
 - **禁止等待子代理**（`disableWaitAgent`）：用 DSH 原生 `tools.restrict` 把 `wait_agent` 从工具表隐藏，新会话、恢复会话与子代理都生效。不注册新工具、不改系统提示；只影响 `wait_agent`，`send_message` / `list_agents` / `interrupt_agent` 不受影响。
 
 开关开启但未生效时，健康自检会报告异常；界面会如实提示失败原因，不会假装已生效。

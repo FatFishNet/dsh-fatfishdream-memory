@@ -41,8 +41,8 @@
 > 下面按「改了什么 → 验证哪一步」组织，新脚本在相关章节里提，不逐条登记。
 
 ```powershell
-# 本机 node 不在 PATH，用 DSH 自带的运行时；路径模板如下，按你的安装位置替换。
-$node = "<DSH 安装目录>\dsh\node_modules\@deepseek-ai\dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe"
+# 有全局 node 就直接用；没有时用 DSH 自带的运行时（路径模板如下，按你的安装位置替换）。
+$node = "<DSH 安装目录>\resources\runtime\primary-runtime\dependencies\node\bin\node.exe"
 $env:DSH_BASE = 'http://127.0.0.1:<当前端口>'   # 端口每重启都变，见 §6 注
 
 # 跑全部（脚本清单只在 run-all.mjs 里维护一份，别在这儿手抄）
@@ -725,13 +725,15 @@ node --check dsh-fatfishdream-memory/db-store.mjs
 node --check dsh-fatfishdream-memory/db-schema.mjs
 ```
 
-> **本机 `node` 不在 PATH**：用 `$env:DSH_NODE_EXECUTABLE`（Electron 主程序）+ 
-> `$env:ELECTRON_RUN_AS_NODE=1` 当 node 用：
+> 若 `node` 不在 PATH，可临时用 `$env:DSH_NODE_EXECUTABLE`（Electron 主程序）+ 
+> `$env:ELECTRON_RUN_AS_NODE=1` 当 node 用（适合 `--check` 这类轻量检查）：
 >
 > ```powershell
 > $env:ELECTRON_RUN_AS_NODE = 1
 > & $env:DSH_NODE_EXECUTABLE --check dsh-fatfishdream-memory\index.js
 > ```
+>
+> ⚠️ **跑回归不要用 Electron-as-node**：`selfcheck-logps1-output` 在控制台代码页 936（GBK）下会误报 FAIL；全量回归用 DSH 自带运行时 `node.exe`（见本文件开头）或全局 `node`。
 >
 > ⚠️ **临时脚本用 `write` 工具落盘，不要用 pwsh 的 `Set-Content`**：
 > 2026-11-14 实测两次「写完 `Test-Path=True`，node 却报 `MODULE_NOT_FOUND`」，
@@ -1012,8 +1014,8 @@ case "html": return r.omitHtml ? null : e.value;   // omitHtml 默认 false
 **① 静态逻辑（不需要 DSH，改正则后必跑）**
 
 ```powershell
-# 本机 node 不在 PATH，用 DSH 自带运行时（路径按你的安装位置替换）
-$node = "<DSH 安装目录>\dsh\node_modules\@deepseek-ai\dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe"
+# 有全局 node 就直接用；没有时用 DSH 自带运行时（路径按你的安装位置替换）
+$node = "<DSH 安装目录>\resources\runtime\primary-runtime\dependencies\node\bin\node.exe"
 & $node _dbpreview\selfcheck-dom-strip.mjs        # 64 项（以脚本输出为准）
 & $node _dbpreview\selfcheck-eraser-backtrack.mjs # 8 项：O(n²) 回溯阈值 + 行为锚点（以脚本输出为准）
 & $node _dbpreview\selfcheck-scrubber-loop.mjs    # 20 项（以脚本输出为准）
